@@ -33,6 +33,7 @@ export class SignatureModal {
   private drawing = false;
   private lastPt: { x: number; y: number } | null = null;
   private onSelect: ((dataUrl: string) => void) | null = null;
+  private onViewportChange: () => void;
 
   constructor() {
     this.backdrop = document.createElement('div');
@@ -102,10 +103,23 @@ export class SignatureModal {
     this.uploadInput = this.backdrop.querySelector('.sig-upload-input')!;
     this.uploadPreview = this.backdrop.querySelector('.sig-upload-preview')!;
 
+    this.onViewportChange = () => this.syncVisualViewport();
     this.setupEvents();
     this.renderColorDots();
     this.renderStylePills();
     document.body.appendChild(this.backdrop);
+  }
+
+  private syncVisualViewport(): void {
+    if (this.backdrop.hidden) return;
+    const vv = window.visualViewport;
+    if (!vv) return;
+    this.backdrop.style.top = `${vv.offsetTop}px`;
+    this.backdrop.style.left = `${vv.offsetLeft}px`;
+    this.backdrop.style.width = `${vv.width}px`;
+    this.backdrop.style.height = `${vv.height}px`;
+    this.backdrop.style.right = 'auto';
+    this.backdrop.style.bottom = 'auto';
   }
 
   open(onSelect: (dataUrl: string) => void): void {
@@ -118,17 +132,39 @@ export class SignatureModal {
     this.uploadedDataUrl = null;
     this.uploadPreview.hidden = true;
     this.setTab('draw');
+    this.syncVisualViewport();
+    window.visualViewport?.addEventListener('resize', this.onViewportChange);
+    window.visualViewport?.addEventListener('scroll', this.onViewportChange);
   }
 
   close(): void {
+    this.typeInput.blur();
     this.backdrop.hidden = true;
+    this.backdrop.style.top = '';
+    this.backdrop.style.left = '';
+    this.backdrop.style.width = '';
+    this.backdrop.style.height = '';
+    this.backdrop.style.right = '';
+    this.backdrop.style.bottom = '';
+    window.visualViewport?.removeEventListener('resize', this.onViewportChange);
+    window.visualViewport?.removeEventListener('scroll', this.onViewportChange);
     this.onSelect = null;
   }
 
   private setupEvents(): void {
-    this.backdrop.addEventListener('mousedown', (e) => {
-      if (e.target === this.backdrop) this.close();
+    this.backdrop.addEventListener('pointerdown', (e) => {
+      if (e.target === this.backdrop) {
+        e.preventDefault();
+        this.close();
+      }
     });
+    this.backdrop.addEventListener(
+      'touchmove',
+      (e) => {
+        if (e.target === this.backdrop) e.preventDefault();
+      },
+      { passive: false }
+    );
     this.backdrop.querySelectorAll('[data-close]').forEach((btn) => {
       btn.addEventListener('click', () => this.close());
     });

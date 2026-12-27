@@ -48,15 +48,23 @@
 }
 
 html,
-body,
-#app {
-  height: 100%;
-  height: 100dvh;
+body {
+  position: fixed;
+  inset: 0;
   width: 100%;
-  max-width: 100vw;
+  height: 100%;
   margin: 0;
   padding: 0;
+  overflow: hidden;
   overscroll-behavior: none;
+}
+
+#app {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
 }
 
 body {
@@ -340,6 +348,8 @@ button {
 .home-view {
   flex: 1;
   overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
   padding: 48px 24px 64px;
 }
 
@@ -684,6 +694,7 @@ button {
   flex: 1;
   overflow: auto;
   -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
   touch-action: pan-x pan-y;
   padding: 28px 32px 96px;
   position: relative;
@@ -1151,6 +1162,9 @@ button {
 .palette-dialog {
   width: 100%;
   max-width: 540px;
+  max-height: 100%;
+  display: flex;
+  flex-direction: column;
   background: var(--bg-surface);
   border: 1px solid var(--border);
   border-radius: 14px;
@@ -1159,11 +1173,16 @@ button {
 }
 
 .palette-header {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   gap: 10px;
   padding: 12px 14px;
   border-bottom: 1px solid var(--border);
+}
+
+.palette-close-btn {
+  display: none;
 }
 
 .palette-search-icon {
@@ -1173,6 +1192,7 @@ button {
 
 .palette-input {
   flex: 1;
+  min-width: 0;
   border: none;
   background: transparent;
   outline: none;
@@ -1180,8 +1200,13 @@ button {
 }
 
 .palette-list {
+  flex: 1;
+  min-height: 0;
   max-height: 360px;
   overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+  touch-action: pan-y;
   padding: 6px;
 }
 
@@ -1786,11 +1811,31 @@ button {
 
   /* Modals & Palette on mobile */
   .modal-backdrop {
-    padding: 12px;
+    padding: 10px;
   }
 
   .palette-backdrop {
-    padding-top: 12px;
+    align-items: stretch;
+    padding: 10px;
+  }
+
+  .palette-dialog {
+    max-height: 100%;
+    height: auto;
+    align-self: flex-start;
+  }
+
+  .palette-header {
+    padding: 10px 10px 10px 12px;
+  }
+
+  .palette-esc-kbd,
+  .palette-item .kbd {
+    display: none;
+  }
+
+  .palette-close-btn {
+    display: inline-flex;
   }
 
   .palette-input,
@@ -1799,7 +1844,16 @@ button {
   }
 
   .palette-list {
-    max-height: 55dvh;
+    max-height: none;
+    padding: 6px;
+  }
+
+  .palette-item {
+    padding: 10px;
+  }
+
+  .palette-item:active {
+    background: var(--accent-soft);
   }
 
   .palette-footer {
@@ -1807,8 +1861,10 @@ button {
   }
 
   .modal-dialog {
-    max-height: calc(100dvh - 24px);
+    max-height: 100%;
     overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior: contain;
   }
 
   .sig-canvas {

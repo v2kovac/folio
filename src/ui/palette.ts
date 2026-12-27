@@ -34,6 +34,8 @@ export class CommandPalette {
   private filtered: CommandItem[] = [];
   private activeIndex = 0;
   private isOpen = false;
+  private hasHover = window.matchMedia('(hover: hover)').matches;
+  private onViewportChange: () => void;
 
   constructor(getCommands: () => CommandItem[]) {
     this.getCommands = getCommands;
@@ -45,8 +47,9 @@ export class CommandPalette {
       <div class="palette-dialog" role="dialog" aria-modal="true" aria-label="Command palette">
         <div class="palette-header">
           <span class="palette-search-icon">${iconSvg('search', 16)}</span>
-          <input class="palette-input" type="text" placeholder="Type a command or search actions..." autocomplete="off" spellcheck="false" />
-          <kbd class="kbd">ESC</kbd>
+          <input class="palette-input" type="text" placeholder="Search commands…" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" enterkeyhint="go" />
+          <kbd class="kbd palette-esc-kbd">ESC</kbd>
+          <button type="button" class="icon-btn palette-close-btn" data-close aria-label="Close">${iconSvg('x', 16)}</button>
         </div>
         <div class="palette-list" role="listbox"></div>
         <div class="palette-footer">
@@ -60,12 +63,57 @@ export class CommandPalette {
     this.input = this.backdrop.querySelector('.palette-input')!;
     this.listEl = this.backdrop.querySelector('.palette-list')!;
 
-    this.backdrop.addEventListener('mousedown', (e) => {
-      if (e.target === this.backdrop) this.close();
+    this.backdrop.querySelector('[data-close]')!.addEventListener('click', () => this.close());
+
+    this.backdrop.addEventListener('pointerdown', (e) => {
+      if (e.target === this.backdrop) {
+        e.preventDefault();
+        this.close();
+      }
     });
+
+    // Prevent touch-scrolling on the backdrop or header from dragging the underlying page on iOS
+    this.backdrop.addEventListener(
+      'touchmove',
+      (e) => {
+        if (!this.listEl.contains(e.target as Node)) {
+          e.preventDefault();
+        }
+      },
+      { passive: false }
+    );
+
+    // Dismiss mobile keyboard smoothly when dragging the list & prevent iOS boundary overscroll chaining
+    let listTouchStartY = 0;
+    this.listEl.addEventListener(
+      'touchstart',
+      (e) => {
+        if (e.touches.length === 1) {
+          listTouchStartY = e.touches[0].clientY;
+        }
+      },
+      { passive: true }
+    );
+    this.listEl.addEventListener(
+      'touchmove',
+      (e) => {
+        if (e.touches.length !== 1) return;
+        const dy = e.touches[0].clientY - listTouchStartY;
+        const maxScroll = this.listEl.scrollHeight - this.listEl.clientHeight;
+        if (maxScroll <= 0 || (dy > 0 && this.listEl.scrollTop <= 0) || (dy < 0 && this.listEl.scrollTop >= maxScroll - 1)) {
+          e.preventDefault();
+          return;
+        }
+        if (Math.abs(dy) > 10 && document.activeElement === this.input) {
+          this.input.blur();
+        }
+      },
+      { passive: false }
+    );
 
     this.input.addEventListener('input', () => {
       this.activeIndex = 0;
+      this.listEl.scrollTop = 0;
       this.renderList();
     });
 
@@ -92,7 +140,24 @@ export class CommandPalette {
       }
     });
 
+    this.onViewportChange = () => this.syncVisualViewport();
+
     document.body.appendChild(this.backdrop);
+  }
+
+  private syncVisualViewport(): void {
+    if (!this.isOpen) return;
+    const vv = window.visualViewport;
+    if (!vv) return;
+    this.backdrop.style.top = `${vv.offsetTop}px`;
+    this.backdrop.style.left = `${vv.offsetLeft}px`;
+    this.backdrop.style.width = `${vv.width}px`;
+    this.backdrop.style.height = `${vv.height}px`;
+    this.backdrop.style.right = 'auto';
+    this.backdrop.style.bottom = 'auto';
+    if (window.scrollY !== 0 || window.scrollX !== 0) {
+      window.scrollTo(0, 0);
+    }
   }
 
   open(): void {
@@ -100,14 +165,28 @@ export class CommandPalette {
     this.backdrop.hidden = false;
     this.input.value = '';
     this.activeIndex = 0;
+    this.listEl.scrollTop = 0;
     this.renderList();
-    requestAnimationFrame(() => this.input.focus());
+    this.syncVisualViewport();
+    window.visualViewport?.addEventListener('resize', this.onViewportChange);
+    window.visualViewport?.addEventListener('scroll', this.onViewportChange);
+    this.input.focus({ preventScroll: true });
+    requestAnimationFrame(() => this.syncVisualViewport());
   }
 
   close(): void {
     if (!this.isOpen) return;
     this.isOpen = false;
+    this.input.blur();
     this.backdrop.hidden = true;
+    this.backdrop.style.top = '';
+    this.backdrop.style.left = '';
+    this.backdrop.style.width = '';
+    this.backdrop.style.height = '';
+    this.backdrop.style.right = '';
+    this.backdrop.style.bottom = '';
+    window.visualViewport?.removeEventListener('resize', this.onViewportChange);
+    window.visualViewport?.removeEventListener('scroll', this.onViewportChange);
   }
 
   toggle(): void {
@@ -157,7 +236,8 @@ export class CommandPalette {
 
       const row = document.createElement('button');
       row.type = 'button';
-      row.className = `palette-item${index === this.activeIndex ? ' is-active' : ''}`;
+      const isSelected = this.hasHover && index === this.activeIndex;
+      row.className = `palette-item${isSelected ? ' is-active' : ''}`;
       row.dataset.index = String(index);
       row.setAttribute('role', 'option');
       row.setAttribute('aria-selected', String(index === this.activeIndex));
@@ -169,10 +249,12 @@ export class CommandPalette {
         </span>
         ${cmd.shortcut ? `<kbd class="kbd">${this.escape(cmd.shortcut)}</kbd>` : ''}
       `;
-      row.addEventListener('mouseenter', () => {
-        this.activeIndex = index;
-        this.syncActiveRow(false);
-      });
+      if (this.hasHover) {
+        row.addEventListener('mouseenter', () => {
+          this.activeIndex = index;
+          this.syncActiveRow(false);
+        });
+      }
       row.addEventListener('click', () => this.execute(cmd));
       this.listEl.appendChild(row);
     });
