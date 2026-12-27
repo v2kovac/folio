@@ -604,7 +604,11 @@ export class DocumentViewer {
         store.setTool('select');
         requestAnimationFrame(() => {
           const el = host.overlayLayer.querySelector<HTMLElement>(`[data-overlay-id="${item.id}"] .overlay-text-edit`);
-          el?.focus();
+          if (el) {
+            el.contentEditable = 'true';
+            el.classList.add('is-editing');
+            el.focus();
+          }
         });
         return;
       }
@@ -905,7 +909,7 @@ export class DocumentViewer {
       } else if (ov.type === 'text') {
         const editor = document.createElement('div');
         editor.className = 'overlay-text-edit';
-        editor.contentEditable = 'true';
+        editor.contentEditable = 'false';
         editor.spellcheck = false;
         editor.textContent = ov.text;
         editor.dataset.placeholder = 'Type text...';
@@ -914,20 +918,14 @@ export class DocumentViewer {
         editor.style.color = ov.color;
         editor.style.fontWeight = ov.fontWeight;
         editor.addEventListener('pointerdown', (e) => {
-          if (selected) e.stopPropagation();
-        });
-        editor.addEventListener('focus', () => {
-          if (store.selectedOverlayId !== ov.id) {
-            store.selectedOverlayId = ov.id;
-            host.overlayLayer.querySelectorAll('.overlay-item').forEach((n) => {
-              n.classList.toggle('is-selected', (n as HTMLElement).dataset.overlayId === ov.id);
-            });
-          }
+          if (editor.isContentEditable) e.stopPropagation();
         });
         editor.addEventListener('input', () => {
           store.updateOverlay(ov.id, { text: editor.innerText }, false);
         });
         editor.addEventListener('blur', () => {
+          editor.contentEditable = 'false';
+          editor.classList.remove('is-editing');
           const text = editor.innerText.trim();
           if (!text) {
             store.deleteOverlay(ov.id);
@@ -939,16 +937,28 @@ export class DocumentViewer {
         el.appendChild(editor);
       }
 
-      // Drag to move
+      // Drag to move (with pointer capture so mobile scroll never steals an element drag)
       el.addEventListener('pointerdown', (e) => {
         if (store.tool !== 'select') return;
         const t = e.target as HTMLElement;
         if (t.classList.contains('resize-handle') || t.closest('.overlay-pill')) return;
-        if (t.classList.contains('overlay-text-edit') && document.activeElement === t) return;
+        if (t.classList.contains('overlay-text-edit') && t.isContentEditable) return;
 
         e.stopPropagation();
+        e.preventDefault();
+        try {
+          el.setPointerCapture(e.pointerId);
+        } catch {
+          // ignore if pointer capture isn't available
+        }
+
         const wasSelected = store.selectedOverlayId === ov.id;
-        store.selectOverlay(ov.id);
+        if (!wasSelected) {
+          store.selectedOverlayId = ov.id;
+          host.overlayLayer.querySelectorAll('.overlay-item').forEach((n) => {
+            n.classList.toggle('is-selected', (n as HTMLElement).dataset.overlayId === ov.id);
+          });
+        }
 
         const rect = host.wrapper.getBoundingClientRect();
         const startX = e.clientX;
@@ -961,7 +971,7 @@ export class DocumentViewer {
         const onMove = (me: PointerEvent) => {
           const dx = (me.clientX - startX) / rect.width;
           const dy = (me.clientY - startY) / rect.height;
-          if (!moved && Math.hypot(me.clientX - startX, me.clientY - startY) < 3) return;
+          if (!moved && Math.hypot(me.clientX - startX, me.clientY - startY) < 4) return;
           moved = true;
           if (!snapshotted) {
             store.snapshotForDrag();
@@ -975,18 +985,28 @@ export class DocumentViewer {
           el.style.top = `${ny * 100}%`;
         };
 
-        const onUp = () => {
-          window.removeEventListener('pointermove', onMove);
-          window.removeEventListener('pointerup', onUp);
+        const finish = () => {
+          el.removeEventListener('pointermove', onMove);
+          el.removeEventListener('pointerup', finish);
+          el.removeEventListener('pointercancel', finish);
           if (moved) {
             store.updateOverlay(ov.id, { x: ov.x, y: ov.y }, false);
+            this.renderPageOverlays(host);
           } else if (wasSelected && ov.type === 'text') {
-            el.querySelector<HTMLElement>('.overlay-text-edit')?.focus();
+            const ed = el.querySelector<HTMLElement>('.overlay-text-edit');
+            if (ed) {
+              ed.contentEditable = 'true';
+              ed.classList.add('is-editing');
+              ed.focus();
+            }
+          } else if (!wasSelected) {
+            store.emit('overlays');
           }
         };
 
-        window.addEventListener('pointermove', onMove);
-        window.addEventListener('pointerup', onUp);
+        el.addEventListener('pointermove', onMove);
+        el.addEventListener('pointerup', finish);
+        el.addEventListener('pointercancel', finish);
       });
 
       if (selected) {
@@ -996,6 +1016,11 @@ export class DocumentViewer {
         handle.addEventListener('pointerdown', (e) => {
           e.stopPropagation();
           e.preventDefault();
+          try {
+            handle.setPointerCapture(e.pointerId);
+          } catch {
+            // ignore
+          }
           const rect = host.wrapper.getBoundingClientRect();
           const startX = e.clientX;
           const startY = e.clientY;
@@ -1008,39 +1033,54 @@ export class DocumentViewer {
           const onMove = (me: PointerEvent) => {
             const dx = (me.clientX - startX) / rect.width;
             const dy = (me.clientY - startY) / rect.height;
-            const nw = Math.max(0.02, Math.min(1 - ov.x, origW + dx));
+            const nw = Math.max(0.025, Math.min(1 - ov.x, origW + dx));
             const nh = lockAspect
-              ? Math.max(0.02, Math.min(1 - ov.y, nw * aspect))
-              : Math.max(0.015, Math.min(1 - ov.y, origH + dy));
+              ? Math.max(0.025, Math.min(1 - ov.y, nw * aspect))
+              : Math.max(0.018, Math.min(1 - ov.y, origH + dy));
             ov.w = nw;
             ov.h = nh;
             el.style.width = `${nw * 100}%`;
             el.style.height = `${nh * 100}%`;
           };
 
-          const onUp = () => {
-            window.removeEventListener('pointermove', onMove);
-            window.removeEventListener('pointerup', onUp);
+          const finishResize = () => {
+            handle.removeEventListener('pointermove', onMove);
+            handle.removeEventListener('pointerup', finishResize);
+            handle.removeEventListener('pointercancel', finishResize);
             store.updateOverlay(ov.id, { w: ov.w, h: ov.h }, false);
           };
 
-          window.addEventListener('pointermove', onMove);
-          window.addEventListener('pointerup', onUp);
+          handle.addEventListener('pointermove', onMove);
+          handle.addEventListener('pointerup', finishResize);
+          handle.addEventListener('pointercancel', finishResize);
         });
         el.appendChild(handle);
-        el.appendChild(this.buildSelectionPill(ov));
+        el.appendChild(this.buildSelectionPill(ov, el));
       }
 
       host.overlayLayer.appendChild(el);
     }
   }
 
-  private buildSelectionPill(ov: OverlayItem): HTMLDivElement {
+  private buildSelectionPill(ov: OverlayItem, hostEl: HTMLElement): HTMLDivElement {
     const pill = document.createElement('div');
-    pill.className = 'overlay-pill';
+    pill.className = `overlay-pill${ov.y < 0.09 ? ' is-below' : ''}`;
     pill.addEventListener('pointerdown', (e) => e.stopPropagation());
 
     if (ov.type === 'text') {
+      const edit = document.createElement('button');
+      edit.type = 'button';
+      edit.className = 'pill-btn';
+      edit.title = 'Edit text';
+      edit.innerHTML = iconSvg('pencil', 13);
+      edit.addEventListener('click', () => {
+        const ed = hostEl.querySelector<HTMLElement>('.overlay-text-edit');
+        if (ed) {
+          ed.contentEditable = 'true';
+          ed.classList.add('is-editing');
+          ed.focus();
+        }
+      });
       const dec = this.pillBtn('A-', 'Smaller font', () =>
         store.updateOverlay(ov.id, { fontSize: Math.max(8, ov.fontSize - 2) }, true)
       );
@@ -1051,7 +1091,7 @@ export class DocumentViewer {
         store.updateOverlay(ov.id, { fontWeight: ov.fontWeight === 'bold' ? 'normal' : 'bold' }, true)
       );
       if (ov.fontWeight === 'bold') bold.classList.add('is-active');
-      pill.append(dec, inc, bold);
+      pill.append(edit, dec, inc, bold);
 
       for (const c of TEXT_COLORS) {
         const dot = document.createElement('button');

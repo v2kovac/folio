@@ -949,6 +949,13 @@ button {
   position: absolute;
   border-radius: 2px;
   cursor: move;
+  touch-action: none;
+}
+
+.overlay-item::before {
+  content: '';
+  position: absolute;
+  inset: -6px;
 }
 
 .overlay-item.is-selected {
@@ -962,6 +969,7 @@ button {
 }
 
 .overlay-text-edit {
+  position: relative;
   width: 100%;
   min-height: 100%;
   outline: none;
@@ -969,8 +977,16 @@ button {
   white-space: pre-wrap;
   word-break: break-word;
   padding: 1px 3px;
+  cursor: move;
+  user-select: none;
+  pointer-events: none;
+}
+
+.overlay-text-edit.is-editing {
   cursor: text;
   user-select: text;
+  pointer-events: auto;
+  touch-action: auto;
 }
 
 .overlay-text-edit:empty::before {
@@ -1033,6 +1049,11 @@ button {
   box-shadow: var(--shadow-md);
   white-space: nowrap;
   z-index: 15;
+}
+
+.overlay-pill.is-below {
+  bottom: auto;
+  top: calc(100% + 12px);
 }
 
 .pill-btn {
@@ -1574,6 +1595,22 @@ button {
   .sig-saved-del {
     opacity: 1;
   }
+
+  .overlay-item::before {
+    inset: -11px;
+  }
+
+  .resize-handle {
+    right: -16px;
+    bottom: -16px;
+    width: 32px;
+    height: 32px;
+  }
+
+  .resize-handle::after {
+    width: 14px;
+    height: 14px;
+  }
 }
 
 @media (max-width: 768px) {
@@ -1629,7 +1666,8 @@ button {
 
   .save-badge,
   .zoom-group,
-  .history-group [data-redo] {
+  .history-group [data-redo],
+  [data-theme-toggle] {
     display: none !important;
   }
 
@@ -1638,13 +1676,26 @@ button {
     padding: 0;
   }
 
+  .history-group [data-undo] {
+    width: 40px;
+    height: 36px;
+    border-radius: 9px;
+    background: var(--bg-subtle);
+    color: var(--text);
+  }
+
+  .history-group [data-undo] svg {
+    width: 18px;
+    height: 18px;
+  }
+
   .palette-trigger {
     min-width: 0;
-    width: 32px;
-    height: 32px;
+    width: 36px;
+    height: 36px;
     padding: 0;
     justify-content: center;
-    border-radius: 8px;
+    border-radius: 9px;
   }
 
   .palette-trigger span,
@@ -1653,15 +1704,15 @@ button {
   }
 
   .icon-btn {
-    width: 32px;
-    height: 32px;
+    width: 34px;
+    height: 34px;
   }
 
   .topbar-right .btn-primary {
-    height: 32px;
-    padding: 0 9px;
+    height: 36px;
+    padding: 0 11px;
     gap: 5px;
-    font-size: 12px;
+    font-size: 12.5px;
   }
 
   /* Slide-over page sidebar drawer on mobile */
