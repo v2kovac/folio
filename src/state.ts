@@ -106,7 +106,7 @@ class AppStore {
   }
 
   setZoom(zoom: number): void {
-    const clamped = Math.max(0.4, Math.min(3, Math.round(zoom * 100) / 100));
+    const clamped = Math.max(0.25, Math.min(3, Math.round(zoom * 100) / 100));
     if (clamped === this.zoom) return;
     this.zoom = clamped;
     this.emit('ui');

@@ -78,6 +78,12 @@ appEl.innerHTML = `
     <div class="editor-shell" hidden></div>
   </main>
 
+  <div class="mobile-zoom-pill doc-only" hidden>
+    <button type="button" class="icon-btn" data-m-zoom-out aria-label="Zoom out">${iconSvg('minus', 14)}</button>
+    <button type="button" class="zoom-label" data-m-zoom-fit aria-label="Fit to width">Fit</button>
+    <button type="button" class="icon-btn" data-m-zoom-in aria-label="Zoom in">${iconSvg('plus', 14)}</button>
+  </div>
+
   <nav class="tool-dock doc-only" aria-label="Editing tools" hidden></nav>
 
   <div class="drop-overlay" hidden>
@@ -99,6 +105,7 @@ const toolDockEl = appEl.querySelector<HTMLElement>('.tool-dock')!;
 const docTitleInput = appEl.querySelector<HTMLInputElement>('.doc-title-input')!;
 const saveBadgeEl = appEl.querySelector<HTMLElement>('[data-save-badge]')!;
 const zoomLabelEl = appEl.querySelector<HTMLButtonElement>('[data-zoom-fit]')!;
+const mobileZoomLabelEl = appEl.querySelector<HTMLButtonElement>('[data-m-zoom-fit]')!;
 const undoBtn = appEl.querySelector<HTMLButtonElement>('[data-undo]')!;
 const redoBtn = appEl.querySelector<HTMLButtonElement>('[data-redo]')!;
 const themeBtn = appEl.querySelector<HTMLButtonElement>('[data-theme-toggle]')!;
@@ -300,6 +307,9 @@ appEl.querySelector('[data-palette-trigger]')!.addEventListener('click', () => p
 appEl.querySelector('[data-zoom-out]')!.addEventListener('click', () => store.setZoom(store.zoom - 0.15));
 appEl.querySelector('[data-zoom-in]')!.addEventListener('click', () => store.setZoom(store.zoom + 0.15));
 zoomLabelEl.addEventListener('click', () => commandActions.fitWidth());
+appEl.querySelector('[data-m-zoom-out]')!.addEventListener('click', () => store.setZoom(store.zoom - 0.15));
+appEl.querySelector('[data-m-zoom-in]')!.addEventListener('click', () => store.setZoom(store.zoom + 0.15));
+mobileZoomLabelEl.addEventListener('click', () => commandActions.fitWidth());
 undoBtn.addEventListener('click', () => store.undo());
 redoBtn.addEventListener('click', () => store.redo());
 themeBtn.addEventListener('click', () => commandActions.toggleTheme());
@@ -468,7 +478,9 @@ function syncShell(): void {
     document.title = 'Folio — Fast Local PDF Editor';
   }
 
-  zoomLabelEl.textContent = `${Math.round(store.zoom * 100)}%`;
+  const zoomText = `${Math.round(store.zoom * 100)}%`;
+  zoomLabelEl.textContent = zoomText;
+  mobileZoomLabelEl.textContent = zoomText;
   undoBtn.disabled = !store.canUndo;
   redoBtn.disabled = !store.canRedo;
   saveBadgeEl.textContent = store.saveStatus === 'saving' ? 'Saving…' : 'Saved';
@@ -558,6 +570,10 @@ if ('serviceWorker' in navigator && import.meta.env.PROD) {
     navigator.serviceWorker.register('./sw.js').catch(() => {});
   });
 }
+
+// Prevent iOS Safari/Chrome page-level pinch-zoom from blowing up the topbar/dock
+document.addEventListener('gesturestart', (e) => e.preventDefault(), { passive: false });
+document.addEventListener('gesturechange', (e) => e.preventDefault(), { passive: false });
 
 // Boot
 void store.init().then(() => {

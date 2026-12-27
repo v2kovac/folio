@@ -44,6 +44,8 @@ export class DocumentViewer {
       }
     });
 
+    this.bindTouchZoom();
+
     this.observer = new IntersectionObserver(
       (entries) => {
         let bestIdx = -1;
@@ -75,9 +77,118 @@ export class DocumentViewer {
     if (!doc || doc.pages.length === 0) return 1;
     const first = this.hosts.get(doc.pages[0].id);
     const pageW = first?.baseWidth || 612;
-    const gutter = window.innerWidth <= 768 ? 24 : 72;
-    const avail = Math.max(260, this.el.clientWidth - gutter);
-    return Math.max(0.3, Math.min(2.2, avail / pageW));
+    const gutter = window.innerWidth <= 768 ? 20 : 72;
+    const avail = Math.max(240, this.el.clientWidth - gutter);
+    return Math.max(0.25, Math.min(2.2, avail / pageW));
+  }
+
+  private bindTouchZoom(): void {
+    let pinching = false;
+    let startDist = 0;
+    let startZoom = 1;
+    let targetZoom = 1;
+    let startScrollLeft = 0;
+    let startScrollTop = 0;
+    let midClientX = 0;
+    let midClientY = 0;
+    let lastTapTime = 0;
+    let lastTapX = 0;
+    let lastTapY = 0;
+
+    const getTouchDist = (t1: Touch, t2: Touch) => Math.hypot(t2.clientX - t1.clientX, t2.clientY - t1.clientY);
+
+    this.el.addEventListener(
+      'touchstart',
+      (e) => {
+        if (e.touches.length === 2) {
+          e.preventDefault();
+          pinching = true;
+          startDist = Math.max(10, getTouchDist(e.touches[0], e.touches[1]));
+          startZoom = store.zoom;
+          targetZoom = startZoom;
+          startScrollLeft = this.el.scrollLeft;
+          startScrollTop = this.el.scrollTop;
+          midClientX = (e.touches[0].clientX + e.touches[1].clientX) / 2;
+          midClientY = (e.touches[0].clientY + e.touches[1].clientY) / 2;
+          this.stack.style.transformOrigin = '0 0';
+          this.stack.style.willChange = 'transform';
+          return;
+        }
+
+        // Double-tap to toggle Fit Width <-> Zoomed In (only in select mode, not on inputs/buttons)
+        if (e.touches.length === 1 && store.tool === 'select') {
+          const target = e.target as HTMLElement | null;
+          if (target?.closest('input, textarea, select, button, .overlay-item')) return;
+          const now = Date.now();
+          const t = e.touches[0];
+          if (now - lastTapTime < 300 && Math.hypot(t.clientX - lastTapX, t.clientY - lastTapY) < 28) {
+            e.preventDefault();
+            lastTapTime = 0;
+            const fit = Math.round(this.getFitWidthScale() * 100) / 100;
+            const isNearFit = Math.abs(store.zoom - fit) < 0.08;
+            const nextZoom = isNearFit ? Math.min(2.2, Math.round(fit * 1.75 * 100) / 100) : fit;
+            this.zoomAroundPoint(nextZoom, t.clientX, t.clientY);
+          } else {
+            lastTapTime = now;
+            lastTapX = t.clientX;
+            lastTapY = t.clientY;
+          }
+        }
+      },
+      { passive: false }
+    );
+
+    this.el.addEventListener(
+      'touchmove',
+      (e) => {
+        if (!pinching || e.touches.length !== 2) return;
+        e.preventDefault();
+        const dist = Math.max(10, getTouchDist(e.touches[0], e.touches[1]));
+        const minZoom = Math.min(0.4, this.getFitWidthScale() * 0.75);
+        targetZoom = Math.max(minZoom, Math.min(3, startZoom * (dist / startDist)));
+        const visualRatio = targetZoom / startZoom;
+
+        const rect = this.el.getBoundingClientRect();
+        const curMidX = (e.touches[0].clientX + e.touches[1].clientX) / 2;
+        const curMidY = (e.touches[0].clientY + e.touches[1].clientY) / 2;
+        const originX = startScrollLeft + (midClientX - rect.left);
+        const originY = startScrollTop + (midClientY - rect.top);
+        const tx = curMidX - midClientX + originX * (1 - visualRatio);
+        const ty = curMidY - midClientY + originY * (1 - visualRatio);
+
+        this.stack.style.transform = `translate3d(${tx.toFixed(1)}px, ${ty.toFixed(1)}px, 0) scale(${visualRatio.toFixed(4)})`;
+      },
+      { passive: false }
+    );
+
+    const finishPinch = () => {
+      if (!pinching) return;
+      pinching = false;
+      this.stack.style.transform = '';
+      this.stack.style.transformOrigin = '';
+      this.stack.style.willChange = '';
+      const committed = Math.round(targetZoom * 100) / 100;
+      if (Math.abs(committed - startZoom) >= 0.01) {
+        this.zoomAroundPoint(committed, midClientX, midClientY);
+      }
+    };
+
+    this.el.addEventListener('touchend', finishPinch);
+    this.el.addEventListener('touchcancel', finishPinch);
+  }
+
+  zoomAroundPoint(nextZoom: number, clientX: number, clientY: number): void {
+    const prevZoom = store.zoom;
+    if (Math.abs(nextZoom - prevZoom) < 0.005) return;
+    const rect = this.el.getBoundingClientRect();
+    const contentX = this.el.scrollLeft + (clientX - rect.left);
+    const contentY = this.el.scrollTop + (clientY - rect.top);
+    const ratio = nextZoom / prevZoom;
+    store.setZoom(nextZoom);
+    requestAnimationFrame(() => {
+      this.el.scrollLeft = Math.max(0, contentX * ratio - (clientX - rect.left));
+      this.el.scrollTop = Math.max(0, contentY * ratio - (clientY - rect.top));
+    });
   }
 
   scrollToPage(index: number): void {
@@ -163,6 +274,7 @@ export class DocumentViewer {
       host.wrapper.style.height = `${host.baseHeight * zoom}px`;
       host.canvas.style.width = `${host.baseWidth * zoom}px`;
       host.canvas.style.height = `${host.baseHeight * zoom}px`;
+      this.syncFormScales(host);
       this.syncDetectedScales(host);
       this.renderPageOverlays(host);
     }
@@ -233,11 +345,24 @@ export class DocumentViewer {
     }
   }
 
+  private syncFormScales(host: PageHost): void {
+    const pageH = host.baseHeight * store.zoom;
+    host.formLayer.querySelectorAll<HTMLElement>('[data-form-height]').forEach((el) => {
+      const normH = Number(el.dataset.formHeight) || 0.03;
+      const isMulti = el.dataset.formMulti === '1';
+      const pxH = normH * pageH;
+      const fontSize = isMulti
+        ? Math.max(8, Math.min(13.5, 10.5 * (host.baseHeight / 792) * store.zoom))
+        : Math.max(7.5, Math.min(13.5, pxH * 0.56));
+      el.style.fontSize = `${fontSize.toFixed(1)}px`;
+    });
+  }
+
   private syncDetectedScales(host: PageHost): void {
     const scaleRatio = (host.baseHeight / 792) * store.zoom;
     host.detectedLayer.querySelectorAll<HTMLElement>('[data-base-font]').forEach((el) => {
       const baseFont = Number(el.dataset.baseFont) || 12;
-      el.style.fontSize = `${Math.max(10, baseFont * scaleRatio)}px`;
+      el.style.fontSize = `${Math.max(8, baseFont * scaleRatio).toFixed(1)}px`;
     });
   }
 
@@ -398,6 +523,7 @@ export class DocumentViewer {
       } else if (field.fieldType === 'Ch' && field.options && field.options.length > 0) {
         const select = document.createElement('select');
         select.className = 'pdf-form-input pdf-form-select';
+        select.dataset.formHeight = String(field.h);
         for (const opt of field.options) {
           const o = document.createElement('option');
           o.value = opt.exportValue;
@@ -412,6 +538,8 @@ export class DocumentViewer {
       } else if (field.multiLine) {
         const ta = document.createElement('textarea');
         ta.className = 'pdf-form-input pdf-form-textarea';
+        ta.dataset.formHeight = String(field.h);
+        ta.dataset.formMulti = '1';
         ta.value = String(currentVal ?? '');
         ta.placeholder = '';
         ta.addEventListener('input', () => {
@@ -422,6 +550,7 @@ export class DocumentViewer {
         const input = document.createElement('input');
         input.type = 'text';
         input.className = 'pdf-form-input';
+        input.dataset.formHeight = String(field.h);
         input.value = String(currentVal ?? '');
         input.addEventListener('input', () => {
           store.setFormValue(field.name, input.value);
@@ -431,6 +560,8 @@ export class DocumentViewer {
 
       host.formLayer.appendChild(wrap);
     }
+
+    this.syncFormScales(host);
   }
 
   private bindPageInteractions(host: PageHost): void {

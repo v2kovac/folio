@@ -337,14 +337,11 @@ export async function detectFillableFields(
         .map((t) => t.str)
         .join(' ')
         .toLowerCase();
-      // Skip boxes that look explicitly like signature-only pads if user wants Sign tool,
-      // OR keep them typeable too with subtle placeholder!
       const isSigHint = insideText.includes('sign');
       tryAdd(
         isSigHint ? 'text' : 'textarea',
         { x: r.x + 4, y: r.y + 4, w: r.w - 8, h: Math.max(24, r.h - 22) },
-        12,
-        isSigHint ? 'Type or use Sign tool' : undefined
+        12
       );
     }
   }

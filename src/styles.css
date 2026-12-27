@@ -52,8 +52,11 @@ body,
 #app {
   height: 100%;
   height: 100dvh;
+  width: 100%;
+  max-width: 100vw;
   margin: 0;
   padding: 0;
+  overscroll-behavior: none;
 }
 
 body {
@@ -718,6 +721,8 @@ button {
   flex-direction: column;
   align-items: center;
   gap: 24px;
+  width: max-content;
+  min-width: 100%;
 }
 
 .pdf-page {
@@ -846,38 +851,80 @@ button {
 .pdf-form-input {
   width: 100%;
   height: 100%;
-  border: 1px solid transparent;
-  background: rgba(79, 70, 229, 0.05);
+  border: 1px solid #d4d7df;
+  background: #f8f9fc;
   color: #111827;
-  padding: 1px 5px;
+  padding: 0 4px;
   border-radius: 2px;
-  font-size: 12px;
+  line-height: 1.2;
   outline: none;
-  transition: background 0.1s, border-color 0.1s;
+  transition: background 0.1s, border-color 0.1s, box-shadow 0.1s;
 }
 
 .pdf-form-input:hover {
-  background: rgba(79, 70, 229, 0.09);
+  background: #f1f3fa;
+  border-color: #a5b4fc;
 }
 
 .pdf-form-input:focus {
-  background: rgba(255, 255, 255, 0.94);
+  background: #ffffff;
   border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+.pdf-form-select {
+  appearance: none;
+  -webkit-appearance: none;
+  padding: 0 18px 0 5px;
+  text-overflow: ellipsis;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%2352525b' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 4px center;
+  background-size: 11px 11px;
+  cursor: pointer;
 }
 
 .pdf-form-textarea {
   resize: none;
-  padding: 4px 6px;
+  padding: 4px 5px;
   line-height: 1.35;
 }
 
 .pdf-form-checkbox,
 .pdf-form-radio {
+  appearance: none;
+  -webkit-appearance: none;
   width: 100%;
   height: 100%;
   margin: 0;
-  accent-color: var(--accent);
+  padding: 0;
+  border: 1.5px solid #9ca3af;
+  background: #ffffff;
   cursor: pointer;
+  display: block;
+  transition: background 0.1s, border-color 0.1s;
+}
+
+.pdf-form-checkbox {
+  border-radius: 3px;
+}
+
+.pdf-form-radio {
+  border-radius: 50%;
+}
+
+.pdf-form-checkbox:checked {
+  background-color: var(--accent);
+  border-color: var(--accent);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23ffffff' stroke-width='3.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='4 13 10 19 20 5'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: center;
+  background-size: 80% 80%;
+}
+
+.pdf-form-radio:checked {
+  border-color: var(--accent);
+  background: radial-gradient(circle, var(--accent) 45%, #ffffff 48%);
 }
 
 /* Overlays */
@@ -1030,6 +1077,10 @@ button {
   inset: 0;
   width: 100%;
   height: 100%;
+}
+
+.mobile-zoom-pill {
+  display: none;
 }
 
 /* Floating Bottom Tool Dock */
@@ -1496,9 +1547,12 @@ button {
 
 @media (max-width: 768px) {
   .topbar {
-    height: 52px;
-    padding: 0 10px;
-    gap: 6px;
+    height: 50px;
+    width: 100%;
+    max-width: 100vw;
+    overflow: hidden;
+    padding: 0 8px;
+    gap: 4px;
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -1507,7 +1561,7 @@ button {
   .topbar-left {
     flex: 1;
     min-width: 0;
-    gap: 4px;
+    gap: 2px;
   }
 
   .topbar-center {
@@ -1516,11 +1570,12 @@ button {
 
   .topbar-right {
     flex-shrink: 0;
-    gap: 4px;
+    gap: 3px;
   }
 
   .brand-btn {
-    padding: 4px;
+    padding: 3px;
+    flex-shrink: 0;
   }
 
   .brand-name {
@@ -1537,8 +1592,8 @@ button {
     width: 100%;
     max-width: none;
     min-width: 0;
-    font-size: 14px;
-    padding: 4px 6px;
+    font-size: 13.5px;
+    padding: 4px;
   }
 
   .save-badge,
@@ -1554,8 +1609,8 @@ button {
 
   .palette-trigger {
     min-width: 0;
-    width: 34px;
-    height: 34px;
+    width: 32px;
+    height: 32px;
     padding: 0;
     justify-content: center;
     border-radius: 8px;
@@ -1567,20 +1622,21 @@ button {
   }
 
   .icon-btn {
-    width: 34px;
-    height: 34px;
+    width: 32px;
+    height: 32px;
   }
 
   .topbar-right .btn-primary {
-    height: 34px;
-    padding: 0 10px;
-    font-size: 12.5px;
+    height: 32px;
+    padding: 0 9px;
+    gap: 5px;
+    font-size: 12px;
   }
 
   /* Slide-over page sidebar drawer on mobile */
   .sidebar {
     position: fixed;
-    top: 52px;
+    top: 50px;
     bottom: 0;
     left: 0;
     width: 204px;
@@ -1591,7 +1647,7 @@ button {
   .sidebar-backdrop {
     display: block;
     position: fixed;
-    inset: 52px 0 0 0;
+    inset: 50px 0 0 0;
     background: rgba(0, 0, 0, 0.42);
     backdrop-filter: blur(2px);
     z-index: 30;
@@ -1599,15 +1655,15 @@ button {
 
   /* Spacious document canvas on mobile */
   .viewer-scroll {
-    padding: 14px 12px calc(92px + env(safe-area-inset-bottom, 0px));
+    padding: 12px 10px calc(118px + env(safe-area-inset-bottom, 0px));
   }
 
   .viewer-stack {
-    gap: 14px;
+    gap: 12px;
   }
 
   .overlay-pill {
-    max-width: calc(100vw - 24px);
+    max-width: calc(100vw - 20px);
     overflow-x: auto;
     padding: 5px 7px;
   }
@@ -1617,7 +1673,40 @@ button {
     min-width: 28px;
   }
 
-  /* Thumb-friendly labeled bottom tool dock */
+  /* Floating mobile zoom pill above dock */
+  .mobile-zoom-pill {
+    position: fixed;
+    right: 10px;
+    bottom: calc(68px + env(safe-area-inset-bottom, 0px));
+    display: inline-flex;
+    align-items: center;
+    gap: 1px;
+    padding: 3px;
+    border-radius: 999px;
+    background: var(--bg-elevated);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+    border: 1px solid var(--border);
+    box-shadow: var(--shadow-md);
+    z-index: 26;
+  }
+
+  .mobile-zoom-pill .icon-btn {
+    width: 28px;
+    height: 28px;
+    border-radius: 999px;
+  }
+
+  .mobile-zoom-pill .zoom-label {
+    height: 28px;
+    min-width: 42px;
+    padding: 0 5px;
+    font-size: 11.5px;
+    font-weight: 500;
+    border-radius: 999px;
+  }
+
+  /* Tight 8-tool bottom dock that fits cleanly on standard phones */
   .tool-dock {
     bottom: 0;
     left: 0;
@@ -1625,13 +1714,13 @@ button {
     transform: none;
     max-width: none;
     width: 100%;
-    border-radius: 16px 16px 0 0;
+    border-radius: 14px 14px 0 0;
     border-left: none;
     border-right: none;
     border-bottom: none;
-    padding: 6px 8px calc(8px + env(safe-area-inset-bottom, 0px));
-    gap: 4px;
-    justify-content: flex-start;
+    padding: 5px 4px calc(7px + env(safe-area-inset-bottom, 0px));
+    gap: 2px;
+    justify-content: space-between;
     -webkit-overflow-scrolling: touch;
     scrollbar-width: none;
   }
@@ -1643,17 +1732,18 @@ button {
   .dock-btn {
     flex-direction: column;
     gap: 3px;
-    height: 48px;
-    min-width: 56px;
-    padding: 6px 8px;
-    border-radius: 10px;
-    flex-shrink: 0;
+    height: 46px;
+    min-width: 44px;
+    flex: 1 0 44px;
+    padding: 5px 2px;
+    border-radius: 9px;
   }
 
   .dock-btn span {
     display: block;
-    font-size: 10.5px;
+    font-size: 9.5px;
     line-height: 1;
+    letter-spacing: -0.01em;
   }
 
   /* Home screen mobile */

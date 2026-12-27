@@ -88,6 +88,7 @@ export async function renderPageToCanvas(
     canvas,
     canvasContext: ctx,
     viewport: renderViewport,
+    annotationMode: pdfjsLib.AnnotationMode.ENABLE,
   });
   activeRenders.set(canvas, task);
 
@@ -215,6 +216,11 @@ export async function generateThumbnail(
   ctx.fillStyle = '#ffffff';
   ctx.fillRect(0, 0, canvas.width, canvas.height);
 
-  await page.render({ canvas, canvasContext: ctx, viewport: vp }).promise;
+  await page.render({
+    canvas,
+    canvasContext: ctx,
+    viewport: vp,
+    annotationMode: pdfjsLib.AnnotationMode.ENABLE,
+  }).promise;
   return canvas.toDataURL('image/jpeg', 0.82);
 }
