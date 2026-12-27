@@ -1,0 +1,207 @@
+import * as pdfjsLib from 'pdfjs-dist';
+import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
+import type { PDFDocumentProxy, RenderTask } from 'pdfjs-dist/types/src/display/api';
+import type { FormFieldInfo, Rotation } from '../types';
+
+pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
+
+const docCache = new Map<string, Promise<PDFDocumentProxy>>();
+const activeRenders = new WeakMap<HTMLCanvasElement, RenderTask>();
+
+export function loadPdfProxy(docId: string, buffer: ArrayBuffer): Promise<PDFDocumentProxy> {
+  const existing = docCache.get(docId);
+  if (existing) return existing;
+
+  // Always copy the buffer because pdf.js transfers/detaches ArrayBuffers to its worker
+  const copy = new Uint8Array(buffer.slice(0));
+  const promise = pdfjsLib.getDocument({ data: copy }).promise;
+  docCache.set(docId, promise);
+  return promise;
+}
+
+export function clearPdfProxyCache(docId?: string): void {
+  if (docId) {
+    const p = docCache.get(docId);
+    docCache.delete(docId);
+    p?.then((d) => d.destroy()).catch(() => {});
+  } else {
+    for (const p of docCache.values()) {
+      p.then((d) => d.destroy()).catch(() => {});
+    }
+    docCache.clear();
+  }
+}
+
+export async function getPageSize(
+  docId: string,
+  buffer: ArrayBuffer,
+  pageIndex: number,
+  extraRotation: Rotation
+): Promise<{ width: number; height: number; baseRotation: number }> {
+  const pdf = await loadPdfProxy(docId, buffer);
+  const page = await pdf.getPage(pageIndex + 1);
+  const totalRotation = (page.rotate + extraRotation) % 360;
+  const vp = page.getViewport({ scale: 1, rotation: totalRotation });
+  return { width: vp.width, height: vp.height, baseRotation: page.rotate };
+}
+
+export async function renderPageToCanvas(
+  canvas: HTMLCanvasElement,
+  docId: string,
+  buffer: ArrayBuffer,
+  pageIndex: number,
+  extraRotation: Rotation,
+  cssScale: number
+): Promise<{ width: number; height: number }> {
+  const prevTask = activeRenders.get(canvas);
+  if (prevTask) {
+    try {
+      prevTask.cancel();
+    } catch {
+      // ignore cancellation error
+    }
+  }
+
+  const pdf = await loadPdfProxy(docId, buffer);
+  const page = await pdf.getPage(pageIndex + 1);
+  const totalRotation = (page.rotate + extraRotation) % 360;
+
+  const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+  const cssViewport = page.getViewport({ scale: cssScale, rotation: totalRotation });
+  const renderViewport = page.getViewport({ scale: cssScale * dpr, rotation: totalRotation });
+
+  canvas.width = Math.max(1, Math.floor(renderViewport.width));
+  canvas.height = Math.max(1, Math.floor(renderViewport.height));
+  canvas.style.width = `${cssViewport.width}px`;
+  canvas.style.height = `${cssViewport.height}px`;
+
+  const ctx = canvas.getContext('2d', { alpha: false });
+  if (!ctx) {
+    return { width: cssViewport.width, height: cssViewport.height };
+  }
+
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  const task = page.render({
+    canvas,
+    canvasContext: ctx,
+    viewport: renderViewport,
+  });
+  activeRenders.set(canvas, task);
+
+  try {
+    await task.promise;
+  } catch (err: unknown) {
+    if (err && typeof err === 'object' && 'name' in err && err.name === 'RenderingCancelledException') {
+      return { width: cssViewport.width, height: cssViewport.height };
+    }
+    throw err;
+  }
+
+  return { width: cssViewport.width, height: cssViewport.height };
+}
+
+export async function extractFormFields(
+  docId: string,
+  buffer: ArrayBuffer,
+  pageIndex: number,
+  extraRotation: Rotation
+): Promise<FormFieldInfo[]> {
+  const pdf = await loadPdfProxy(docId, buffer);
+  const page = await pdf.getPage(pageIndex + 1);
+  const totalRotation = (page.rotate + extraRotation) % 360;
+  const vp = page.getViewport({ scale: 1, rotation: totalRotation });
+  const annotations = await page.getAnnotations({ intent: 'display' });
+
+  const fields: FormFieldInfo[] = [];
+
+  for (const ann of annotations as Array<Record<string, unknown>>) {
+    if (ann.subtype !== 'Widget') continue;
+    const fieldType = ann.fieldType as string | undefined;
+    if (fieldType !== 'Tx' && fieldType !== 'Btn' && fieldType !== 'Ch') continue;
+    if (ann.pushButton) continue;
+
+    const rect = ann.rect as number[] | undefined;
+    if (!rect || rect.length !== 4) continue;
+
+    const [x1, y1, x2, y2] = vp.convertToViewportRectangle(rect);
+    const left = Math.min(x1, x2);
+    const top = Math.min(y1, y2);
+    const width = Math.abs(x2 - x1);
+    const height = Math.abs(y2 - y1);
+
+    if (width < 4 || height < 4) continue;
+
+    const name = String(ann.fieldName || ann.id || '');
+    if (!name) continue;
+
+    const checkBox = Boolean(ann.checkBox);
+    const radioButton = Boolean(ann.radioButton);
+    const exportValue = ann.exportValue ? String(ann.exportValue) : 'Yes';
+    const rawVal = ann.fieldValue;
+
+    let defaultValue: string | boolean = '';
+    if (checkBox) {
+      defaultValue = Boolean(rawVal && rawVal !== 'Off' && rawVal !== 'false');
+    } else if (radioButton) {
+      defaultValue = typeof rawVal === 'string' ? rawVal : '';
+    } else if (Array.isArray(rawVal)) {
+      defaultValue = rawVal[0] ? String(rawVal[0]) : '';
+    } else if (typeof rawVal === 'string') {
+      defaultValue = rawVal;
+    }
+
+    const options = Array.isArray(ann.options)
+      ? (ann.options as Array<{ exportValue?: string; displayValue?: string }>).map((o) => ({
+          exportValue: String(o.exportValue ?? o.displayValue ?? ''),
+          displayValue: String(o.displayValue ?? o.exportValue ?? ''),
+        }))
+      : undefined;
+
+    fields.push({
+      id: String(ann.id || `${name}_${fields.length}`),
+      name,
+      fieldType,
+      checkBox,
+      radioButton,
+      exportValue,
+      multiLine: Boolean(ann.multiLine),
+      options,
+      defaultValue,
+      x: left / vp.width,
+      y: top / vp.height,
+      w: width / vp.width,
+      h: height / vp.height,
+    });
+  }
+
+  return fields;
+}
+
+export async function generateThumbnail(
+  docId: string,
+  buffer: ArrayBuffer,
+  pageIndex = 0,
+  extraRotation: Rotation = 0
+): Promise<string> {
+  const pdf = await loadPdfProxy(docId, buffer);
+  const page = await pdf.getPage(pageIndex + 1);
+  const totalRotation = (page.rotate + extraRotation) % 360;
+  const baseVp = page.getViewport({ scale: 1, rotation: totalRotation });
+  const targetWidth = 280;
+  const scale = targetWidth / baseVp.width;
+  const vp = page.getViewport({ scale, rotation: totalRotation });
+
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, Math.floor(vp.width));
+  canvas.height = Math.max(1, Math.floor(vp.height));
+  const ctx = canvas.getContext('2d', { alpha: false });
+  if (!ctx) return '';
+
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  await page.render({ canvas, canvasContext: ctx, viewport: vp }).promise;
+  return canvas.toDataURL('image/jpeg', 0.82);
+}

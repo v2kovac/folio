@@ -1,0 +1,22 @@
+{
+  "name": "folio",
+  "version": "0.1.0",
+  "private": false,
+  "description": "Fast, local-only PDF editor, form filler, and signer with a command palette.",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "lucide": "^0.511.0",
+    "pdf-lib": "^1.17.1",
+    "pdfjs-dist": "^5.2.133"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.3",
+    "vite": "^6.3.5"
+  }
+}

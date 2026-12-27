@@ -1,0 +1,831 @@
+import { store, uid } from '../state';
+import { extractFormFields, getPageSize, renderPageToCanvas } from '../pdf/renderer';
+import type { FormFieldInfo, OverlayItem, PageSpec, TextOverlay } from '../types';
+import { iconSvg } from '../icons';
+
+const TEXT_COLORS = ['#111827', '#1d4ed8', '#dc2626', '#15803d'];
+const HIGHLIGHT_COLORS = ['#fde047', '#86efac', '#f9a8d4', '#93c5fd'];
+
+interface PageHost {
+  pageSpec: PageSpec;
+  wrapper: HTMLDivElement;
+  canvas: HTMLCanvasElement;
+  formLayer: HTMLDivElement;
+  overlayLayer: HTMLDivElement;
+  draftLayer: HTMLDivElement;
+  renderedScale: number;
+  baseWidth: number;
+  baseHeight: number;
+  formLoaded: boolean;
+}
+
+export class DocumentViewer {
+  el: HTMLDivElement;
+  private stack: HTMLDivElement;
+  private hosts = new Map<string, PageHost>();
+  private observer: IntersectionObserver;
+  private onNeedSignature: () => void;
+
+  constructor(onNeedSignature: () => void) {
+    this.onNeedSignature = onNeedSignature;
+
+    this.el = document.createElement('div');
+    this.el.className = 'viewer-scroll';
+    this.stack = document.createElement('div');
+    this.stack.className = 'viewer-stack';
+    this.el.appendChild(this.stack);
+
+    this.el.addEventListener('pointerdown', (e) => {
+      if (e.target === this.el || e.target === this.stack) {
+        store.selectOverlay(null);
+      }
+    });
+
+    this.observer = new IntersectionObserver(
+      (entries) => {
+        let bestIdx = -1;
+        let bestRatio = 0;
+        for (const entry of entries) {
+          const pageId = (entry.target as HTMLElement).dataset.pageId;
+          if (!pageId) continue;
+          const host = this.hosts.get(pageId);
+          if (!host) continue;
+          if (entry.isIntersecting) {
+            void this.ensureRendered(host);
+            if (entry.intersectionRatio > bestRatio) {
+              bestRatio = entry.intersectionRatio;
+              const idx = store.doc?.pages.findIndex((p) => p.id === pageId) ?? -1;
+              if (idx >= 0) bestIdx = idx;
+            }
+          }
+        }
+        if (bestIdx >= 0) {
+          store.setCurrentPage(bestIdx);
+        }
+      },
+      { root: this.el, rootMargin: '400px 0px', threshold: [0, 0.25, 0.5, 0.75] }
+    );
+  }
+
+  getFitWidthScale(): number {
+    const doc = store.doc;
+    if (!doc || doc.pages.length === 0) return 1;
+    const first = this.hosts.get(doc.pages[0].id);
+    const pageW = first?.baseWidth || 612;
+    const avail = Math.max(320, this.el.clientWidth - 72);
+    return Math.max(0.5, Math.min(2.2, avail / pageW));
+  }
+
+  scrollToPage(index: number): void {
+    const page = store.doc?.pages[index];
+    if (!page) return;
+    const host = this.hosts.get(page.id);
+    if (!host) return;
+    host.wrapper.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    store.setCurrentPage(index);
+  }
+
+  async rebuildPages(): Promise<void> {
+    this.observer.disconnect();
+    this.hosts.clear();
+    this.stack.innerHTML = '';
+
+    const doc = store.doc;
+    if (!doc) return;
+
+    for (let i = 0; i < doc.pages.length; i++) {
+      const spec = doc.pages[i];
+      const buf = doc.sourceDocs[spec.docId];
+      if (!buf) continue;
+
+      const size = await getPageSize(spec.docId, buf, spec.sourcePageIndex, spec.rotation);
+
+      const wrapper = document.createElement('div');
+      wrapper.className = 'pdf-page';
+      wrapper.dataset.pageId = spec.id;
+      wrapper.style.width = `${size.width * store.zoom}px`;
+      wrapper.style.height = `${size.height * store.zoom}px`;
+
+      const canvas = document.createElement('canvas');
+      canvas.className = 'pdf-canvas';
+
+      const formLayer = document.createElement('div');
+      formLayer.className = 'pdf-form-layer';
+
+      const overlayLayer = document.createElement('div');
+      overlayLayer.className = 'pdf-overlay-layer';
+
+      const draftLayer = document.createElement('div');
+      draftLayer.className = 'pdf-draft-layer';
+
+      wrapper.append(canvas, formLayer, overlayLayer, draftLayer);
+      this.stack.appendChild(wrapper);
+
+      const host: PageHost = {
+        pageSpec: spec,
+        wrapper,
+        canvas,
+        formLayer,
+        overlayLayer,
+        draftLayer,
+        renderedScale: 0,
+        baseWidth: size.width,
+        baseHeight: size.height,
+        formLoaded: false,
+      };
+      this.hosts.set(spec.id, host);
+      this.bindPageInteractions(host);
+      this.renderPageOverlays(host);
+      this.observer.observe(wrapper);
+
+      if (i < 2) {
+        void this.ensureRendered(host);
+      }
+    }
+
+    this.syncCursorClass();
+  }
+
+  syncZoom(): void {
+    const zoom = store.zoom;
+    for (const host of this.hosts.values()) {
+      host.wrapper.style.width = `${host.baseWidth * zoom}px`;
+      host.wrapper.style.height = `${host.baseHeight * zoom}px`;
+      host.canvas.style.width = `${host.baseWidth * zoom}px`;
+      host.canvas.style.height = `${host.baseHeight * zoom}px`;
+      this.renderPageOverlays(host);
+    }
+
+    // Re-render visible canvases crisply at new zoom
+    const viewRect = this.el.getBoundingClientRect();
+    for (const host of this.hosts.values()) {
+      const r = host.wrapper.getBoundingClientRect();
+      if (r.bottom >= viewRect.top - 400 && r.top <= viewRect.bottom + 400) {
+        void this.ensureRendered(host, true);
+      } else {
+        host.renderedScale = 0;
+      }
+    }
+  }
+
+  syncCursorClass(): void {
+    this.el.dataset.tool = store.tool;
+  }
+
+  renderAllOverlays(): void {
+    for (const host of this.hosts.values()) {
+      this.renderPageOverlays(host);
+    }
+  }
+
+  private async ensureRendered(host: PageHost, force = false): Promise<void> {
+    const doc = store.doc;
+    if (!doc) return;
+    const buf = doc.sourceDocs[host.pageSpec.docId];
+    if (!buf) return;
+
+    if (force || Math.abs(host.renderedScale - store.zoom) > 0.005) {
+      host.renderedScale = store.zoom;
+      await renderPageToCanvas(
+        host.canvas,
+        host.pageSpec.docId,
+        buf,
+        host.pageSpec.sourcePageIndex,
+        host.pageSpec.rotation,
+        store.zoom
+      ).catch(() => {});
+    }
+
+    if (!host.formLoaded) {
+      host.formLoaded = true;
+      const fields = await extractFormFields(
+        host.pageSpec.docId,
+        buf,
+        host.pageSpec.sourcePageIndex,
+        host.pageSpec.rotation
+      ).catch(() => [] as FormFieldInfo[]);
+      this.renderFormFields(host, fields);
+    }
+  }
+
+  private renderFormFields(host: PageHost, fields: FormFieldInfo[]): void {
+    host.formLayer.innerHTML = '';
+    const doc = store.doc;
+    if (!doc || fields.length === 0) return;
+
+    for (const field of fields) {
+      const stored = doc.formValues[field.name];
+      const currentVal = stored !== undefined ? stored : field.defaultValue;
+
+      const wrap = document.createElement('div');
+      wrap.className = 'form-field-wrap';
+      wrap.style.left = `${field.x * 100}%`;
+      wrap.style.top = `${field.y * 100}%`;
+      wrap.style.width = `${field.w * 100}%`;
+      wrap.style.height = `${field.h * 100}%`;
+
+      if (field.checkBox) {
+        const input = document.createElement('input');
+        input.type = 'checkbox';
+        input.className = 'pdf-form-checkbox';
+        input.checked = Boolean(currentVal);
+        input.title = field.name;
+        input.addEventListener('change', () => {
+          store.setFormValue(field.name, input.checked);
+        });
+        wrap.appendChild(input);
+      } else if (field.radioButton) {
+        const input = document.createElement('input');
+        input.type = 'radio';
+        input.name = `pdf_radio_${field.name}`;
+        input.className = 'pdf-form-radio';
+        input.checked = currentVal === field.exportValue;
+        input.addEventListener('change', () => {
+          if (input.checked && field.exportValue) {
+            store.setFormValue(field.name, field.exportValue);
+          }
+        });
+        wrap.appendChild(input);
+      } else if (field.fieldType === 'Ch' && field.options && field.options.length > 0) {
+        const select = document.createElement('select');
+        select.className = 'pdf-form-input pdf-form-select';
+        for (const opt of field.options) {
+          const o = document.createElement('option');
+          o.value = opt.exportValue;
+          o.textContent = opt.displayValue;
+          if (String(currentVal) === opt.exportValue) o.selected = true;
+          select.appendChild(o);
+        }
+        select.addEventListener('change', () => {
+          store.setFormValue(field.name, select.value);
+        });
+        wrap.appendChild(select);
+      } else if (field.multiLine) {
+        const ta = document.createElement('textarea');
+        ta.className = 'pdf-form-input pdf-form-textarea';
+        ta.value = String(currentVal ?? '');
+        ta.placeholder = '';
+        ta.addEventListener('input', () => {
+          store.setFormValue(field.name, ta.value);
+        });
+        wrap.appendChild(ta);
+      } else {
+        const input = document.createElement('input');
+        input.type = 'text';
+        input.className = 'pdf-form-input';
+        input.value = String(currentVal ?? '');
+        input.addEventListener('input', () => {
+          store.setFormValue(field.name, input.value);
+        });
+        wrap.appendChild(input);
+      }
+
+      host.formLayer.appendChild(wrap);
+    }
+  }
+
+  private bindPageInteractions(host: PageHost): void {
+    host.wrapper.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
+      const target = e.target as HTMLElement;
+
+      // Let native form inputs and overlay handles handle themselves when in select mode
+      if (store.tool === 'select') {
+        if (!target.closest('.overlay-item') && !target.closest('.overlay-pill')) {
+          store.selectOverlay(null);
+        }
+        return;
+      }
+
+      // Prevent stealing focus from overlay edits
+      if (target.closest('.overlay-pill')) return;
+
+      const rect = host.wrapper.getBoundingClientRect();
+      const nx = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+      const ny = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+      const pageId = host.pageSpec.id;
+
+      if (store.tool === 'text') {
+        e.preventDefault();
+        const item: TextOverlay = {
+          id: uid('ov'),
+          pageId,
+          type: 'text',
+          x: Math.min(0.75, nx),
+          y: Math.max(0, ny - 0.014),
+          w: 0.24,
+          h: 0.04,
+          text: '',
+          fontSize: 13,
+          color: '#111827',
+          fontWeight: 'normal',
+        };
+        store.addOverlay(item, true);
+        store.setTool('select');
+        requestAnimationFrame(() => {
+          const el = host.overlayLayer.querySelector<HTMLElement>(`[data-overlay-id="${item.id}"] .overlay-text-edit`);
+          el?.focus();
+        });
+        return;
+      }
+
+      if (store.tool === 'date') {
+        e.preventDefault();
+        const today = new Date().toLocaleDateString(undefined, {
+          year: 'numeric',
+          month: 'short',
+          day: 'numeric',
+        });
+        const item: TextOverlay = {
+          id: uid('ov'),
+          pageId,
+          type: 'text',
+          x: Math.min(0.8, nx),
+          y: Math.max(0, ny - 0.014),
+          w: 0.18,
+          h: 0.036,
+          text: today,
+          fontSize: 13,
+          color: '#111827',
+          fontWeight: 'normal',
+        };
+        store.addOverlay(item, true);
+        store.setTool('select');
+        return;
+      }
+
+      if (store.tool === 'check') {
+        e.preventDefault();
+        const sizeW = 0.032;
+        const sizeH = sizeW * (host.baseWidth / host.baseHeight);
+        store.addOverlay(
+          {
+            id: uid('ov'),
+            pageId,
+            type: 'check',
+            x: Math.max(0, Math.min(1 - sizeW, nx - sizeW / 2)),
+            y: Math.max(0, Math.min(1 - sizeH, ny - sizeH / 2)),
+            w: sizeW,
+            h: sizeH,
+            symbol: 'check',
+            color: '#111827',
+          },
+          true
+        );
+        return;
+      }
+
+      if (store.tool === 'signature') {
+        e.preventDefault();
+        const sigUrl = store.activeSignatureDataUrl;
+        if (!sigUrl) {
+          this.onNeedSignature();
+          return;
+        }
+        const img = new Image();
+        img.onload = () => {
+          const w = 0.24;
+          const aspect = img.height / Math.max(1, img.width);
+          const h = Math.min(0.22, w * aspect * (host.baseWidth / host.baseHeight));
+          store.addOverlay(
+            {
+              id: uid('ov'),
+              pageId,
+              type: 'signature',
+              x: Math.max(0, Math.min(1 - w, nx - w / 2)),
+              y: Math.max(0, Math.min(1 - h, ny - h / 2)),
+              w,
+              h,
+              dataUrl: sigUrl,
+            },
+            true
+          );
+          store.setTool('select');
+        };
+        img.src = sigUrl;
+        return;
+      }
+
+      if (store.tool === 'highlight' || store.tool === 'whiteout') {
+        e.preventDefault();
+        const toolKind = store.tool;
+        this.startBoxDraw(host, e, rect, (box) => {
+          if (box.w < 0.01 && box.h < 0.008) return;
+          if (toolKind === 'highlight') {
+            store.addOverlay(
+              {
+                id: uid('ov'),
+                pageId,
+                type: 'highlight',
+                ...box,
+                color: '#fde047',
+                opacity: 0.36,
+              },
+              true
+            );
+          } else {
+            store.addOverlay(
+              {
+                id: uid('ov'),
+                pageId,
+                type: 'whiteout',
+                ...box,
+                color: '#ffffff',
+              },
+              true
+            );
+          }
+        });
+        return;
+      }
+
+      if (store.tool === 'ink') {
+        e.preventDefault();
+        this.startInkDraw(host, e, rect);
+      }
+    });
+  }
+
+  private startBoxDraw(
+    host: PageHost,
+    startEvent: PointerEvent,
+    rect: DOMRect,
+    onDone: (box: { x: number; y: number; w: number; h: number }) => void
+  ): void {
+    const startX = (startEvent.clientX - rect.left) / rect.width;
+    const startY = (startEvent.clientY - rect.top) / rect.height;
+
+    const preview = document.createElement('div');
+    preview.className = `draft-box is-${store.tool}`;
+    host.draftLayer.appendChild(preview);
+
+    let box = { x: startX, y: startY, w: 0, h: 0 };
+
+    const onMove = (e: PointerEvent) => {
+      const cx = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+      const cy = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+      box = {
+        x: Math.min(startX, cx),
+        y: Math.min(startY, cy),
+        w: Math.abs(cx - startX),
+        h: Math.abs(cy - startY),
+      };
+      preview.style.left = `${box.x * 100}%`;
+      preview.style.top = `${box.y * 100}%`;
+      preview.style.width = `${box.w * 100}%`;
+      preview.style.height = `${box.h * 100}%`;
+    };
+
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      preview.remove();
+      onDone(box);
+    };
+
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  }
+
+  private startInkDraw(host: PageHost, startEvent: PointerEvent, rect: DOMRect): void {
+    const pts: Array<{ x: number; y: number }> = [
+      {
+        x: Math.max(0, Math.min(1, (startEvent.clientX - rect.left) / rect.width)),
+        y: Math.max(0, Math.min(1, (startEvent.clientY - rect.top) / rect.height)),
+      },
+    ];
+
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('class', 'draft-ink-svg');
+    svg.setAttribute('viewBox', '0 0 1000 1000');
+    svg.setAttribute('preserveAspectRatio', 'none');
+    const poly = document.createElementNS('http://www.w3.org/2000/svg', 'polyline');
+    poly.setAttribute('fill', 'none');
+    poly.setAttribute('stroke', '#111827');
+    poly.setAttribute('stroke-width', '3');
+    poly.setAttribute('stroke-linecap', 'round');
+    poly.setAttribute('stroke-linejoin', 'round');
+    svg.appendChild(poly);
+    host.draftLayer.appendChild(svg);
+
+    const updatePoly = () => {
+      poly.setAttribute('points', pts.map((p) => `${(p.x * 1000).toFixed(1)},${(p.y * 1000).toFixed(1)}`).join(' '));
+    };
+    updatePoly();
+
+    const onMove = (e: PointerEvent) => {
+      const p = {
+        x: Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)),
+        y: Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height)),
+      };
+      const last = pts[pts.length - 1];
+      if (Math.hypot(p.x - last.x, p.y - last.y) > 0.002) {
+        pts.push(p);
+        updatePoly();
+      }
+    };
+
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      svg.remove();
+      if (pts.length < 2) return;
+
+      let minX = 1;
+      let minY = 1;
+      let maxX = 0;
+      let maxY = 0;
+      for (const p of pts) {
+        if (p.x < minX) minX = p.x;
+        if (p.y < minY) minY = p.y;
+        if (p.x > maxX) maxX = p.x;
+        if (p.y > maxY) maxY = p.y;
+      }
+      const pad = 0.006;
+      const x = Math.max(0, minX - pad);
+      const y = Math.max(0, minY - pad);
+      const w = Math.max(0.015, Math.min(1 - x, maxX - minX + pad * 2));
+      const h = Math.max(0.015, Math.min(1 - y, maxY - minY + pad * 2));
+
+      const relPts = pts.map((p) => ({
+        x: (p.x - x) / w,
+        y: (p.y - y) / h,
+      }));
+
+      store.addOverlay(
+        {
+          id: uid('ov'),
+          pageId: host.pageSpec.id,
+          type: 'ink',
+          x,
+          y,
+          w,
+          h,
+          points: relPts,
+          color: '#111827',
+          strokeWidth: 2.2,
+        },
+        false
+      );
+    };
+
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  }
+
+  private renderPageOverlays(host: PageHost): void {
+    const doc = store.doc;
+    if (!doc) return;
+
+    // Preserve active text editing focus if possible
+    const activeEl = document.activeElement as HTMLElement | null;
+    const editingId = activeEl?.closest<HTMLElement>('[data-overlay-id]')?.dataset.overlayId ?? null;
+    if (editingId && activeEl?.classList.contains('overlay-text-edit')) {
+      return;
+    }
+
+    host.overlayLayer.innerHTML = '';
+    const items = doc.overlays.filter((o) => o.pageId === host.pageSpec.id);
+
+    for (const ov of items) {
+      const selected = ov.id === store.selectedOverlayId;
+      const el = document.createElement('div');
+      el.className = `overlay-item is-${ov.type}${selected ? ' is-selected' : ''}`;
+      el.dataset.overlayId = ov.id;
+      el.style.left = `${ov.x * 100}%`;
+      el.style.top = `${ov.y * 100}%`;
+      el.style.width = `${ov.w * 100}%`;
+      el.style.height = `${ov.h * 100}%`;
+
+      if (ov.type === 'whiteout') {
+        el.style.background = ov.color;
+      } else if (ov.type === 'highlight') {
+        el.style.background = ov.color;
+        el.style.opacity = String(ov.opacity);
+      } else if (ov.type === 'signature') {
+        const img = document.createElement('img');
+        img.src = ov.dataUrl;
+        img.alt = 'Signature';
+        img.draggable = false;
+        img.className = 'overlay-sig-img';
+        el.appendChild(img);
+      } else if (ov.type === 'check') {
+        el.style.color = ov.color;
+        el.innerHTML =
+          ov.symbol === 'check'
+            ? `<svg viewBox="0 0 24 24" class="overlay-check-svg"><polyline points="4 13 10 19 20 5" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg>`
+            : ov.symbol === 'cross'
+              ? `<svg viewBox="0 0 24 24" class="overlay-check-svg"><line x1="5" y1="5" x2="19" y2="19" stroke="currentColor" stroke-width="3" stroke-linecap="round"/><line x1="19" y1="5" x2="5" y2="19" stroke="currentColor" stroke-width="3" stroke-linecap="round"/></svg>`
+              : `<svg viewBox="0 0 24 24" class="overlay-check-svg"><circle cx="12" cy="12" r="6" fill="currentColor"/></svg>`;
+      } else if (ov.type === 'ink') {
+        const pts = ov.points.map((p) => `${(p.x * 100).toFixed(2)},${(p.y * 100).toFixed(2)}`).join(' ');
+        el.innerHTML = `<svg viewBox="0 0 100 100" preserveAspectRatio="none" class="overlay-ink-svg"><polyline points="${pts}" fill="none" stroke="${ov.color}" stroke-width="${Math.max(1.8, ov.strokeWidth * 1.4)}" stroke-linecap="round" stroke-linejoin="round" vector-effect="non-scaling-stroke"/></svg>`;
+      } else if (ov.type === 'text') {
+        const editor = document.createElement('div');
+        editor.className = 'overlay-text-edit';
+        editor.contentEditable = 'true';
+        editor.spellcheck = false;
+        editor.textContent = ov.text;
+        editor.dataset.placeholder = 'Type text...';
+        const pxSize = ov.fontSize * (host.baseHeight / 792) * store.zoom;
+        editor.style.fontSize = `${pxSize}px`;
+        editor.style.color = ov.color;
+        editor.style.fontWeight = ov.fontWeight;
+        editor.addEventListener('pointerdown', (e) => {
+          if (selected) e.stopPropagation();
+        });
+        editor.addEventListener('focus', () => {
+          if (store.selectedOverlayId !== ov.id) {
+            store.selectedOverlayId = ov.id;
+            host.overlayLayer.querySelectorAll('.overlay-item').forEach((n) => {
+              n.classList.toggle('is-selected', (n as HTMLElement).dataset.overlayId === ov.id);
+            });
+          }
+        });
+        editor.addEventListener('input', () => {
+          store.updateOverlay(ov.id, { text: editor.innerText }, false);
+        });
+        editor.addEventListener('blur', () => {
+          const text = editor.innerText.trim();
+          if (!text) {
+            store.deleteOverlay(ov.id);
+          } else {
+            store.updateOverlay(ov.id, { text: editor.innerText }, false);
+            this.renderPageOverlays(host);
+          }
+        });
+        el.appendChild(editor);
+      }
+
+      // Drag to move
+      el.addEventListener('pointerdown', (e) => {
+        if (store.tool !== 'select') return;
+        const t = e.target as HTMLElement;
+        if (t.classList.contains('resize-handle') || t.closest('.overlay-pill')) return;
+        if (t.classList.contains('overlay-text-edit') && document.activeElement === t) return;
+
+        e.stopPropagation();
+        const wasSelected = store.selectedOverlayId === ov.id;
+        store.selectOverlay(ov.id);
+
+        const rect = host.wrapper.getBoundingClientRect();
+        const startX = e.clientX;
+        const startY = e.clientY;
+        const origX = ov.x;
+        const origY = ov.y;
+        let moved = false;
+        let snapshotted = false;
+
+        const onMove = (me: PointerEvent) => {
+          const dx = (me.clientX - startX) / rect.width;
+          const dy = (me.clientY - startY) / rect.height;
+          if (!moved && Math.hypot(me.clientX - startX, me.clientY - startY) < 3) return;
+          moved = true;
+          if (!snapshotted) {
+            store.snapshotForDrag();
+            snapshotted = true;
+          }
+          const nx = Math.max(0, Math.min(1 - ov.w, origX + dx));
+          const ny = Math.max(0, Math.min(1 - ov.h, origY + dy));
+          ov.x = nx;
+          ov.y = ny;
+          el.style.left = `${nx * 100}%`;
+          el.style.top = `${ny * 100}%`;
+        };
+
+        const onUp = () => {
+          window.removeEventListener('pointermove', onMove);
+          window.removeEventListener('pointerup', onUp);
+          if (moved) {
+            store.updateOverlay(ov.id, { x: ov.x, y: ov.y }, false);
+          } else if (wasSelected && ov.type === 'text') {
+            el.querySelector<HTMLElement>('.overlay-text-edit')?.focus();
+          }
+        };
+
+        window.addEventListener('pointermove', onMove);
+        window.addEventListener('pointerup', onUp);
+      });
+
+      if (selected) {
+        const handle = document.createElement('div');
+        handle.className = 'resize-handle';
+        handle.title = 'Drag to resize';
+        handle.addEventListener('pointerdown', (e) => {
+          e.stopPropagation();
+          e.preventDefault();
+          const rect = host.wrapper.getBoundingClientRect();
+          const startX = e.clientX;
+          const startY = e.clientY;
+          const origW = ov.w;
+          const origH = ov.h;
+          const aspect = origH / Math.max(0.001, origW);
+          const lockAspect = ov.type === 'signature' || ov.type === 'check';
+          store.snapshotForDrag();
+
+          const onMove = (me: PointerEvent) => {
+            const dx = (me.clientX - startX) / rect.width;
+            const dy = (me.clientY - startY) / rect.height;
+            const nw = Math.max(0.02, Math.min(1 - ov.x, origW + dx));
+            const nh = lockAspect
+              ? Math.max(0.02, Math.min(1 - ov.y, nw * aspect))
+              : Math.max(0.015, Math.min(1 - ov.y, origH + dy));
+            ov.w = nw;
+            ov.h = nh;
+            el.style.width = `${nw * 100}%`;
+            el.style.height = `${nh * 100}%`;
+          };
+
+          const onUp = () => {
+            window.removeEventListener('pointermove', onMove);
+            window.removeEventListener('pointerup', onUp);
+            store.updateOverlay(ov.id, { w: ov.w, h: ov.h }, false);
+          };
+
+          window.addEventListener('pointermove', onMove);
+          window.addEventListener('pointerup', onUp);
+        });
+        el.appendChild(handle);
+        el.appendChild(this.buildSelectionPill(ov));
+      }
+
+      host.overlayLayer.appendChild(el);
+    }
+  }
+
+  private buildSelectionPill(ov: OverlayItem): HTMLDivElement {
+    const pill = document.createElement('div');
+    pill.className = 'overlay-pill';
+    pill.addEventListener('pointerdown', (e) => e.stopPropagation());
+
+    if (ov.type === 'text') {
+      const dec = this.pillBtn('A-', 'Smaller font', () =>
+        store.updateOverlay(ov.id, { fontSize: Math.max(8, ov.fontSize - 2) }, true)
+      );
+      const inc = this.pillBtn('A+', 'Larger font', () =>
+        store.updateOverlay(ov.id, { fontSize: Math.min(48, ov.fontSize + 2) }, true)
+      );
+      const bold = this.pillBtn('B', 'Toggle bold', () =>
+        store.updateOverlay(ov.id, { fontWeight: ov.fontWeight === 'bold' ? 'normal' : 'bold' }, true)
+      );
+      if (ov.fontWeight === 'bold') bold.classList.add('is-active');
+      pill.append(dec, inc, bold);
+
+      for (const c of TEXT_COLORS) {
+        const dot = document.createElement('button');
+        dot.type = 'button';
+        dot.className = `pill-dot${ov.color === c ? ' is-active' : ''}`;
+        dot.style.background = c;
+        dot.addEventListener('click', () => store.updateOverlay(ov.id, { color: c }, true));
+        pill.appendChild(dot);
+      }
+    } else if (ov.type === 'highlight') {
+      for (const c of HIGHLIGHT_COLORS) {
+        const dot = document.createElement('button');
+        dot.type = 'button';
+        dot.className = `pill-dot${ov.color === c ? ' is-active' : ''}`;
+        dot.style.background = c;
+        dot.addEventListener('click', () => store.updateOverlay(ov.id, { color: c }, true));
+        pill.appendChild(dot);
+      }
+    } else if (ov.type === 'check') {
+      const syms: Array<['check' | 'cross' | 'dot', string]> = [
+        ['check', '✓'],
+        ['cross', '✕'],
+        ['dot', '•'],
+      ];
+      for (const [sym, label] of syms) {
+        const b = this.pillBtn(label, sym, () => store.updateOverlay(ov.id, { symbol: sym }, true));
+        if (ov.symbol === sym) b.classList.add('is-active');
+        pill.appendChild(b);
+      }
+    }
+
+    const dup = document.createElement('button');
+    dup.type = 'button';
+    dup.className = 'pill-btn';
+    dup.title = 'Duplicate';
+    dup.innerHTML = iconSvg('copy', 13);
+    dup.addEventListener('click', () => store.duplicateSelectedOverlay());
+
+    const del = document.createElement('button');
+    del.type = 'button';
+    del.className = 'pill-btn is-danger';
+    del.title = 'Delete';
+    del.innerHTML = iconSvg('trash', 13);
+    del.addEventListener('click', () => store.deleteOverlay(ov.id));
+
+    pill.append(dup, del);
+    return pill;
+  }
+
+  private pillBtn(label: string, title: string, onClick: () => void): HTMLButtonElement {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'pill-btn';
+    b.textContent = label;
+    b.title = title;
+    b.addEventListener('click', onClick);
+    return b;
+  }
+}

@@ -1,0 +1,138 @@
+export type ToolId =
+  | 'select'
+  | 'text'
+  | 'signature'
+  | 'check'
+  | 'date'
+  | 'highlight'
+  | 'whiteout'
+  | 'ink';
+
+export type Rotation = 0 | 90 | 180 | 270;
+
+export interface PageSpec {
+  id: string;
+  docId: string;
+  sourcePageIndex: number; // 0-based index in sourceDocs[docId]
+  rotation: Rotation; // extra clockwise rotation applied in Folio
+}
+
+export interface BaseOverlay {
+  id: string;
+  pageId: string;
+  x: number; // normalized 0..1 from visual left
+  y: number; // normalized 0..1 from visual top
+  w: number; // normalized 0..1 width
+  h: number; // normalized 0..1 height
+}
+
+export interface TextOverlay extends BaseOverlay {
+  type: 'text';
+  text: string;
+  fontSize: number; // in PDF pt (at 100% scale, relative to 792pt height)
+  color: string;
+  fontWeight: 'normal' | 'bold';
+}
+
+export interface SignatureOverlay extends BaseOverlay {
+  type: 'signature';
+  dataUrl: string; // PNG data URL
+}
+
+export interface CheckOverlay extends BaseOverlay {
+  type: 'check';
+  symbol: 'check' | 'cross' | 'dot';
+  color: string;
+}
+
+export interface WhiteoutOverlay extends BaseOverlay {
+  type: 'whiteout';
+  color: string;
+}
+
+export interface HighlightOverlay extends BaseOverlay {
+  type: 'highlight';
+  color: string;
+  opacity: number;
+}
+
+export interface InkOverlay extends BaseOverlay {
+  type: 'ink';
+  points: Array<{ x: number; y: number }>; // normalized 0..1 within overlay bounding box
+  color: string;
+  strokeWidth: number; // in PDF pt
+}
+
+export type OverlayItem =
+  | TextOverlay
+  | SignatureOverlay
+  | CheckOverlay
+  | WhiteoutOverlay
+  | HighlightOverlay
+  | InkOverlay;
+
+export type FormFieldValue = string | boolean;
+
+export interface FormFieldInfo {
+  id: string;
+  name: string;
+  fieldType: 'Tx' | 'Btn' | 'Ch';
+  checkBox?: boolean;
+  radioButton?: boolean;
+  exportValue?: string;
+  multiLine?: boolean;
+  options?: Array<{ exportValue: string; displayValue: string }>;
+  defaultValue: FormFieldValue;
+  // normalized 0..1 in visual page coords
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export interface DocEdits {
+  pages: PageSpec[];
+  formValues: Record<string, FormFieldValue>;
+  overlays: OverlayItem[];
+}
+
+export interface DocRecord {
+  id: string;
+  name: string;
+  createdAt: number;
+  updatedAt: number;
+  thumbnailDataUrl: string;
+  sourceDocs: Record<string, ArrayBuffer>;
+  pages: PageSpec[];
+  formValues: Record<string, FormFieldValue>;
+  overlays: OverlayItem[];
+}
+
+export interface DocSummary {
+  id: string;
+  name: string;
+  createdAt: number;
+  updatedAt: number;
+  pageCount: number;
+  editCount: number;
+  thumbnailDataUrl: string;
+}
+
+export interface SavedSignature {
+  id: string;
+  name: string;
+  dataUrl: string;
+  createdAt: number;
+}
+
+export interface CommandItem {
+  id: string;
+  title: string;
+  subtitle?: string;
+  category: 'File' | 'Tools' | 'Edit' | 'Pages' | 'View';
+  keywords: string[];
+  shortcut?: string;
+  icon: string;
+  when?: () => boolean;
+  run: () => void | Promise<void>;
+}

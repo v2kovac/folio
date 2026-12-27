@@ -1,0 +1,484 @@
+import type {
+  DocEdits,
+  DocRecord,
+  DocSummary,
+  FormFieldValue,
+  OverlayItem,
+  PageSpec,
+  Rotation,
+  SavedSignature,
+  ToolId,
+} from './types';
+import {
+  deleteDocument,
+  deleteSignature,
+  listDocuments,
+  listSignatures,
+  loadDocument,
+  saveDocument,
+  saveSignature,
+} from './storage';
+
+export type ChangeKind = 'all' | 'ui' | 'doc' | 'overlays' | 'pages' | 'recent' | 'save';
+
+type Listener = (kind: ChangeKind) => void;
+
+const MAX_UNDO = 50;
+
+function cloneEdits(doc: DocRecord): DocEdits {
+  return {
+    pages: doc.pages.map((p) => ({ ...p })),
+    formValues: { ...doc.formValues },
+    overlays: doc.overlays.map((o) =>
+      o.type === 'ink' ? { ...o, points: o.points.map((pt) => ({ ...pt })) } : { ...o }
+    ),
+  };
+}
+
+export function uid(prefix = 'id'): string {
+  return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
+class AppStore {
+  doc: DocRecord | null = null;
+  recentDocs: DocSummary[] = [];
+  signatures: SavedSignature[] = [];
+
+  tool: ToolId = 'select';
+  activeSignatureDataUrl: string | null = null;
+  selectedOverlayId: string | null = null;
+  currentPageIndex = 0;
+  zoom = 1;
+  sidebarOpen = true;
+  saveStatus: 'saved' | 'saving' | 'idle' = 'idle';
+
+  private undoStack: DocEdits[] = [];
+  private redoStack: DocEdits[] = [];
+  private listeners = new Set<Listener>();
+  private saveTimer: number | null = null;
+
+  subscribe(fn: Listener): () => void {
+    this.listeners.add(fn);
+    return () => this.listeners.delete(fn);
+  }
+
+  emit(kind: ChangeKind = 'all'): void {
+    for (const fn of this.listeners) fn(kind);
+  }
+
+  async init(): Promise<void> {
+    const [docs, sigs] = await Promise.all([listDocuments(), listSignatures()]);
+    this.recentDocs = docs;
+    this.signatures = sigs;
+    if (sigs.length > 0) {
+      this.activeSignatureDataUrl = sigs[0].dataUrl;
+    }
+    this.emit('recent');
+  }
+
+  get canUndo(): boolean {
+    return this.undoStack.length > 0;
+  }
+
+  get canRedo(): boolean {
+    return this.redoStack.length > 0;
+  }
+
+  setTool(tool: ToolId): void {
+    if (this.tool === tool) return;
+    this.tool = tool;
+    if (tool !== 'select') {
+      this.selectedOverlayId = null;
+    }
+    this.emit('ui');
+  }
+
+  selectOverlay(id: string | null): void {
+    if (this.selectedOverlayId === id) return;
+    this.selectedOverlayId = id;
+    this.emit('overlays');
+  }
+
+  getSelectedOverlay(): OverlayItem | null {
+    if (!this.doc || !this.selectedOverlayId) return null;
+    return this.doc.overlays.find((o) => o.id === this.selectedOverlayId) ?? null;
+  }
+
+  setZoom(zoom: number): void {
+    const clamped = Math.max(0.4, Math.min(3, Math.round(zoom * 100) / 100));
+    if (clamped === this.zoom) return;
+    this.zoom = clamped;
+    this.emit('ui');
+  }
+
+  setCurrentPage(index: number): void {
+    if (!this.doc) return;
+    const clamped = Math.max(0, Math.min(this.doc.pages.length - 1, index));
+    if (clamped === this.currentPageIndex) return;
+    this.currentPageIndex = clamped;
+    this.emit('ui');
+  }
+
+  toggleSidebar(): void {
+    this.sidebarOpen = !this.sidebarOpen;
+    this.emit('ui');
+  }
+
+  async openDocumentRecord(doc: DocRecord, saveImmediately = true): Promise<void> {
+    this.flushSave();
+    this.doc = doc;
+    this.undoStack = [];
+    this.redoStack = [];
+    this.selectedOverlayId = null;
+    this.currentPageIndex = 0;
+    this.tool = 'select';
+    this.saveStatus = saveImmediately ? 'saving' : 'saved';
+    this.emit('doc');
+    if (saveImmediately) {
+      await this.persistNow();
+    }
+  }
+
+  async openRecentById(id: string): Promise<boolean> {
+    const loaded = await loadDocument(id);
+    if (!loaded) return false;
+    await this.openDocumentRecord(loaded, false);
+    return true;
+  }
+
+  async closeDocument(): Promise<void> {
+    await this.flushSave();
+    this.doc = null;
+    this.undoStack = [];
+    this.redoStack = [];
+    this.selectedOverlayId = null;
+    this.currentPageIndex = 0;
+    this.saveStatus = 'idle';
+    await this.refreshRecent();
+    this.emit('doc');
+  }
+
+  async removeRecent(id: string): Promise<void> {
+    await deleteDocument(id);
+    if (this.doc?.id === id) {
+      this.doc = null;
+      this.emit('doc');
+    }
+    await this.refreshRecent();
+  }
+
+  async refreshRecent(): Promise<void> {
+    this.recentDocs = await listDocuments();
+    this.emit('recent');
+  }
+
+  renameDocument(name: string): void {
+    if (!this.doc) return;
+    const clean = name.trim();
+    if (!clean) return;
+    this.doc.name = clean;
+    this.doc.updatedAt = Date.now();
+    this.scheduleSave();
+    this.emit('ui');
+  }
+
+  private pushUndoSnapshot(): void {
+    if (!this.doc) return;
+    this.undoStack.push(cloneEdits(this.doc));
+    if (this.undoStack.length > MAX_UNDO) {
+      this.undoStack.shift();
+    }
+    this.redoStack = [];
+  }
+
+  undo(): void {
+    if (!this.doc || this.undoStack.length === 0) return;
+    this.redoStack.push(cloneEdits(this.doc));
+    const prev = this.undoStack.pop()!;
+    this.doc.pages = prev.pages;
+    this.doc.formValues = prev.formValues;
+    this.doc.overlays = prev.overlays;
+    this.doc.updatedAt = Date.now();
+    if (this.selectedOverlayId && !this.doc.overlays.some((o) => o.id === this.selectedOverlayId)) {
+      this.selectedOverlayId = null;
+    }
+    this.currentPageIndex = Math.min(this.currentPageIndex, Math.max(0, this.doc.pages.length - 1));
+    this.scheduleSave();
+    this.emit('pages');
+    this.emit('overlays');
+    this.emit('ui');
+  }
+
+  redo(): void {
+    if (!this.doc || this.redoStack.length === 0) return;
+    this.undoStack.push(cloneEdits(this.doc));
+    const next = this.redoStack.pop()!;
+    this.doc.pages = next.pages;
+    this.doc.formValues = next.formValues;
+    this.doc.overlays = next.overlays;
+    this.doc.updatedAt = Date.now();
+    this.currentPageIndex = Math.min(this.currentPageIndex, Math.max(0, this.doc.pages.length - 1));
+    this.scheduleSave();
+    this.emit('pages');
+    this.emit('overlays');
+    this.emit('ui');
+  }
+
+  addOverlay(item: OverlayItem, select = true): void {
+    if (!this.doc) return;
+    this.pushUndoSnapshot();
+    this.doc.overlays.push(item);
+    this.doc.updatedAt = Date.now();
+    if (select) {
+      this.selectedOverlayId = item.id;
+    }
+    this.scheduleSave();
+    this.emit('overlays');
+    this.emit('ui');
+  }
+
+  updateOverlay(id: string, patch: Partial<OverlayItem>, recordUndo = false): void {
+    if (!this.doc) return;
+    const idx = this.doc.overlays.findIndex((o) => o.id === id);
+    if (idx === -1) return;
+    if (recordUndo) this.pushUndoSnapshot();
+    this.doc.overlays[idx] = { ...this.doc.overlays[idx], ...patch } as OverlayItem;
+    this.doc.updatedAt = Date.now();
+    this.scheduleSave();
+    this.emit('overlays');
+  }
+
+  snapshotForDrag(): void {
+    this.pushUndoSnapshot();
+  }
+
+  deleteOverlay(id: string): void {
+    if (!this.doc) return;
+    const exists = this.doc.overlays.some((o) => o.id === id);
+    if (!exists) return;
+    this.pushUndoSnapshot();
+    this.doc.overlays = this.doc.overlays.filter((o) => o.id !== id);
+    if (this.selectedOverlayId === id) this.selectedOverlayId = null;
+    this.doc.updatedAt = Date.now();
+    this.scheduleSave();
+    this.emit('overlays');
+    this.emit('ui');
+  }
+
+  duplicateSelectedOverlay(): void {
+    const sel = this.getSelectedOverlay();
+    if (!sel || !this.doc) return;
+    const copy: OverlayItem =
+      sel.type === 'ink'
+        ? {
+            ...sel,
+            id: uid('ov'),
+            x: Math.min(0.95 - sel.w, sel.x + 0.02),
+            y: Math.min(0.95 - sel.h, sel.y + 0.02),
+            points: sel.points.map((pt) => ({ ...pt })),
+          }
+        : {
+            ...sel,
+            id: uid('ov'),
+            x: Math.min(0.95 - sel.w, sel.x + 0.02),
+            y: Math.min(0.95 - sel.h, sel.y + 0.02),
+          };
+    this.addOverlay(copy, true);
+  }
+
+  clearPageOverlays(pageId: string): void {
+    if (!this.doc) return;
+    const hadAny = this.doc.overlays.some((o) => o.pageId === pageId);
+    if (!hadAny) return;
+    this.pushUndoSnapshot();
+    this.doc.overlays = this.doc.overlays.filter((o) => o.pageId !== pageId);
+    if (this.selectedOverlayId && !this.doc.overlays.some((o) => o.id === this.selectedOverlayId)) {
+      this.selectedOverlayId = null;
+    }
+    this.doc.updatedAt = Date.now();
+    this.scheduleSave();
+    this.emit('overlays');
+    this.emit('ui');
+  }
+
+  setFormValue(fieldName: string, value: FormFieldValue): void {
+    if (!this.doc) return;
+    if (this.doc.formValues[fieldName] === value) return;
+    this.pushUndoSnapshot();
+    this.doc.formValues[fieldName] = value;
+    this.doc.updatedAt = Date.now();
+    this.scheduleSave();
+    this.emit('ui');
+  }
+
+  rotatePage(pageIndex: number, delta: 90 | -90): void {
+    if (!this.doc) return;
+    const page = this.doc.pages[pageIndex];
+    if (!page) return;
+    this.pushUndoSnapshot();
+    page.rotation = (((page.rotation + delta) % 360) + 360) % 360 as Rotation;
+
+    // Transform overlays on this page so they stay pinned to the same spots on the rotated page
+    for (const ov of this.doc.overlays) {
+      if (ov.pageId !== page.id) continue;
+      if (delta === 90) {
+        const nx = 1 - (ov.y + ov.h);
+        const ny = ov.x;
+        const nw = ov.h;
+        const nh = ov.w;
+        ov.x = nx;
+        ov.y = ny;
+        ov.w = nw;
+        ov.h = nh;
+        if (ov.type === 'ink') {
+          ov.points = ov.points.map((pt) => ({ x: 1 - pt.y, y: pt.x }));
+        }
+      } else {
+        const nx = ov.y;
+        const ny = 1 - (ov.x + ov.w);
+        const nw = ov.h;
+        const nh = ov.w;
+        ov.x = nx;
+        ov.y = ny;
+        ov.w = nw;
+        ov.h = nh;
+        if (ov.type === 'ink') {
+          ov.points = ov.points.map((pt) => ({ x: pt.y, y: 1 - pt.x }));
+        }
+      }
+    }
+
+    this.doc.updatedAt = Date.now();
+    this.scheduleSave();
+    this.emit('pages');
+    this.emit('ui');
+  }
+
+  deletePage(pageIndex: number): void {
+    if (!this.doc || this.doc.pages.length <= 1) return;
+    const page = this.doc.pages[pageIndex];
+    if (!page) return;
+    this.pushUndoSnapshot();
+    this.doc.pages.splice(pageIndex, 1);
+    this.doc.overlays = this.doc.overlays.filter((o) => o.pageId !== page.id);
+    if (this.currentPageIndex >= this.doc.pages.length) {
+      this.currentPageIndex = this.doc.pages.length - 1;
+    }
+    this.doc.updatedAt = Date.now();
+    this.scheduleSave();
+    this.emit('pages');
+    this.emit('ui');
+  }
+
+  duplicatePage(pageIndex: number): void {
+    if (!this.doc) return;
+    const page = this.doc.pages[pageIndex];
+    if (!page) return;
+    this.pushUndoSnapshot();
+    const newPage: PageSpec = {
+      id: uid('pg'),
+      docId: page.docId,
+      sourcePageIndex: page.sourcePageIndex,
+      rotation: page.rotation,
+    };
+    this.doc.pages.splice(pageIndex + 1, 0, newPage);
+    this.currentPageIndex = pageIndex + 1;
+    this.doc.updatedAt = Date.now();
+    this.scheduleSave();
+    this.emit('pages');
+    this.emit('ui');
+  }
+
+  reorderPage(fromIndex: number, toIndex: number): void {
+    if (!this.doc) return;
+    if (fromIndex === toIndex || fromIndex < 0 || toIndex < 0) return;
+    if (fromIndex >= this.doc.pages.length || toIndex >= this.doc.pages.length) return;
+    this.pushUndoSnapshot();
+    const [moved] = this.doc.pages.splice(fromIndex, 1);
+    this.doc.pages.splice(toIndex, 0, moved);
+    this.currentPageIndex = toIndex;
+    this.doc.updatedAt = Date.now();
+    this.scheduleSave();
+    this.emit('pages');
+    this.emit('ui');
+  }
+
+  appendSourceDocument(docId: string, bytes: ArrayBuffer, pageCount: number): void {
+    if (!this.doc) return;
+    this.pushUndoSnapshot();
+    this.doc.sourceDocs[docId] = bytes;
+    for (let i = 0; i < pageCount; i++) {
+      this.doc.pages.push({
+        id: uid('pg'),
+        docId,
+        sourcePageIndex: i,
+        rotation: 0,
+      });
+    }
+    this.doc.updatedAt = Date.now();
+    this.scheduleSave();
+    this.emit('pages');
+    this.emit('ui');
+  }
+
+  async addSavedSignature(name: string, dataUrl: string): Promise<SavedSignature> {
+    const sig: SavedSignature = {
+      id: uid('sig'),
+      name: name.trim() || 'Signature',
+      dataUrl,
+      createdAt: Date.now(),
+    };
+    await saveSignature(sig);
+    this.signatures = [sig, ...this.signatures];
+    this.activeSignatureDataUrl = sig.dataUrl;
+    this.emit('ui');
+    return sig;
+  }
+
+  async removeSavedSignature(id: string): Promise<void> {
+    await deleteSignature(id);
+    this.signatures = this.signatures.filter((s) => s.id !== id);
+    if (this.signatures.length > 0) {
+      this.activeSignatureDataUrl = this.signatures[0].dataUrl;
+    } else {
+      this.activeSignatureDataUrl = null;
+    }
+    this.emit('ui');
+  }
+
+  private scheduleSave(): void {
+    if (!this.doc) return;
+    this.saveStatus = 'saving';
+    this.emit('save');
+    if (this.saveTimer !== null) {
+      window.clearTimeout(this.saveTimer);
+    }
+    this.saveTimer = window.setTimeout(() => {
+      this.saveTimer = null;
+      void this.persistNow();
+    }, 350);
+  }
+
+  async flushSave(): Promise<void> {
+    if (this.saveTimer !== null) {
+      window.clearTimeout(this.saveTimer);
+      this.saveTimer = null;
+      await this.persistNow();
+    }
+  }
+
+  private async persistNow(): Promise<void> {
+    if (!this.doc) return;
+    try {
+      await saveDocument(this.doc);
+      this.saveStatus = 'saved';
+      this.recentDocs = await listDocuments();
+      this.emit('save');
+      this.emit('recent');
+    } catch (err) {
+      console.error('Failed to save document:', err);
+    }
+  }
+}
+
+export const store = new AppStore();

@@ -1,0 +1,537 @@
+import './styles.css';
+import { store, uid } from './state';
+import { getTheme, toggleTheme } from './storage';
+import { clearPdfProxyCache, generateThumbnail, loadPdfProxy } from './pdf/renderer';
+import { exportDocument } from './pdf/exporter';
+import { createSamplePdf } from './pdf/sample';
+import { buildCommands } from './commands';
+import { iconSvg } from './icons';
+import { CommandPalette } from './ui/palette';
+import { SignatureModal } from './ui/signatureModal';
+import { PageSidebar } from './ui/sidebar';
+import { DocumentViewer } from './ui/viewer';
+import { HomeView } from './ui/home';
+import type { DocRecord, PageSpec, ToolId } from './types';
+
+interface LaunchQueueLike {
+  setConsumer(cb: (params: { files?: Array<{ getFile: () => Promise<File> }> }) => void): void;
+}
+
+const TOOLS: Array<{ id: ToolId; label: string; key: string; icon: string }> = [
+  { id: 'select', label: 'Select', key: 'V', icon: 'pointer' },
+  { id: 'text', label: 'Text', key: 'T', icon: 'type' },
+  { id: 'signature', label: 'Sign', key: 'S', icon: 'pen-tool' },
+  { id: 'check', label: 'Check', key: 'C', icon: 'check' },
+  { id: 'date', label: 'Date', key: 'D', icon: 'calendar' },
+  { id: 'highlight', label: 'Highlight', key: 'H', icon: 'highlighter' },
+  { id: 'whiteout', label: 'Whiteout', key: 'W', icon: 'eraser' },
+  { id: 'ink', label: 'Draw', key: 'P', icon: 'pencil' },
+];
+
+const appEl = document.getElementById('app')!;
+appEl.innerHTML = `
+  <header class="topbar">
+    <div class="topbar-left">
+      <button type="button" class="brand-btn" data-home title="Folio — Recent documents">
+        <span class="brand-mark">F</span>
+        <span class="brand-name">Folio</span>
+      </button>
+      <button type="button" class="icon-btn doc-only" data-sidebar-toggle title="Toggle pages sidebar (⌘B)" hidden>
+        ${iconSvg('panel-left', 16)}
+      </button>
+      <div class="doc-title-wrap doc-only" hidden>
+        <input class="doc-title-input" type="text" aria-label="Document name" spellcheck="false" />
+        <span class="save-badge" data-save-badge>Saved</span>
+      </div>
+    </div>
+
+    <div class="topbar-center">
+      <button type="button" class="palette-trigger" data-palette-trigger>
+        ${iconSvg('search', 14)}
+        <span>Search actions…</span>
+        <kbd class="kbd">⌘K</kbd>
+      </button>
+    </div>
+
+    <div class="topbar-right">
+      <div class="zoom-group doc-only" hidden>
+        <button type="button" class="icon-btn" data-zoom-out title="Zoom out (⌘-)">${iconSvg('minus', 14)}</button>
+        <button type="button" class="zoom-label" data-zoom-fit title="Fit to width (⌘0)">100%</button>
+        <button type="button" class="icon-btn" data-zoom-in title="Zoom in (⌘+)">${iconSvg('plus', 14)}</button>
+      </div>
+
+      <div class="history-group doc-only" hidden>
+        <button type="button" class="icon-btn" data-undo title="Undo (⌘Z)" disabled>${iconSvg('undo', 15)}</button>
+        <button type="button" class="icon-btn" data-redo title="Redo (⇧⌘Z)" disabled>${iconSvg('redo', 15)}</button>
+      </div>
+
+      <button type="button" class="icon-btn" data-theme-toggle title="Toggle light / dark mode"></button>
+
+      <button type="button" class="btn-primary btn-sm doc-only" data-export hidden>
+        ${iconSvg('download', 14)}
+        <span>Export</span>
+      </button>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <div class="editor-shell" hidden></div>
+  </main>
+
+  <nav class="tool-dock doc-only" aria-label="Editing tools" hidden></nav>
+
+  <div class="drop-overlay" hidden>
+    <div class="drop-overlay-card">
+      ${iconSvg('file-plus', 28)}
+      <span>Drop PDF to open in Folio</span>
+    </div>
+  </div>
+
+  <div class="toast" hidden></div>
+
+  <input id="file-open-input" type="file" accept="application/pdf,.pdf" hidden />
+  <input id="file-merge-input" type="file" accept="application/pdf,.pdf" hidden />
+`;
+
+const workspaceEl = appEl.querySelector<HTMLElement>('.workspace')!;
+const editorShellEl = appEl.querySelector<HTMLElement>('.editor-shell')!;
+const toolDockEl = appEl.querySelector<HTMLElement>('.tool-dock')!;
+const docTitleInput = appEl.querySelector<HTMLInputElement>('.doc-title-input')!;
+const saveBadgeEl = appEl.querySelector<HTMLElement>('[data-save-badge]')!;
+const zoomLabelEl = appEl.querySelector<HTMLButtonElement>('[data-zoom-fit]')!;
+const undoBtn = appEl.querySelector<HTMLButtonElement>('[data-undo]')!;
+const redoBtn = appEl.querySelector<HTMLButtonElement>('[data-redo]')!;
+const themeBtn = appEl.querySelector<HTMLButtonElement>('[data-theme-toggle]')!;
+const dropOverlayEl = appEl.querySelector<HTMLElement>('.drop-overlay')!;
+const toastEl = appEl.querySelector<HTMLElement>('.toast')!;
+const openInput = document.getElementById('file-open-input') as HTMLInputElement;
+const mergeInput = document.getElementById('file-merge-input') as HTMLInputElement;
+
+let toastTimer: number | null = null;
+function showToast(msg: string): void {
+  toastEl.textContent = msg;
+  toastEl.hidden = false;
+  toastEl.classList.add('is-visible');
+  if (toastTimer !== null) window.clearTimeout(toastTimer);
+  toastTimer = window.setTimeout(() => {
+    toastEl.classList.remove('is-visible');
+    toastTimer = window.setTimeout(() => {
+      toastEl.hidden = true;
+    }, 180);
+  }, 2400);
+}
+
+const signatureModal = new SignatureModal();
+const openSignatureStudio = () => {
+  signatureModal.open(() => {
+    store.setTool('signature');
+    showToast('Click anywhere on a page to place your signature');
+  });
+};
+
+const viewer = new DocumentViewer(openSignatureStudio);
+const sidebar = new PageSidebar(
+  (index) => viewer.scrollToPage(index),
+  () => mergeInput.click()
+);
+editorShellEl.append(sidebar.el, viewer.el);
+
+const homeView = new HomeView({
+  onOpenPicker: () => openInput.click(),
+  onTrySample: () => void openSamplePdf(),
+  onOpenRecent: (id) => void openRecent(id),
+  onDeleteRecent: (id) => void store.removeRecent(id),
+  onOpenPalette: () => palette.open(),
+});
+workspaceEl.appendChild(homeView.el);
+
+// Build floating bottom tool dock
+function buildToolDock(): void {
+  toolDockEl.innerHTML = '';
+  for (const t of TOOLS) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'dock-btn';
+    btn.dataset.toolId = t.id;
+    btn.title = `${t.label} (${t.key})`;
+    btn.innerHTML = `${iconSvg(t.icon, 16)}<span>${t.label}</span>`;
+    btn.addEventListener('click', () => {
+      if (t.id === 'signature') {
+        if (!store.activeSignatureDataUrl || store.tool === 'signature') {
+          openSignatureStudio();
+        } else {
+          store.setTool('signature');
+          showToast('Click on the page to place signature — click Sign again to change');
+        }
+      } else {
+        store.setTool(t.id);
+      }
+    });
+    toolDockEl.appendChild(btn);
+  }
+}
+buildToolDock();
+
+function syncThemeIcon(): void {
+  const dark = getTheme() === 'dark';
+  themeBtn.innerHTML = iconSvg(dark ? 'sun' : 'moon', 16);
+  themeBtn.title = dark ? 'Switch to light mode' : 'Switch to dark mode';
+}
+syncThemeIcon();
+
+async function openPdfBuffer(name: string, buffer: ArrayBuffer): Promise<void> {
+  try {
+    const srcId = uid('src');
+    const pdf = await loadPdfProxy(srcId, buffer);
+    const pages: PageSpec[] = Array.from({ length: pdf.numPages }, (_, i) => ({
+      id: uid('pg'),
+      docId: srcId,
+      sourcePageIndex: i,
+      rotation: 0,
+    }));
+    const thumbnailDataUrl = await generateThumbnail(srcId, buffer, 0, 0).catch(() => '');
+    const now = Date.now();
+    const record: DocRecord = {
+      id: uid('doc'),
+      name: name.replace(/\.pdf$/i, '') || 'Untitled',
+      createdAt: now,
+      updatedAt: now,
+      thumbnailDataUrl,
+      sourceDocs: { [srcId]: buffer },
+      pages,
+      formValues: {},
+      overlays: [],
+    };
+    await store.openDocumentRecord(record, true);
+    showToast(`Opened ${record.name} (${pages.length} ${pages.length === 1 ? 'page' : 'pages'})`);
+  } catch (err) {
+    console.error(err);
+    showToast('Could not open that PDF file');
+  }
+}
+
+async function openPdfFile(file: File): Promise<void> {
+  const buf = await file.arrayBuffer();
+  await openPdfBuffer(file.name, buf);
+}
+
+async function mergePdfFile(file: File): Promise<void> {
+  if (!store.doc) {
+    await openPdfFile(file);
+    return;
+  }
+  try {
+    const buf = await file.arrayBuffer();
+    const srcId = uid('src');
+    const pdf = await loadPdfProxy(srcId, buf);
+    store.appendSourceDocument(srcId, buf, pdf.numPages);
+    showToast(`Merged ${pdf.numPages} ${pdf.numPages === 1 ? 'page' : 'pages'} from ${file.name}`);
+  } catch (err) {
+    console.error(err);
+    showToast('Could not merge that PDF file');
+  }
+}
+
+async function openSamplePdf(): Promise<void> {
+  const buf = await createSamplePdf();
+  await openPdfBuffer('Sample Sign-Off Form.pdf', buf);
+}
+
+async function openRecent(id: string): Promise<void> {
+  const ok = await store.openRecentById(id);
+  if (!ok) showToast('Document not found');
+}
+
+async function handleExport(flatten: boolean): Promise<void> {
+  const doc = store.doc;
+  if (!doc) return;
+  try {
+    showToast(flatten ? 'Exporting flattened PDF…' : 'Exporting PDF…');
+    const bytes = await exportDocument(doc, { flatten });
+    const blob = new Blob([bytes as BlobPart], { type: 'application/pdf' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    const suffix = flatten ? '-flattened' : '';
+    a.download = `${doc.name || 'document'}${suffix}.pdf`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+    showToast(`Exported ${a.download}`);
+  } catch (err) {
+    console.error(err);
+    showToast('Export failed — see console for details');
+  }
+}
+
+const commandActions = {
+  openFilePicker: () => openInput.click(),
+  mergeFilePicker: () => mergeInput.click(),
+  openSamplePdf,
+  exportPdf: handleExport,
+  openSignatureModal: openSignatureStudio,
+  fitWidth: () => store.setZoom(viewer.getFitWidthScale()),
+  toggleTheme: () => {
+    toggleTheme();
+    syncThemeIcon();
+  },
+  promptRename: () => {
+    docTitleInput.focus();
+    docTitleInput.select();
+  },
+  jumpToPage: (index: number) => viewer.scrollToPage(index),
+};
+
+const palette = new CommandPalette(() => buildCommands(commandActions));
+
+// Wire header controls
+appEl.querySelector('[data-home]')!.addEventListener('click', () => {
+  if (store.doc) void store.closeDocument();
+});
+appEl.querySelector('[data-sidebar-toggle]')!.addEventListener('click', () => store.toggleSidebar());
+appEl.querySelector('[data-palette-trigger]')!.addEventListener('click', () => palette.open());
+appEl.querySelector('[data-zoom-out]')!.addEventListener('click', () => store.setZoom(store.zoom - 0.15));
+appEl.querySelector('[data-zoom-in]')!.addEventListener('click', () => store.setZoom(store.zoom + 0.15));
+zoomLabelEl.addEventListener('click', () => commandActions.fitWidth());
+undoBtn.addEventListener('click', () => store.undo());
+redoBtn.addEventListener('click', () => store.redo());
+themeBtn.addEventListener('click', () => commandActions.toggleTheme());
+appEl.querySelector('[data-export]')!.addEventListener('click', () => void handleExport(false));
+
+docTitleInput.addEventListener('change', () => {
+  store.renameDocument(docTitleInput.value);
+});
+docTitleInput.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') docTitleInput.blur();
+});
+
+openInput.addEventListener('change', async () => {
+  const file = openInput.files?.[0];
+  openInput.value = '';
+  if (file) await openPdfFile(file);
+});
+
+mergeInput.addEventListener('change', async () => {
+  const file = mergeInput.files?.[0];
+  mergeInput.value = '';
+  if (file) await mergePdfFile(file);
+});
+
+// Global drag-and-drop anywhere in the window
+let dragDepth = 0;
+window.addEventListener('dragenter', (e) => {
+  if (!e.dataTransfer?.types.includes('Files')) return;
+  dragDepth++;
+  dropOverlayEl.hidden = false;
+});
+window.addEventListener('dragover', (e) => {
+  if (!e.dataTransfer?.types.includes('Files')) return;
+  e.preventDefault();
+});
+window.addEventListener('dragleave', (e) => {
+  if (!e.dataTransfer?.types.includes('Files')) return;
+  dragDepth = Math.max(0, dragDepth - 1);
+  if (dragDepth === 0) dropOverlayEl.hidden = true;
+});
+window.addEventListener('drop', async (e) => {
+  if (!e.dataTransfer?.files?.length) return;
+  e.preventDefault();
+  dragDepth = 0;
+  dropOverlayEl.hidden = true;
+  const pdfFile = Array.from(e.dataTransfer.files).find(
+    (f) => f.type === 'application/pdf' || f.name.toLowerCase().endsWith('.pdf')
+  );
+  if (pdfFile) {
+    await openPdfFile(pdfFile);
+  } else {
+    showToast('Please drop a .pdf file');
+  }
+});
+
+// Global keyboard shortcuts
+window.addEventListener('keydown', (e) => {
+  const meta = e.metaKey || e.ctrlKey;
+  const target = e.target as HTMLElement | null;
+  const isTyping =
+    target &&
+    (target.tagName === 'INPUT' ||
+      target.tagName === 'TEXTAREA' ||
+      target.tagName === 'SELECT' ||
+      target.isContentEditable);
+
+  if (meta && e.key.toLowerCase() === 'k') {
+    e.preventDefault();
+    palette.toggle();
+    return;
+  }
+
+  if (meta && e.key.toLowerCase() === 'o') {
+    e.preventDefault();
+    openInput.click();
+    return;
+  }
+
+  if (!store.doc) return;
+
+  if (meta && e.key.toLowerCase() === 's') {
+    e.preventDefault();
+    void handleExport(e.shiftKey);
+    return;
+  }
+
+  if (meta && e.key.toLowerCase() === 'b') {
+    e.preventDefault();
+    store.toggleSidebar();
+    return;
+  }
+
+  if (meta && e.key.toLowerCase() === 'z' && !isTyping) {
+    e.preventDefault();
+    if (e.shiftKey) store.redo();
+    else store.undo();
+    return;
+  }
+
+  if (meta && e.key.toLowerCase() === 'd' && store.selectedOverlayId && !isTyping) {
+    e.preventDefault();
+    store.duplicateSelectedOverlay();
+    return;
+  }
+
+  if (meta && (e.key === '=' || e.key === '+')) {
+    e.preventDefault();
+    store.setZoom(store.zoom + 0.15);
+    return;
+  }
+  if (meta && e.key === '-') {
+    e.preventDefault();
+    store.setZoom(store.zoom - 0.15);
+    return;
+  }
+  if (meta && e.key === '0') {
+    e.preventDefault();
+    commandActions.fitWidth();
+    return;
+  }
+
+  if (isTyping || meta || e.altKey) return;
+
+  if (e.key === 'Escape') {
+    if (store.tool !== 'select') store.setTool('select');
+    else store.selectOverlay(null);
+    return;
+  }
+
+  if ((e.key === 'Backspace' || e.key === 'Delete') && store.selectedOverlayId) {
+    e.preventDefault();
+    store.deleteOverlay(store.selectedOverlayId);
+    return;
+  }
+
+  const key = e.key.toLowerCase();
+  if (key === 'v') store.setTool('select');
+  else if (key === 't') store.setTool('text');
+  else if (key === 's') {
+    if (!store.activeSignatureDataUrl) openSignatureStudio();
+    else store.setTool('signature');
+  } else if (key === 'c') store.setTool('check');
+  else if (key === 'd') store.setTool('date');
+  else if (key === 'h') store.setTool('highlight');
+  else if (key === 'w') store.setTool('whiteout');
+  else if (key === 'p') store.setTool('ink');
+  else if (key === 'r') store.rotatePage(store.currentPageIndex, 90);
+});
+
+// React to store changes cleanly
+let lastZoom = store.zoom;
+function syncShell(): void {
+  const hasDoc = Boolean(store.doc);
+  appEl.querySelectorAll<HTMLElement>('.doc-only').forEach((el) => {
+    el.hidden = !hasDoc;
+  });
+  editorShellEl.hidden = !hasDoc;
+  homeView.el.hidden = hasDoc;
+
+  if (store.doc) {
+    if (document.activeElement !== docTitleInput) {
+      docTitleInput.value = store.doc.name;
+    }
+    document.title = `${store.doc.name} — Folio`;
+  } else {
+    document.title = 'Folio — Fast Local PDF Editor';
+  }
+
+  zoomLabelEl.textContent = `${Math.round(store.zoom * 100)}%`;
+  undoBtn.disabled = !store.canUndo;
+  redoBtn.disabled = !store.canRedo;
+  saveBadgeEl.textContent = store.saveStatus === 'saving' ? 'Saving…' : 'Saved';
+  saveBadgeEl.classList.toggle('is-saving', store.saveStatus === 'saving');
+
+  toolDockEl.querySelectorAll<HTMLButtonElement>('.dock-btn').forEach((btn) => {
+    btn.classList.toggle('is-active', btn.dataset.toolId === store.tool);
+  });
+
+  viewer.syncCursorClass();
+  sidebar.syncActive();
+}
+
+store.subscribe((kind) => {
+  if (kind === 'doc') {
+    if (!store.doc) clearPdfProxyCache();
+    syncShell();
+    sidebar.render();
+    void viewer.rebuildPages().then(() => {
+      if (store.doc) {
+        const fit = viewer.getFitWidthScale();
+        store.zoom = Math.round(Math.min(1.25, fit) * 100) / 100;
+        lastZoom = store.zoom;
+        viewer.syncZoom();
+        syncShell();
+      }
+    });
+    homeView.render();
+  } else if (kind === 'pages') {
+    syncShell();
+    sidebar.render();
+    void viewer.rebuildPages();
+  } else if (kind === 'overlays') {
+    viewer.renderAllOverlays();
+    syncShell();
+  } else if (kind === 'recent') {
+    homeView.render();
+  } else if (kind === 'save') {
+    saveBadgeEl.textContent = store.saveStatus === 'saving' ? 'Saving…' : 'Saved';
+    saveBadgeEl.classList.toggle('is-saving', store.saveStatus === 'saving');
+  } else {
+    if (store.zoom !== lastZoom) {
+      lastZoom = store.zoom;
+      viewer.syncZoom();
+    }
+    syncShell();
+  }
+});
+
+// PWA File Handling API ("Open With -> Folio" on Chrome/Edge)
+const winWithQueue = window as unknown as { launchQueue?: LaunchQueueLike };
+if (winWithQueue.launchQueue) {
+  winWithQueue.launchQueue.setConsumer(async (launchParams) => {
+    const handle = launchParams.files?.[0];
+    if (!handle) return;
+    const file = await handle.getFile();
+    await openPdfFile(file);
+  });
+}
+
+// Register service worker for offline PWA support
+if ('serviceWorker' in navigator && import.meta.env.PROD) {
+  window.addEventListener('load', () => {
+    navigator.serviceWorker.register('./sw.js').catch(() => {});
+  });
+}
+
+// Boot
+void store.init().then(() => {
+  syncShell();
+  homeView.render();
+});
