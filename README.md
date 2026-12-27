@@ -2,7 +2,7 @@
 
 A slim, fast, 100% local PDF editor, form filler, and signer hosted as a static web app. Files never leave your browser.
 
-**Live app:** https://v2kovac.github.io/folio/
+**Live app:** https://folio.serbdev.com/
 
 ## Features
 

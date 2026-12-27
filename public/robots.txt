@@ -16,4 +16,4 @@ Allow: /
 User-agent: Google-Extended
 Allow: /
 
-Sitemap: https://v2kovac.github.io/folio/sitemap.xml
+Sitemap: https://folio.serbdev.com/sitemap.xml

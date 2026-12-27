@@ -3,7 +3,7 @@
 > Folio is a free, open-source, 100% client-side PDF editor, form filler, and signer with a `Cmd+K` command palette. Files never leave the user's browser.
 
 ## Live App & Source
-- Web app: https://v2kovac.github.io/folio/
+- Web app: https://folio.serbdev.com/
 - GitHub repository (MIT License): https://github.com/v2kovac/folio
 - Issue tracker: https://github.com/v2kovac/folio/issues
 
