@@ -140,17 +140,12 @@ button {
   background: var(--bg-subtle);
 }
 
-.brand-mark {
-  width: 24px;
-  height: 24px;
+.brand-logo {
+  width: 26px;
+  height: 26px;
   border-radius: 6px;
-  background: var(--text);
-  color: var(--bg-surface);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 13px;
-  font-weight: 700;
+  display: block;
+  flex-shrink: 0;
 }
 
 .doc-title-wrap {
@@ -381,15 +376,12 @@ button {
   border-color: var(--accent);
 }
 
-.drop-hero-mark {
-  width: 52px;
-  height: 52px;
+.drop-hero-logo {
+  width: 60px;
+  height: 60px;
   border-radius: 14px;
-  background: var(--accent-soft);
-  color: var(--accent);
-  display: flex;
-  align-items: center;
-  justify-content: center;
+  box-shadow: var(--shadow-md);
+  display: block;
 }
 
 .drop-hero h1 {

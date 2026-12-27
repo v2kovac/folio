@@ -30,9 +30,7 @@ export class HomeView {
     this.el.innerHTML = `
       <div class="home-inner">
         <div class="drop-hero" data-drop-trigger>
-          <div class="drop-hero-mark">
-            ${iconSvg('file-text', 26, 1.65)}
-          </div>
+          <img class="drop-hero-logo" src="./icon-192.png" alt="Folio" width="60" height="60" />
           <h1>Edit, fill & sign PDFs locally</h1>
           <p class="drop-hero-sub">Drop any PDF here, or pick a file. Everything stays on your device — zero uploads, auto-saved in your browser.</p>
           <div class="drop-hero-actions">
