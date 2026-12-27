@@ -13,6 +13,7 @@ export interface CommandActions {
   toggleTheme: () => void;
   promptRename: () => void;
   jumpToPage: (index: number) => void;
+  likeDev: () => void;
 }
 
 export function buildCommands(actions: CommandActions): CommandItem[] {
@@ -393,6 +394,17 @@ export function buildCommands(actions: CommandActions): CommandItem[] {
       keywords: ['appearance', 'theme', 'night', 'dark', 'light'],
       icon: 'moon',
       run: () => actions.toggleTheme(),
+    },
+
+    // About
+    {
+      id: 'about.like',
+      title: 'Drop a Star for the Dev',
+      subtitle: 'Star Folio on GitHub — free & open source',
+      category: 'About',
+      keywords: ['like', 'love', 'star', 'heart', 'dev', 'github', 'repo', 'thanks', 'support'],
+      icon: 'star',
+      run: () => actions.likeDev(),
     },
   ];
 }

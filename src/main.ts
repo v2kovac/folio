@@ -385,6 +385,10 @@ const commandActions = {
     docTitleInput.select();
   },
   jumpToPage: (index: number) => viewer.scrollToPage(index),
+  likeDev: () => {
+    showToast('Thanks for the ★! Opening GitHub…');
+    window.open('https://github.com/v2kovac/folio', '_blank', 'noopener,noreferrer');
+  },
 };
 
 const palette = new CommandPalette(() => buildCommands(commandActions));

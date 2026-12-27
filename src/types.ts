@@ -140,7 +140,7 @@ export interface CommandItem {
   id: string;
   title: string;
   subtitle?: string;
-  category: 'File' | 'Tools' | 'Edit' | 'Pages' | 'View';
+  category: 'File' | 'Tools' | 'Edit' | 'Pages' | 'View' | 'About';
   keywords: string[];
   shortcut?: string;
   icon: string;
