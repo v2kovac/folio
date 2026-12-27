@@ -49,7 +49,8 @@ class AppStore {
   selectedOverlayId: string | null = null;
   currentPageIndex = 0;
   zoom = 1;
-  sidebarOpen = true;
+  sidebarOpen = typeof window !== 'undefined' ? window.innerWidth >= 900 : true;
+  detectFields = true;
   saveStatus: 'saved' | 'saving' | 'idle' = 'idle';
 
   private undoStack: DocEdits[] = [];
@@ -122,6 +123,26 @@ class AppStore {
   toggleSidebar(): void {
     this.sidebarOpen = !this.sidebarOpen;
     this.emit('ui');
+  }
+
+  toggleDetectFields(): void {
+    this.detectFields = !this.detectFields;
+    this.emit('ui');
+  }
+
+  setOverlayById(item: OverlayItem | null, id: string): void {
+    if (!this.doc) return;
+    const idx = this.doc.overlays.findIndex((o) => o.id === id);
+    if (!item) {
+      if (idx === -1) return;
+      this.doc.overlays.splice(idx, 1);
+    } else if (idx === -1) {
+      this.doc.overlays.push(item);
+    } else {
+      this.doc.overlays[idx] = item;
+    }
+    this.doc.updatedAt = Date.now();
+    this.scheduleSave();
   }
 
   async openDocumentRecord(doc: DocRecord, saveImmediately = true): Promise<void> {

@@ -355,6 +355,16 @@ export function buildCommands(actions: CommandActions): CommandItem[] {
       run: () => store.toggleSidebar(),
     },
     {
+      id: 'view.detect-fields',
+      title: 'Toggle Auto-Detected Text Fields',
+      subtitle: 'Show or hide clickable blanks detected on flat PDFs',
+      category: 'View',
+      keywords: ['smart', 'fill', 'form', 'auto', 'detect', 'blanks'],
+      icon: 'sparkles',
+      when: hasDoc,
+      run: () => store.toggleDetectFields(),
+    },
+    {
       id: 'view.theme',
       title: 'Toggle Light / Dark Mode',
       category: 'View',

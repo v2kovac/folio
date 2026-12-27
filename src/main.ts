@@ -134,7 +134,13 @@ const sidebar = new PageSidebar(
   (index) => viewer.scrollToPage(index),
   () => mergeInput.click()
 );
-editorShellEl.append(sidebar.el, viewer.el);
+const sidebarBackdrop = document.createElement('div');
+sidebarBackdrop.className = 'sidebar-backdrop';
+sidebarBackdrop.hidden = true;
+sidebarBackdrop.addEventListener('click', () => {
+  if (store.sidebarOpen) store.toggleSidebar();
+});
+editorShellEl.append(sidebarBackdrop, sidebar.el, viewer.el);
 
 const homeView = new HomeView({
   onOpenPicker: () => openInput.click(),
@@ -474,8 +480,10 @@ function syncShell(): void {
 
   viewer.syncCursorClass();
   sidebar.syncActive();
+  sidebarBackdrop.hidden = !(store.doc && store.sidebarOpen && window.innerWidth <= 768);
 }
 
+let lastDetect = store.detectFields;
 store.subscribe((kind) => {
   if (kind === 'doc') {
     if (!store.doc) clearPdfProxyCache();
@@ -508,8 +516,29 @@ store.subscribe((kind) => {
       lastZoom = store.zoom;
       viewer.syncZoom();
     }
+    if (store.detectFields !== lastDetect) {
+      lastDetect = store.detectFields;
+      viewer.renderAllOverlays();
+    }
     syncShell();
   }
+});
+
+let resizeTimer: number | null = null;
+let lastWinWidth = window.innerWidth;
+window.addEventListener('resize', () => {
+  if (window.innerWidth === lastWinWidth) return;
+  lastWinWidth = window.innerWidth;
+  if (resizeTimer !== null) window.clearTimeout(resizeTimer);
+  resizeTimer = window.setTimeout(() => {
+    resizeTimer = null;
+    if (store.doc) {
+      const fit = viewer.getFitWidthScale();
+      store.setZoom(Math.min(1.25, fit));
+    } else {
+      syncShell();
+    }
+  }, 140);
 });
 
 // PWA File Handling API ("Open With -> Folio" on Chrome/Edge)

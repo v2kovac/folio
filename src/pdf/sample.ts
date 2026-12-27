@@ -172,6 +172,39 @@ export async function createSamplePdf(): Promise<ArrayBuffer> {
     });
   });
 
+  // Flat (non-AcroForm) fill-in lines & checkboxes to demonstrate auto-detection
+  page2.drawText('AUTO-DETECTED FILL-IN FIELDS (FLAT PDF — NO ACROFORM)', {
+    x: 54,
+    y: 516,
+    size: 10.5,
+    font: bold,
+    color: accent,
+  });
+
+  page2.drawText('Reviewer Name:', { x: 54, y: 478, size: 11, font, color: ink });
+  page2.drawLine({ start: { x: 146, y: 475 }, end: { x: 356, y: 475 }, thickness: 1, color: ink });
+
+  page2.drawText('Date:', { x: 380, y: 478, size: 11, font, color: ink });
+  page2.drawLine({ start: { x: 416, y: 475 }, end: { x: 558, y: 475 }, thickness: 1, color: ink });
+
+  page2.drawText('Department: __________________________', { x: 54, y: 438, size: 11, font, color: ink });
+
+  page2.drawRectangle({ x: 54, y: 394, width: 14, height: 14, borderColor: ink, borderWidth: 1 });
+  page2.drawText('Approved as submitted', { x: 76, y: 397, size: 11, font, color: ink });
+  page2.drawRectangle({ x: 230, y: 394, width: 14, height: 14, borderColor: ink, borderWidth: 1 });
+  page2.drawText('Approved with revisions', { x: 252, y: 397, size: 11, font, color: ink });
+
+  page2.drawText('Additional comments:', { x: 54, y: 354, size: 10, font: bold, color: muted });
+  page2.drawRectangle({
+    x: 54,
+    y: 268,
+    width: 504,
+    height: 78,
+    borderColor: line,
+    borderWidth: 1,
+    color: rgb(0.99, 0.99, 1),
+  });
+
   page2.drawText('Page 2 of 2  •  Folio Sample Document', { x: 54, y: 48, size: 8.5, font, color: muted });
 
   const bytes = await pdfDoc.save();

@@ -78,6 +78,9 @@ export class PageSidebar {
       card.addEventListener('click', (e) => {
         if ((e.target as HTMLElement).closest('button')) return;
         this.onJumpToPage(index);
+        if (window.innerWidth <= 768 && store.sidebarOpen) {
+          store.toggleSidebar();
+        }
       });
 
       card.querySelector('[data-rotate]')!.addEventListener('click', (e) => {

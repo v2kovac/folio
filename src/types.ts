@@ -90,6 +90,17 @@ export interface FormFieldInfo {
   h: number;
 }
 
+export interface DetectedField {
+  id: string;
+  kind: 'text' | 'textarea' | 'checkbox';
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  fontSize: number;
+  placeholder?: string;
+}
+
 export interface DocEdits {
   pages: PageSpec[];
   formValues: Record<string, FormFieldValue>;

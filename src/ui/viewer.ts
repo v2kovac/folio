@@ -1,6 +1,6 @@
 import { store, uid } from '../state';
-import { extractFormFields, getPageSize, renderPageToCanvas } from '../pdf/renderer';
-import type { FormFieldInfo, OverlayItem, PageSpec, TextOverlay } from '../types';
+import { extractDetectedFields, extractFormFields, getPageSize, renderPageToCanvas } from '../pdf/renderer';
+import type { DetectedField, FormFieldInfo, OverlayItem, PageSpec, TextOverlay } from '../types';
 import { iconSvg } from '../icons';
 
 const TEXT_COLORS = ['#111827', '#1d4ed8', '#dc2626', '#15803d'];
@@ -11,12 +11,15 @@ interface PageHost {
   wrapper: HTMLDivElement;
   canvas: HTMLCanvasElement;
   formLayer: HTMLDivElement;
+  detectedLayer: HTMLDivElement;
   overlayLayer: HTMLDivElement;
   draftLayer: HTMLDivElement;
   renderedScale: number;
   baseWidth: number;
   baseHeight: number;
   formLoaded: boolean;
+  detectedFields: DetectedField[];
+  detectedOverlayIds: Set<string>;
 }
 
 export class DocumentViewer {
@@ -72,8 +75,9 @@ export class DocumentViewer {
     if (!doc || doc.pages.length === 0) return 1;
     const first = this.hosts.get(doc.pages[0].id);
     const pageW = first?.baseWidth || 612;
-    const avail = Math.max(320, this.el.clientWidth - 72);
-    return Math.max(0.5, Math.min(2.2, avail / pageW));
+    const gutter = window.innerWidth <= 768 ? 24 : 72;
+    const avail = Math.max(260, this.el.clientWidth - gutter);
+    return Math.max(0.3, Math.min(2.2, avail / pageW));
   }
 
   scrollToPage(index: number): void {
@@ -112,13 +116,16 @@ export class DocumentViewer {
       const formLayer = document.createElement('div');
       formLayer.className = 'pdf-form-layer';
 
+      const detectedLayer = document.createElement('div');
+      detectedLayer.className = 'pdf-detected-layer';
+
       const overlayLayer = document.createElement('div');
       overlayLayer.className = 'pdf-overlay-layer';
 
       const draftLayer = document.createElement('div');
       draftLayer.className = 'pdf-draft-layer';
 
-      wrapper.append(canvas, formLayer, overlayLayer, draftLayer);
+      wrapper.append(canvas, formLayer, detectedLayer, overlayLayer, draftLayer);
       this.stack.appendChild(wrapper);
 
       const host: PageHost = {
@@ -126,12 +133,15 @@ export class DocumentViewer {
         wrapper,
         canvas,
         formLayer,
+        detectedLayer,
         overlayLayer,
         draftLayer,
         renderedScale: 0,
         baseWidth: size.width,
         baseHeight: size.height,
         formLoaded: false,
+        detectedFields: [],
+        detectedOverlayIds: new Set(),
       };
       this.hosts.set(spec.id, host);
       this.bindPageInteractions(host);
@@ -153,6 +163,7 @@ export class DocumentViewer {
       host.wrapper.style.height = `${host.baseHeight * zoom}px`;
       host.canvas.style.width = `${host.baseWidth * zoom}px`;
       host.canvas.style.height = `${host.baseHeight * zoom}px`;
+      this.syncDetectedScales(host);
       this.renderPageOverlays(host);
     }
 
@@ -170,10 +181,12 @@ export class DocumentViewer {
 
   syncCursorClass(): void {
     this.el.dataset.tool = store.tool;
+    this.el.dataset.detect = store.detectFields ? 'on' : 'off';
   }
 
   renderAllOverlays(): void {
     for (const host of this.hosts.values()) {
+      this.renderDetectedFields(host);
       this.renderPageOverlays(host);
     }
   }
@@ -205,6 +218,142 @@ export class DocumentViewer {
         host.pageSpec.rotation
       ).catch(() => [] as FormFieldInfo[]);
       this.renderFormFields(host, fields);
+
+      const detected = await extractDetectedFields(
+        host.pageSpec.docId,
+        buf,
+        host.pageSpec.sourcePageIndex,
+        host.pageSpec.rotation,
+        fields
+      ).catch(() => [] as DetectedField[]);
+      host.detectedFields = detected;
+      host.detectedOverlayIds = new Set(detected.map((d) => `${host.pageSpec.id}__${d.id}`));
+      this.renderDetectedFields(host);
+      this.renderPageOverlays(host);
+    }
+  }
+
+  private syncDetectedScales(host: PageHost): void {
+    const scaleRatio = (host.baseHeight / 792) * store.zoom;
+    host.detectedLayer.querySelectorAll<HTMLElement>('[data-base-font]').forEach((el) => {
+      const baseFont = Number(el.dataset.baseFont) || 12;
+      el.style.fontSize = `${Math.max(10, baseFont * scaleRatio)}px`;
+    });
+  }
+
+  private renderDetectedFields(host: PageHost): void {
+    const doc = store.doc;
+    if (!doc) return;
+
+    // Don't rebuild while typing inside a detected field on this page
+    const active = document.activeElement as HTMLElement | null;
+    if (active && host.detectedLayer.contains(active)) {
+      return;
+    }
+
+    host.detectedLayer.innerHTML = '';
+    if (!store.detectFields || host.detectedFields.length === 0) return;
+
+    const scaleRatio = (host.baseHeight / 792) * store.zoom;
+
+    for (const field of host.detectedFields) {
+      const overlayId = `${host.pageSpec.id}__${field.id}`;
+      const existing = doc.overlays.find((o) => o.id === overlayId);
+
+      const wrap = document.createElement('div');
+      wrap.className = 'detected-field-wrap';
+      wrap.style.left = `${field.x * 100}%`;
+      wrap.style.top = `${field.y * 100}%`;
+      wrap.style.width = `${field.w * 100}%`;
+      wrap.style.height = `${field.h * 100}%`;
+
+      if (field.kind === 'checkbox') {
+        const checked = existing?.type === 'check';
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = `detected-checkbox${checked ? ' is-checked' : ''}`;
+        btn.setAttribute('aria-label', 'Detected checkbox');
+        btn.setAttribute('aria-pressed', String(checked));
+        if (checked) {
+          btn.innerHTML = `<svg viewBox="0 0 24 24"><polyline points="4 13 10 19 20 5" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+        }
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          store.snapshotForDrag();
+          const nowChecked = !doc.overlays.some((o) => o.id === overlayId);
+          if (nowChecked) {
+            store.setOverlayById(
+              {
+                id: overlayId,
+                pageId: host.pageSpec.id,
+                type: 'check',
+                x: field.x,
+                y: field.y,
+                w: field.w,
+                h: field.h,
+                symbol: 'check',
+                color: '#111827',
+              },
+              overlayId
+            );
+          } else {
+            store.setOverlayById(null, overlayId);
+          }
+          this.renderDetectedFields(host);
+        });
+        wrap.appendChild(btn);
+      } else {
+        const val = existing?.type === 'text' ? existing.text : '';
+        const input = field.kind === 'textarea'
+          ? document.createElement('textarea')
+          : document.createElement('input');
+        if (input instanceof HTMLInputElement) {
+          input.type = 'text';
+        }
+        input.className = `detected-input${field.kind === 'textarea' ? ' is-multiline' : ''}${val ? ' is-filled' : ''}`;
+        input.value = val;
+        input.placeholder = field.placeholder ?? '';
+        input.spellcheck = false;
+        input.dataset.baseFont = String(field.fontSize);
+        input.style.fontSize = `${Math.max(10, field.fontSize * scaleRatio)}px`;
+
+        let snapshotted = false;
+        input.addEventListener('focus', () => {
+          snapshotted = false;
+          store.selectOverlay(null);
+        });
+        input.addEventListener('input', () => {
+          if (!snapshotted) {
+            store.snapshotForDrag();
+            snapshotted = true;
+          }
+          const text = input.value;
+          input.classList.toggle('is-filled', Boolean(text.trim()));
+          if (!text.trim()) {
+            store.setOverlayById(null, overlayId);
+          } else {
+            store.setOverlayById(
+              {
+                id: overlayId,
+                pageId: host.pageSpec.id,
+                type: 'text',
+                x: field.x,
+                y: field.y,
+                w: field.w,
+                h: field.h,
+                text,
+                fontSize: field.fontSize,
+                color: '#111827',
+                fontWeight: 'normal',
+              },
+              overlayId
+            );
+          }
+        });
+        wrap.appendChild(input);
+      }
+
+      host.detectedLayer.appendChild(wrap);
     }
   }
 
@@ -585,7 +734,9 @@ export class DocumentViewer {
     }
 
     host.overlayLayer.innerHTML = '';
-    const items = doc.overlays.filter((o) => o.pageId === host.pageSpec.id);
+    const items = doc.overlays.filter(
+      (o) => o.pageId === host.pageSpec.id && !(store.detectFields && host.detectedOverlayIds.has(o.id))
+    );
 
     for (const ov of items) {
       const selected = ov.id === store.selectedOverlayId;

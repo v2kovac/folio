@@ -1,4 +1,4 @@
-const CACHE_NAME = 'folio-v1';
+const CACHE_NAME = 'folio-v2';
 
 self.addEventListener('install', (event) => {
   self.skipWaiting();
@@ -21,6 +21,23 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
 
+  // Network-first for HTML/navigation so fresh GitHub Pages deploys show up immediately
+  if (req.mode === 'navigate' || req.destination === 'document') {
+    event.respondWith(
+      fetch(req)
+        .then((res) => {
+          if (res && res.status === 200) {
+            const copy = res.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(req, copy));
+          }
+          return res;
+        })
+        .catch(() => caches.match(req).then((c) => c || caches.match('./index.html')))
+    );
+    return;
+  }
+
+  // Cache-first for hashed static assets
   event.respondWith(
     caches.match(req).then((cached) => {
       const network = fetch(req)
