@@ -1,4 +1,4 @@
-const CACHE_NAME = 'folio-v16';
+const CACHE_NAME = 'folio-v17';
 
 self.addEventListener('install', (event) => {
   self.skipWaiting();

@@ -20,6 +20,7 @@ export class HomeView {
 
   constructor(handlers: {
     onOpenPicker: () => void;
+    onPaste: () => void;
     onTrySample: () => void;
     onOpenRecent: (id: string) => void;
     onDeleteRecent: (id: string) => void;
@@ -41,6 +42,10 @@ export class HomeView {
             <button type="button" class="btn-primary" data-open>
               ${iconSvg('folder-open', 15)}
               <span>Open PDF</span>
+            </button>
+            <button type="button" class="btn-secondary" data-paste>
+              ${iconSvg('clipboard-paste', 15)}
+              <span>Paste</span>
             </button>
             <button type="button" class="btn-secondary" data-sample>
               ${iconSvg('sparkles', 15)}
@@ -68,6 +73,10 @@ export class HomeView {
     this.el.querySelector('[data-open]')!.addEventListener('click', (e) => {
       e.stopPropagation();
       handlers.onOpenPicker();
+    });
+    this.el.querySelector('[data-paste]')!.addEventListener('click', (e) => {
+      e.stopPropagation();
+      handlers.onPaste();
     });
     this.el.querySelector('[data-sample]')!.addEventListener('click', (e) => {
       e.stopPropagation();
