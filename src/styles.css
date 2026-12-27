@@ -141,11 +141,11 @@ button {
 }
 
 .brand-logo {
-  width: 26px;
-  height: 26px;
-  border-radius: 6px;
+  width: 24px;
+  height: 24px;
   display: block;
   flex-shrink: 0;
+  color: var(--text);
 }
 
 .doc-title-wrap {
@@ -377,11 +377,15 @@ button {
 }
 
 .drop-hero-logo {
-  width: 60px;
-  height: 60px;
-  border-radius: 14px;
+  width: 58px;
+  height: 58px;
+  border-radius: 15px;
+  background: var(--text);
+  color: var(--bg-surface);
   box-shadow: var(--shadow-md);
-  display: block;
+  display: flex;
+  align-items: center;
+  justify-content: center;
 }
 
 .drop-hero h1 {

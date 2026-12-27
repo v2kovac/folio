@@ -33,7 +33,9 @@ appEl.innerHTML = `
   <header class="topbar">
     <div class="topbar-left">
       <button type="button" class="brand-btn" data-home title="Folio — Recent documents">
-        <img class="brand-logo" src="./icon-192.png?v=3" alt="" width="26" height="26" />
+        <svg class="brand-logo" viewBox="0 0 100 100" width="24" height="24" aria-hidden="true">
+          <path d="M57.25 39.13 L53.23 57.10 Q49.74 72.67 43.95 80.34 Q38.15 88.00 28.20 88.00 Q23.46 88.00 21.27 86.19 Q19.09 84.39 19.09 81.82 Q19.09 79.49 20.79 77.91 Q22.50 76.32 24.74 76.32 Q29.40 76.32 30.12 81.30 Q30.48 83.83 32.33 83.83 Q34.21 83.83 35.76 80.46 Q37.30 77.09 39.51 66.85 L40.76 61.03 Q41.32 58.95 41.56 57.74 L45.61 39.13 L40.39 39.13 L41.76 34.67 L46.53 34.67 Q50.31 20.95 55.34 16.47 Q60.38 12.00 67.36 12.00 Q72.01 12.00 74.96 13.81 Q77.91 15.61 77.91 18.62 Q77.91 20.63 76.49 22.13 Q75.06 23.64 72.86 23.64 Q69.69 23.64 67.40 19.18 Q65.71 15.85 63.99 15.85 Q61.98 15.85 60.90 21.19 L58.25 34.67 L64.23 34.67 L62.87 39.13 Z" fill="currentColor"/>
+        </svg>
         <span class="brand-name">Folio</span>
       </button>
       <button type="button" class="icon-btn doc-only" data-sidebar-toggle title="Toggle pages sidebar (⌘B)" hidden>
