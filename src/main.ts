@@ -255,26 +255,115 @@ async function openRecent(id: string): Promise<void> {
   if (!ok) showToast('Document not found');
 }
 
+async function tryCopyPdfToClipboard(blobPromise: Promise<Blob>): Promise<boolean> {
+  if (typeof ClipboardItem === 'undefined' || !navigator.clipboard?.write) {
+    return false;
+  }
+  const supports = (type: string) =>
+    typeof ClipboardItem.supports === 'function' ? ClipboardItem.supports(type) : true;
+
+  const mime = supports('application/pdf')
+    ? 'application/pdf'
+    : supports('web application/pdf')
+      ? 'web application/pdf'
+      : 'application/pdf';
+
+  try {
+    // Pass Promise<Blob> directly inside ClipboardItem to preserve Safari/iOS user-gesture activation
+    await navigator.clipboard.write([new ClipboardItem({ [mime]: blobPromise })]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function handleExport(flatten: boolean): Promise<void> {
   const doc = store.doc;
   if (!doc) return;
   try {
     showToast(flatten ? 'Exporting flattened PDF…' : 'Exporting PDF…');
-    const bytes = await exportDocument(doc, { flatten });
-    const blob = new Blob([bytes as BlobPart], { type: 'application/pdf' });
+    const suffix = flatten ? '-flattened' : '';
+    const filename = `${doc.name || 'document'}${suffix}.pdf`;
+
+    const blobPromise = exportDocument(doc, { flatten }).then(
+      (bytes) => new Blob([bytes as BlobPart], { type: 'application/pdf' })
+    );
+
+    // Trigger clipboard write synchronously inside the click gesture alongside saving
+    const clipboardPromise = tryCopyPdfToClipboard(blobPromise);
+
+    const blob = await blobPromise;
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    const suffix = flatten ? '-flattened' : '';
-    a.download = `${doc.name || 'document'}${suffix}.pdf`;
+    a.download = filename;
     document.body.appendChild(a);
     a.click();
     a.remove();
     window.setTimeout(() => URL.revokeObjectURL(url), 5000);
-    showToast(`Exported ${a.download}`);
+
+    const copied = await clipboardPromise;
+    showToast(copied ? `Saved & copied ${filename}` : `Saved ${filename}`);
   } catch (err) {
     console.error(err);
     showToast('Export failed — see console for details');
+  }
+}
+
+async function handleSharePdf(): Promise<void> {
+  const doc = store.doc;
+  if (!doc || !navigator.share) return;
+  try {
+    showToast('Preparing PDF to share…');
+    const bytes = await exportDocument(doc, { flatten: false });
+    const filename = `${doc.name || 'document'}.pdf`;
+    const file = new File([bytes as BlobPart], filename, { type: 'application/pdf' });
+    if (navigator.canShare && !navigator.canShare({ files: [file] })) {
+      showToast('This browser cannot share PDF files directly');
+      return;
+    }
+    await navigator.share({ files: [file], title: doc.name });
+  } catch (err) {
+    if (err && typeof err === 'object' && 'name' in err && err.name === 'AbortError') return;
+    console.error(err);
+    showToast('Share failed');
+  }
+}
+
+async function handleCopyPageImage(): Promise<void> {
+  const doc = store.doc;
+  if (!doc) return;
+  const page = doc.pages[store.currentPageIndex];
+  if (!page) return;
+  if (typeof ClipboardItem === 'undefined' || !navigator.clipboard?.write) {
+    showToast('Clipboard image copy is not supported in this browser');
+    return;
+  }
+  try {
+    const pngPromise = (async () => {
+      const bytes = await exportDocument(doc, { flatten: true });
+      const tmpId = uid('copy');
+      const buf = new Uint8Array(bytes).buffer;
+      const pdf = await loadPdfProxy(tmpId, buf);
+      const pdfPage = await pdf.getPage(store.currentPageIndex + 1);
+      const vp = pdfPage.getViewport({ scale: 2 });
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.floor(vp.width);
+      canvas.height = Math.floor(vp.height);
+      const ctx = canvas.getContext('2d')!;
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      await pdfPage.render({ canvas, canvasContext: ctx, viewport: vp }).promise;
+      clearPdfProxyCache(tmpId);
+      return await new Promise<Blob>((resolve, reject) =>
+        canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('PNG encode failed'))), 'image/png')
+      );
+    })();
+    await navigator.clipboard.write([new ClipboardItem({ 'image/png': pngPromise })]);
+    showToast(`Copied page ${store.currentPageIndex + 1} to clipboard`);
+  } catch (err) {
+    console.error(err);
+    showToast('Could not copy page image');
   }
 }
 
@@ -283,6 +372,8 @@ const commandActions = {
   mergeFilePicker: () => mergeInput.click(),
   openSamplePdf,
   exportPdf: handleExport,
+  sharePdf: handleSharePdf,
+  copyPageImage: handleCopyPageImage,
   openSignatureModal: openSignatureStudio,
   fitWidth: () => store.setZoom(viewer.getFitWidthScale()),
   toggleTheme: () => {

@@ -6,6 +6,8 @@ export interface CommandActions {
   mergeFilePicker: () => void;
   openSamplePdf: () => Promise<void>;
   exportPdf: (flatten: boolean) => Promise<void>;
+  sharePdf: () => Promise<void>;
+  copyPageImage: () => Promise<void>;
   openSignatureModal: () => void;
   fitWidth: () => void;
   toggleTheme: () => void;
@@ -42,9 +44,9 @@ export function buildCommands(actions: CommandActions): CommandItem[] {
     {
       id: 'file.export',
       title: 'Export PDF',
-      subtitle: 'Download with edits and fillable form fields',
+      subtitle: 'Download (and copy when supported) with editable form fields',
       category: 'File',
-      keywords: ['save', 'download', 'finish'],
+      keywords: ['save', 'download', 'copy', 'clipboard', 'finish'],
       shortcut: '⌘S',
       icon: 'download',
       when: hasDoc,
@@ -53,12 +55,32 @@ export function buildCommands(actions: CommandActions): CommandItem[] {
     {
       id: 'file.export-flat',
       title: 'Export Flattened PDF',
-      subtitle: 'Lock form fields into static content',
+      subtitle: 'Download (and copy when supported) with locked form fields',
       category: 'File',
-      keywords: ['save', 'download', 'flatten', 'lock', 'readonly'],
+      keywords: ['save', 'download', 'copy', 'clipboard', 'flatten', 'lock', 'readonly'],
       icon: 'download',
       when: hasDoc,
       run: () => actions.exportPdf(true),
+    },
+    {
+      id: 'file.share',
+      title: 'Share / Copy PDF File…',
+      subtitle: 'Open system share sheet (AirDrop, Messages, Copy PDF)',
+      category: 'File',
+      keywords: ['share', 'airdrop', 'copy', 'clipboard', 'send'],
+      icon: 'upload',
+      when: () => hasDoc() && typeof navigator !== 'undefined' && typeof navigator.share === 'function',
+      run: () => actions.sharePdf(),
+    },
+    {
+      id: 'file.copy-image',
+      title: 'Copy Current Page as Image',
+      subtitle: 'Copy rendered page PNG directly to clipboard',
+      category: 'File',
+      keywords: ['copy', 'clipboard', 'png', 'screenshot', 'image'],
+      icon: 'copy',
+      when: hasDoc,
+      run: () => actions.copyPageImage(),
     },
     {
       id: 'file.merge',
