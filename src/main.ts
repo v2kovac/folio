@@ -33,7 +33,7 @@ appEl.innerHTML = `
   <header class="topbar">
     <div class="topbar-left">
       <button type="button" class="brand-btn" data-home title="Folio — Recent documents">
-        <img class="brand-logo" src="./icon-192.png" alt="" width="26" height="26" />
+        <img class="brand-logo" src="./icon-192.png?v=2" alt="" width="26" height="26" />
         <span class="brand-name">Folio</span>
       </button>
       <button type="button" class="icon-btn doc-only" data-sidebar-toggle title="Toggle pages sidebar (⌘B)" hidden>
