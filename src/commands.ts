@@ -4,6 +4,7 @@ import { store } from './state';
 export interface CommandActions {
   openFilePicker: () => void;
   mergeFilePicker: () => void;
+  pasteFromClipboard: () => Promise<void>;
   openSamplePdf: () => Promise<void>;
   exportPdf: (flatten: boolean) => Promise<void>;
   sharePdf: () => Promise<void>;
@@ -33,6 +34,16 @@ export function buildCommands(actions: CommandActions): CommandItem[] {
       shortcut: '⌘O',
       icon: 'folder-open',
       run: () => actions.openFilePicker(),
+    },
+    {
+      id: 'file.paste',
+      title: 'Paste from Clipboard',
+      subtitle: 'Open a copied PDF, or paste an image or text onto the page',
+      category: 'File',
+      keywords: ['paste', 'clipboard', 'import', 'image', 'screenshot', 'text', 'pdf'],
+      shortcut: '⌘V',
+      icon: 'clipboard-paste',
+      run: () => actions.pasteFromClipboard(),
     },
     {
       id: 'file.sample',

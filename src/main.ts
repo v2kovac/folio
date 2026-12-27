@@ -369,9 +369,148 @@ async function handleCopyPageImage(): Promise<void> {
   }
 }
 
+async function placeImageBlobOnCurrentPage(blob: Blob): Promise<void> {
+  const doc = store.doc;
+  if (!doc) {
+    showToast('Open a PDF first to paste an image onto it');
+    return;
+  }
+  const page = doc.pages[store.currentPageIndex];
+  if (!page) return;
+
+  const url = URL.createObjectURL(blob);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const i = new Image();
+      i.onload = () => resolve(i);
+      i.onerror = reject;
+      i.src = url;
+    });
+    const maxDim = 1200;
+    const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(img.width * scale));
+    canvas.height = Math.max(1, Math.round(img.height * scale));
+    canvas.getContext('2d')!.drawImage(img, 0, 0, canvas.width, canvas.height);
+    const dataUrl = canvas.toDataURL('image/png');
+
+    const w = 0.34;
+    const aspect = canvas.height / Math.max(1, canvas.width);
+    const h = Math.min(0.45, Math.max(0.05, w * aspect * 0.77));
+    store.addOverlay(
+      {
+        id: uid('ov'),
+        pageId: page.id,
+        type: 'signature',
+        x: Math.max(0.05, (1 - w) / 2),
+        y: Math.max(0.08, (1 - h) / 2),
+        w,
+        h,
+        dataUrl,
+      },
+      true
+    );
+    store.setTool('select');
+    showToast('Pasted image onto page');
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+function placeTextOnCurrentPage(rawText: string): void {
+  const text = rawText.trim();
+  if (!text) return;
+  const doc = store.doc;
+  if (!doc) {
+    showToast('Open a PDF first to paste text onto it');
+    return;
+  }
+  const page = doc.pages[store.currentPageIndex];
+  if (!page) return;
+
+  const lines = text.split('\n');
+  const maxLen = Math.max(...lines.map((l) => l.length));
+  const w = Math.min(0.7, Math.max(0.18, maxLen * 0.012 + 0.04));
+  const h = Math.min(0.4, Math.max(0.036, lines.length * 0.026 + 0.012));
+
+  store.addOverlay(
+    {
+      id: uid('ov'),
+      pageId: page.id,
+      type: 'text',
+      x: Math.max(0.06, (1 - w) / 2),
+      y: 0.25,
+      w,
+      h,
+      text,
+      fontSize: 13,
+      color: '#111827',
+      fontWeight: 'normal',
+    },
+    true
+  );
+  store.setTool('select');
+  showToast('Pasted text onto page');
+}
+
+async function handlePasteFromClipboard(): Promise<void> {
+  try {
+    if (navigator.clipboard?.read) {
+      const items = await navigator.clipboard.read();
+      // Priority 1: PDF file
+      for (const item of items) {
+        const pdfType = item.types.find((t) => t === 'application/pdf' || t === 'web application/pdf');
+        if (pdfType) {
+          const blob = await item.getType(pdfType);
+          await openPdfBuffer('Pasted Document.pdf', await blob.arrayBuffer());
+          return;
+        }
+      }
+      // Priority 2: Image
+      for (const item of items) {
+        const imgType = item.types.find((t) => t.startsWith('image/'));
+        if (imgType) {
+          const blob = await item.getType(imgType);
+          await placeImageBlobOnCurrentPage(blob);
+          return;
+        }
+      }
+      // Priority 3: Plain text
+      for (const item of items) {
+        if (item.types.includes('text/plain')) {
+          const blob = await item.getType('text/plain');
+          const text = await blob.text();
+          if (text.trim()) {
+            placeTextOnCurrentPage(text);
+            return;
+          }
+        }
+      }
+      showToast('Clipboard is empty or has an unsupported format');
+      return;
+    }
+
+    if (navigator.clipboard?.readText) {
+      const text = await navigator.clipboard.readText();
+      if (text.trim()) {
+        placeTextOnCurrentPage(text);
+      } else {
+        showToast('Clipboard is empty');
+      }
+      return;
+    }
+
+    showToast('Clipboard read is not supported in this browser — try ⌘V');
+  } catch (err) {
+    console.error(err);
+    showToast('Clipboard permission denied or unsupported');
+  }
+}
+
 const commandActions = {
   openFilePicker: () => openInput.click(),
   mergeFilePicker: () => mergeInput.click(),
+  pasteFromClipboard: handlePasteFromClipboard,
   openSamplePdf,
   exportPdf: handleExport,
   sharePdf: handleSharePdf,
@@ -469,6 +608,42 @@ window.addEventListener('drop', async (e) => {
     await openPdfFile(pdfFile);
   } else {
     showToast('Please drop a .pdf file');
+  }
+});
+
+// Global Ctrl/Cmd+V paste support (PDF files, images, or text when not typing)
+window.addEventListener('paste', async (e) => {
+  const target = e.target as HTMLElement | null;
+  const isTyping =
+    target &&
+    (target.tagName === 'INPUT' ||
+      target.tagName === 'TEXTAREA' ||
+      target.tagName === 'SELECT' ||
+      target.isContentEditable);
+  if (isTyping) return;
+
+  const cd = e.clipboardData;
+  if (!cd) return;
+
+  const files = Array.from(cd.files || []);
+  const pdfFile = files.find((f) => f.type === 'application/pdf' || f.name.toLowerCase().endsWith('.pdf'));
+  if (pdfFile) {
+    e.preventDefault();
+    await openPdfFile(pdfFile);
+    return;
+  }
+
+  const imgFile = files.find((f) => f.type.startsWith('image/'));
+  if (imgFile) {
+    e.preventDefault();
+    await placeImageBlobOnCurrentPage(imgFile);
+    return;
+  }
+
+  const text = cd.getData('text/plain');
+  if (text && text.trim() && store.doc) {
+    e.preventDefault();
+    placeTextOnCurrentPage(text);
   }
 });
 
