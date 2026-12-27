@@ -340,6 +340,8 @@ button {
 .workspace {
   flex: 1;
   min-height: 0;
+  min-width: 0;
+  width: 100%;
   display: flex;
   position: relative;
 }
@@ -542,6 +544,8 @@ button {
 .editor-shell {
   flex: 1;
   min-height: 0;
+  min-width: 0;
+  width: 100%;
   display: flex;
 }
 
@@ -692,11 +696,12 @@ button {
 /* Document Viewer */
 .viewer-scroll {
   flex: 1;
+  min-width: 0;
+  min-height: 0;
   overflow: auto;
   -webkit-overflow-scrolling: touch;
   overscroll-behavior: contain;
   touch-action: pan-x pan-y;
-  padding: 28px 32px 96px;
   position: relative;
 }
 
@@ -732,6 +737,7 @@ button {
   flex-direction: column;
   align-items: center;
   gap: 24px;
+  padding: 28px 32px 96px;
   width: max-content;
   min-width: 100%;
 }
@@ -1679,12 +1685,9 @@ button {
   }
 
   /* Spacious document canvas on mobile */
-  .viewer-scroll {
-    padding: 12px 10px calc(118px + env(safe-area-inset-bottom, 0px));
-  }
-
   .viewer-stack {
     gap: 12px;
+    padding: 12px 10px calc(118px + env(safe-area-inset-bottom, 0px));
   }
 
   .overlay-pill {
