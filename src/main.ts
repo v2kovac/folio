@@ -2,6 +2,7 @@ import './styles.css';
 import { store, uid } from './state';
 import { getTheme, toggleTheme } from './storage';
 import { clearPdfProxyCache, generateThumbnail, loadPdfProxy } from './pdf/renderer';
+import { PDFDocument } from 'pdf-lib';
 import { exportDocument } from './pdf/exporter';
 import { createSamplePdf } from './pdf/sample';
 import { buildCommands } from './commands';
@@ -370,10 +371,56 @@ async function handleCopyPageImage(): Promise<void> {
   }
 }
 
+async function createPdfFromImageBlob(blob: Blob): Promise<void> {
+  const url = URL.createObjectURL(blob);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const i = new Image();
+      i.onload = () => resolve(i);
+      i.onerror = reject;
+      i.src = url;
+    });
+    const canvas = document.createElement('canvas');
+    canvas.width = img.width;
+    canvas.height = img.height;
+    canvas.getContext('2d')!.drawImage(img, 0, 0);
+    const pngBlob = await new Promise<Blob>((resolve, reject) =>
+      canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('PNG encode failed'))), 'image/png')
+    );
+    const pdfDoc = await PDFDocument.create();
+    const embedded = await pdfDoc.embedPng(await pngBlob.arrayBuffer());
+    const maxW = 612;
+    const scale = Math.min(1, maxW / embedded.width);
+    const page = pdfDoc.addPage([embedded.width * scale, embedded.height * scale]);
+    page.drawImage(embedded, { x: 0, y: 0, width: embedded.width * scale, height: embedded.height * scale });
+    const bytes = await pdfDoc.save();
+    await openPdfBuffer('Pasted Image.pdf', new Uint8Array(bytes).buffer);
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+async function tryOpenPdfUrl(urlStr: string): Promise<boolean> {
+  if (!/^https?:\/\/\S+$/i.test(urlStr)) return false;
+  try {
+    const res = await fetch(urlStr);
+    if (!res.ok) return false;
+    const buf = await res.arrayBuffer();
+    const head = new Uint8Array(buf.slice(0, 5));
+    const isPdf = String.fromCharCode(...head) === '%PDF-';
+    if (!isPdf) return false;
+    const pathName = new URL(urlStr).pathname.split('/').pop() || 'Document.pdf';
+    await openPdfBuffer(decodeURIComponent(pathName), buf);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function placeImageBlobOnCurrentPage(blob: Blob): Promise<void> {
   const doc = store.doc;
   if (!doc) {
-    showToast('Open a PDF first to paste an image onto it');
+    await createPdfFromImageBlob(blob);
     return;
   }
   const page = doc.pages[store.currentPageIndex];
@@ -476,24 +523,36 @@ async function handlePasteFromClipboard(): Promise<void> {
           return;
         }
       }
-      // Priority 3: Plain text
+      // Priority 3: Plain text (on Home screen, try opening a copied PDF URL; inside a doc, paste text)
       for (const item of items) {
         if (item.types.includes('text/plain')) {
           const blob = await item.getType('text/plain');
-          const text = await blob.text();
-          if (text.trim()) {
+          const text = (await blob.text()).trim();
+          if (text) {
+            if (!store.doc) {
+              if (await tryOpenPdfUrl(text)) return;
+              showToast('Browsers block pasting PDF files from clipboard — use Open PDF');
+              return;
+            }
             placeTextOnCurrentPage(text);
             return;
           }
         }
       }
-      showToast('Clipboard is empty or has an unsupported format');
+      showToast(
+        store.doc
+          ? 'Clipboard is empty or unsupported'
+          : 'Browsers block pasting PDF files from clipboard — use Open PDF'
+      );
       return;
     }
 
     if (navigator.clipboard?.readText) {
-      const text = await navigator.clipboard.readText();
-      if (text.trim()) {
+      const text = (await navigator.clipboard.readText()).trim();
+      if (!store.doc) {
+        if (text && (await tryOpenPdfUrl(text))) return;
+        showToast('Browsers block pasting PDF files from clipboard — use Open PDF');
+      } else if (text) {
         placeTextOnCurrentPage(text);
       } else {
         showToast('Clipboard is empty');
@@ -501,7 +560,7 @@ async function handlePasteFromClipboard(): Promise<void> {
       return;
     }
 
-    showToast('Clipboard read is not supported in this browser — try ⌘V');
+    showToast('Clipboard read is not supported in this browser — use Open PDF');
   } catch (err) {
     console.error(err);
     showToast('Clipboard permission denied or unsupported');
