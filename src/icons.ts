@@ -1,5 +1,6 @@
 import {
   ArrowLeft,
+  Bug,
   Calendar,
   Check,
   Command,
@@ -36,6 +37,7 @@ import {
 
 const ICONS: Record<string, IconNode> = {
   'arrow-left': ArrowLeft,
+  bug: Bug,
   calendar: Calendar,
   check: Check,
   command: Command,

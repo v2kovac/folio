@@ -14,6 +14,7 @@ export interface CommandActions {
   promptRename: () => void;
   jumpToPage: (index: number) => void;
   likeDev: () => void;
+  reportIssue: () => void;
 }
 
 export function buildCommands(actions: CommandActions): CommandItem[] {
@@ -405,6 +406,15 @@ export function buildCommands(actions: CommandActions): CommandItem[] {
       keywords: ['like', 'love', 'star', 'heart', 'dev', 'github', 'repo', 'thanks', 'support'],
       icon: 'star',
       run: () => actions.likeDev(),
+    },
+    {
+      id: 'about.issue',
+      title: 'Report an Issue',
+      subtitle: 'Open a bug report or feature request on GitHub',
+      category: 'About',
+      keywords: ['bug', 'issue', 'report', 'feedback', 'problem', 'broken', 'feature', 'github'],
+      icon: 'bug',
+      run: () => actions.reportIssue(),
     },
   ];
 }

@@ -1,0 +1,22 @@
+# Folio
+
+> Folio is a free, open-source, 100% client-side PDF editor, form filler, and signer with a `Cmd+K` command palette. Files never leave the user's browser.
+
+## Live App & Source
+- Web app: https://v2kovac.github.io/folio/
+- GitHub repository (MIT License): https://github.com/v2kovac/folio
+- Issue tracker: https://github.com/v2kovac/folio/issues
+
+## Core Capabilities
+- **100% Private & Local:** Static web app with zero backend, zero file uploads, and zero accounts. Recent documents and saved signatures persist locally in the browser's IndexedDB.
+- **Command Palette (`Cmd+K` / `Ctrl+K`):** Every tool, page operation, zoom control, theme switch, and export action is searchable from a single keyboard-first palette.
+- **Smart Form Filling:** Renders native inputs over existing PDF AcroForm fields (text, checkboxes, radio buttons, dropdowns) and automatically detects blank lines, underscore runs, empty boxes, and checkboxes on flat non-interactive PDFs so users can click and type immediately.
+- **Signing & Annotation:** Draw, type, or upload reusable signatures; add text, today's date stamp, checkmarks, highlights, whiteout covers, and freehand ink.
+- **Page Management:** Reorder pages via drag-and-drop, rotate clockwise/counter-clockwise, duplicate, delete, and merge additional PDF files.
+- **Export Options:** Export editable PDFs (`Cmd+S`), flattened PDFs (`Shift+Cmd+S`), share PDF files via the system Share Sheet, or copy the current page as a PNG image.
+- **Desktop & Mobile Ready:** Responsive mobile interface with native pinch-to-zoom, light and dark modes, and installable offline PWA support with Chrome/Edge OS `file_handlers` ("Open With -> Folio").
+
+## Technical Stack
+- Vanilla TypeScript + Vite (no UI framework overhead)
+- Mozilla `pdfjs-dist` with local bundled worker for HiDPI rendering and field detection
+- `pdf-lib` for single-pass local PDF assembly and export

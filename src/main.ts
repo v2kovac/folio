@@ -389,6 +389,16 @@ const commandActions = {
     showToast('Thanks for the ★! Opening GitHub…');
     window.open('https://github.com/v2kovac/folio', '_blank', 'noopener,noreferrer');
   },
+  reportIssue: () => {
+    const body = encodeURIComponent(
+      `### What happened?\n\n\n### Environment\n- Viewport: ${window.innerWidth}x${window.innerHeight}\n- User Agent: ${navigator.userAgent}\n`
+    );
+    window.open(
+      `https://github.com/v2kovac/folio/issues/new?body=${body}`,
+      '_blank',
+      'noopener,noreferrer'
+    );
+  },
 };
 
 const palette = new CommandPalette(() => buildCommands(commandActions));

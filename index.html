@@ -3,12 +3,110 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
-    <title>Folio — Fast Local PDF Editor</title>
-    <meta name="description" content="Slim, fast, 100% local PDF editor, form filler, and signer with a command palette. Files never leave your browser." />
+    <title>Folio — Free Local PDF Editor, Form Filler &amp; Signer</title>
+    <meta name="description" content="Slim, fast, 100% local PDF editor, form filler, and signer with a Cmd+K command palette. Auto-detects fillable fields on flat PDFs, works offline as a PWA, and never uploads your files." />
+    <meta name="keywords" content="PDF editor, fill PDF online, sign PDF locally, private PDF editor, browser PDF editor, open source PDF editor, offline PDF signer, command palette PDF" />
+    <meta name="robots" content="index, follow" />
+    <link rel="canonical" href="https://v2kovac.github.io/folio/" />
+    <link rel="alternate" type="text/plain" title="LLMs summary" href="./llms.txt" />
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="Folio" />
+    <meta property="og:title" content="Folio — Free Local PDF Editor, Form Filler &amp; Signer" />
+    <meta property="og:description" content="Edit, fill, and sign PDFs right in your browser with a Cmd+K command palette. 100% private and local — files never leave your device." />
+    <meta property="og:url" content="https://v2kovac.github.io/folio/" />
+    <meta property="og:image" content="https://v2kovac.github.io/folio/og.png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+
+    <!-- Twitter / X -->
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="Folio — Free Local PDF Editor, Form Filler &amp; Signer" />
+    <meta name="twitter:description" content="Fast, zero-upload PDF editor, form filler, and signer with a Cmd+K command palette. Open source and 100% client-side." />
+    <meta name="twitter:image" content="https://v2kovac.github.io/folio/og.png" />
+
     <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
     <meta name="theme-color" content="#111113" media="(prefers-color-scheme: dark)" />
     <link rel="icon" type="image/svg+xml" href="./icon.svg" />
     <link rel="manifest" href="./manifest.webmanifest" />
+
+    <!-- Structured Data for Search & AI Search Engines -->
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@graph": [
+          {
+            "@type": "SoftwareApplication",
+            "name": "Folio",
+            "url": "https://v2kovac.github.io/folio/",
+            "applicationCategory": "UtilitiesApplication",
+            "operatingSystem": "Web, macOS, Windows, Linux, iOS, Android",
+            "isAccessibleForFree": true,
+            "license": "https://opensource.org/licenses/MIT",
+            "description": "Folio is a free, open-source, 100% client-side PDF editor, form filler, and signer with a Cmd+K command palette. Files never leave your browser.",
+            "offers": {
+              "@type": "Offer",
+              "price": "0",
+              "priceCurrency": "USD"
+            },
+            "featureList": [
+              "100% local in-browser PDF processing with zero server uploads",
+              "Cmd+K command palette to search and run every action",
+              "Interactive AcroForm filling plus automatic fillable blank detection on flat PDFs",
+              "Draw, type, or upload reusable signatures stored locally",
+              "Text, date stamps, checkmarks, highlights, whiteout, and freehand drawing",
+              "Page reordering, rotation, duplication, deletion, and PDF merging",
+              "Editable and flattened PDF export",
+              "Auto-saved recent documents in IndexedDB",
+              "Light and dark mode",
+              "Installable offline PWA with OS PDF file handler support"
+            ],
+            "sameAs": [
+              "https://github.com/v2kovac/folio"
+            ]
+          },
+          {
+            "@type": "FAQPage",
+            "mainEntity": [
+              {
+                "@type": "Question",
+                "name": "Are my PDFs uploaded to a server in Folio?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "No. Folio is a static web app with zero backend. All PDF rendering, form filling, signing, editing, and saving happen 100% locally inside your browser."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "Can Folio fill out flat PDFs that do not have form fields?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "Yes. Folio automatically detects blank lines, underscore blanks, empty boxes, and checkboxes on flat PDFs so you can click and type directly into them."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "Is Folio free and open source?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "Yes. Folio is completely free, MIT-licensed open source software hosted on GitHub Pages."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "Can I use Folio offline or as a default PDF viewer?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "Yes. Install Folio as a Progressive Web App (PWA) from Chrome or Edge to use it offline and open local PDF files directly via your operating system's Open With menu."
+                }
+              }
+            ]
+          }
+        ]
+      }
+    </script>
+
     <script>
       (function () {
         const saved = localStorage.getItem('folio-theme');
@@ -20,6 +118,19 @@
   </head>
   <body>
     <div id="app"></div>
+    <noscript>
+      <main style="max-width:680px;margin:48px auto;padding:0 20px;font-family:system-ui,sans-serif;line-height:1.6;">
+        <h1>Folio — Free Local PDF Editor, Form Filler &amp; Signer</h1>
+        <p>Folio is a fast, slim, open-source PDF editor that runs 100% locally in your browser with zero server uploads. Enable JavaScript to open, edit, fill, sign, merge, and export PDFs.</p>
+        <ul>
+          <li><strong>100% private:</strong> Files never leave your device; recent work auto-saves locally in IndexedDB.</li>
+          <li><strong>Command palette (⌘K):</strong> Search and trigger every tool, page action, and export from the keyboard.</li>
+          <li><strong>Smart form filling:</strong> Supports AcroForms and auto-detects blank lines, boxes, and checkboxes on flat PDFs.</li>
+          <li><strong>Sign &amp; annotate:</strong> Draw, type, or upload reusable signatures, add text, dates, checkmarks, highlights, whiteout, and ink.</li>
+        </ul>
+        <p>Source code: <a href="https://github.com/v2kovac/folio">github.com/v2kovac/folio</a></p>
+      </main>
+    </noscript>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>
