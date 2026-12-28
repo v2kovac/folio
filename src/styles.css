@@ -933,12 +933,41 @@ button:focus:not(:focus-visible) {
 
 .pdf-page {
   position: relative;
-  background: #ffffff;
+  background: var(--bg-surface);
   box-shadow: var(--page-shadow);
   border-radius: 3px;
   user-select: none;
   flex-shrink: 0;
   margin-inline: auto;
+}
+
+.pdf-page.is-painted {
+  background: #ffffff;
+}
+
+.scroll-page-badge {
+  position: fixed;
+  top: 64px;
+  right: 20px;
+  z-index: 25;
+  padding: 5px 10px;
+  border-radius: 999px;
+  background: var(--bg-elevated);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-sm);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.16s ease;
+}
+
+.scroll-page-badge.is-visible {
+  opacity: 1;
 }
 
 .pdf-canvas {
@@ -2184,6 +2213,17 @@ button:focus:not(:focus-visible) {
 
   .is-toolbar-hidden .mobile-zoom-pill {
     bottom: calc(14px + env(safe-area-inset-bottom, 0px));
+  }
+
+  .scroll-page-badge {
+    top: auto;
+    right: auto;
+    left: 10px;
+    bottom: calc(70px + env(safe-area-inset-bottom, 0px));
+  }
+
+  .is-toolbar-hidden .scroll-page-badge {
+    bottom: calc(16px + env(safe-area-inset-bottom, 0px));
   }
 
   .mobile-zoom-pill .icon-btn {

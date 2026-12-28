@@ -1,6 +1,15 @@
 import { store, uid } from '../state';
 import { hasSourceDoc } from '../storage';
-import { cancelPageRender, extractDetectedFields, extractFormFields, extractLinks, getPageSize, renderPageToCanvas, renderTextLayer } from '../pdf/renderer';
+import {
+  cancelPageRender,
+  extractDetectedFields,
+  extractFormFields,
+  extractLinks,
+  getPageSize,
+  hasActiveViewerRenders,
+  renderPageToCanvas,
+  renderTextLayer,
+} from '../pdf/renderer';
 import { resolvePageMatchRects, type SearchMatch } from '../pdf/search';
 import type { DetectedField, FormFieldInfo, OverlayItem, PageSpec, PdfLinkInfo, TextOverlay } from '../types';
 import { iconSvg } from '../icons';
@@ -44,11 +53,16 @@ export class DocumentViewer {
   private hostList: PageHost[] = [];
   private baseTops: Float64Array = new Float64Array(0);
   private totalBaseHeight = 0;
+  private refWidth = 612;
   private currentZoom = 1;
   private mountedStart = 0;
   private mountedEnd = -1;
   private renderedHosts = new Set<PageHost>();
   private mountedStages = new Set<PageHost>();
+  private previewCache = new Map<string, { canvas: HTMLCanvasElement; scale: number }>();
+  private lastCacheDocId: string | null = null;
+  private pageBadgeEl: HTMLDivElement;
+  private pageBadgeTimer: number | null = null;
   private onNeedSignature: () => void;
   private rebuildToken = 0;
   private zoomSessionToken = 0;
@@ -57,6 +71,7 @@ export class DocumentViewer {
   private zoomRenderTimer: number | null = null;
   private lastScrollRenderAt = 0;
   private backgroundPausedUntil = 0;
+  private scrubPausedUntil = 0;
   private searchMatchesByPage = new Map<string, Array<{ matchIdx: number; match: SearchMatch }>>();
   private activeSearchIndex = -1;
   private searchRenderToken = 0;
@@ -79,6 +94,11 @@ export class DocumentViewer {
     this.stack.appendChild(this.windowEl);
     this.el.appendChild(this.stack);
 
+    this.pageBadgeEl = document.createElement('div');
+    this.pageBadgeEl.className = 'scroll-page-badge';
+    this.pageBadgeEl.setAttribute('aria-hidden', 'true');
+    this.el.appendChild(this.pageBadgeEl);
+
     this.el.addEventListener('pointerdown', (e) => {
       if (e.target === this.el || e.target === this.stack || e.target === this.windowEl) {
         store.selectOverlay(null);
@@ -100,26 +120,121 @@ export class DocumentViewer {
             lastScrollY = curY;
             this.syncWindow();
             this.syncActivePageFromScroll();
+            this.showScrollPageBadge();
             this.cancelOffscreenPendingRenders();
-            // Skip mid-flick renders while flying rapidly past dozens of pages; paint immediately once velocity slows
             const now = performance.now();
-            if (velocity < 1400 && now - this.lastScrollRenderAt >= 80) {
+            if (velocity >= 450) {
+              // Fast scrollbar scrub: pause off-screen buffers/text/forms and stream ~2ms draft previews live
+              // so dragging across thousands of pages shows real pages instead of flashing blank boxes!
+              this.scrubPausedUntil = now + 250;
+              if (!hasActiveViewerRenders() || now - this.lastScrollRenderAt >= 48) {
+                this.lastScrollRenderAt = now;
+                this.renderVisiblePages(false, true);
+              }
+            } else if (now - this.lastScrollRenderAt >= 50) {
               this.lastScrollRenderAt = now;
-              this.renderVisiblePages(false);
+              this.renderVisiblePages(false, false);
             }
           });
         }
         if (this.scrollRenderTimer !== null) window.clearTimeout(this.scrollRenderTimer);
         this.scrollRenderTimer = window.setTimeout(() => {
           this.scrollRenderTimer = null;
+          this.scrubPausedUntil = 0;
           this.lastScrollRenderAt = performance.now();
           this.syncWindow();
           this.cancelOffscreenPendingRenders();
-          this.renderVisiblePages(true);
-        }, 100);
+          this.renderVisiblePages(true, false);
+        }, 75);
       },
       { passive: true }
     );
+  }
+
+  private showScrollPageBadge(): void {
+    const total = this.hostList.length;
+    if (total <= 3) return;
+    this.pageBadgeEl.textContent = `${store.currentPageIndex + 1} / ${total}`;
+    this.pageBadgeEl.classList.add('is-visible');
+    if (this.pageBadgeTimer !== null) window.clearTimeout(this.pageBadgeTimer);
+    this.pageBadgeTimer = window.setTimeout(() => {
+      this.pageBadgeTimer = null;
+      this.pageBadgeEl.classList.remove('is-visible');
+    }, 650);
+  }
+
+  private getPreviewCacheKey(host: PageHost): string {
+    return `${host.pageSpec.docId}:${host.pageSpec.sourcePageIndex}:${host.pageSpec.rotation}`;
+  }
+
+  private clearPreviewCache(): void {
+    for (const entry of this.previewCache.values()) {
+      entry.canvas.width = 0;
+      entry.canvas.height = 0;
+    }
+    this.previewCache.clear();
+  }
+
+  private stashPreviewCache(host: PageHost, srcCanvas: HTMLCanvasElement): void {
+    if (srcCanvas.width < 10 || srcCanvas.height < 10) return;
+    const key = this.getPreviewCacheKey(host);
+    const maxW = window.innerWidth <= 768 ? 320 : 480;
+    const w = Math.min(srcCanvas.width, maxW);
+    const h = Math.max(1, Math.round(srcCanvas.height * (w / srcCanvas.width)));
+    const existing = this.previewCache.get(key);
+    let thumb: HTMLCanvasElement;
+    if (existing) {
+      this.previewCache.delete(key);
+      thumb = existing.canvas;
+    } else {
+      thumb = document.createElement('canvas');
+    }
+    if (thumb.width !== w || thumb.height !== h) {
+      thumb.width = w;
+      thumb.height = h;
+    }
+    const ctx = thumb.getContext('2d', { alpha: false });
+    if (!ctx) return;
+    ctx.drawImage(srcCanvas, 0, 0, w, h);
+    // Keep preview scale below full Retina target so settling on a cached page upgrades cleanly in-place
+    const scale = (w / Math.max(1, host.baseWidth)) * 0.45;
+    this.previewCache.set(key, { canvas: thumb, scale });
+
+    const maxEntries = window.innerWidth <= 768 ? 20 : 44;
+    while (this.previewCache.size > maxEntries) {
+      const oldestKey = this.previewCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      const old = this.previewCache.get(oldestKey);
+      if (old) {
+        old.canvas.width = 0;
+        old.canvas.height = 0;
+      }
+      this.previewCache.delete(oldestKey);
+    }
+  }
+
+  private paintFromPreviewCache(host: PageHost): boolean {
+    if (host.canvas) return true;
+    const key = this.getPreviewCacheKey(host);
+    const entry = this.previewCache.get(key);
+    if (!entry || entry.canvas.width < 10) return false;
+    // Refresh LRU recency
+    this.previewCache.delete(key);
+    this.previewCache.set(key, entry);
+
+    const canvas = document.createElement('canvas');
+    canvas.className = 'pdf-canvas';
+    canvas.width = entry.canvas.width;
+    canvas.height = entry.canvas.height;
+    const ctx = canvas.getContext('2d', { alpha: false });
+    if (!ctx) return false;
+    ctx.drawImage(entry.canvas, 0, 0);
+    host.wrapper.prepend(canvas);
+    host.wrapper.classList.add('is-painted');
+    host.canvas = canvas;
+    host.renderedScale = entry.scale;
+    this.renderedHosts.add(host);
+    return true;
   }
 
   /** Cancel any queued pending renders that have already scrolled out of view so the current page renders first. */
@@ -154,11 +269,20 @@ export class DocumentViewer {
   }
 
   private isBackgroundPaused(): boolean {
-    return performance.now() < this.backgroundPausedUntil;
+    const now = performance.now();
+    return now < this.backgroundPausedUntil || now < this.scrubPausedUntil;
   }
 
   private getStackPaddingTop(): number {
     return window.innerWidth <= 768 ? 12 : 28;
+  }
+
+  private getPageDisplayScale(host: PageHost): number {
+    return this.refWidth / Math.max(1, host.baseWidth);
+  }
+
+  private getPageDisplayHeight(host: PageHost): number {
+    return host.baseHeight * this.getPageDisplayScale(host);
   }
 
   private recomputeLayoutMetrics(fromIndex = 0): void {
@@ -168,10 +292,10 @@ export class DocumentViewer {
       fromIndex = 0;
     }
     const start = Math.max(0, fromIndex);
-    let y = start > 0 ? this.baseTops[start - 1] + this.hostList[start - 1].baseHeight + 20 : 0;
+    let y = start > 0 ? this.baseTops[start - 1] + this.getPageDisplayHeight(this.hostList[start - 1]) + 20 : 0;
     for (let i = start; i < n; i++) {
       this.baseTops[i] = y;
-      y += this.hostList[i].baseHeight + 20;
+      y += this.getPageDisplayHeight(this.hostList[i]) + 20;
     }
     this.totalBaseHeight = n > 0 ? y - 20 : 0;
   }
@@ -181,15 +305,17 @@ export class DocumentViewer {
   }
 
   private getPageHeight(index: number, zoom = store.zoom): number {
-    return (this.hostList[index]?.baseHeight ?? 792) * zoom;
+    const host = this.hostList[index];
+    return (host ? this.getPageDisplayHeight(host) : 792) * zoom;
   }
 
   private applyHostZoom(host: PageHost, zoom: number): void {
-    host.wrapper.style.width = `${(host.baseWidth * zoom).toFixed(2)}px`;
-    host.wrapper.style.height = `${(host.baseHeight * zoom).toFixed(2)}px`;
-    host.stage.style.transform = `scale(${zoom})`;
+    const effZoom = zoom * this.getPageDisplayScale(host);
+    host.wrapper.style.width = `${(this.refWidth * zoom).toFixed(2)}px`;
+    host.wrapper.style.height = `${(host.baseHeight * effZoom).toFixed(2)}px`;
+    host.stage.style.transform = `scale(${effZoom})`;
     if (host.overlayLayer.childElementCount > 0) {
-      host.overlayLayer.style.setProperty('--page-zoom', String(zoom));
+      host.overlayLayer.style.setProperty('--page-zoom', String(effZoom));
     }
   }
 
@@ -202,7 +328,7 @@ export class DocumentViewer {
     }
     const topPx = this.mountedStart > 0 ? this.baseTops[this.mountedStart] * zoom : 0;
     const endHost = this.hostList[this.mountedEnd];
-    const endBottom = this.baseTops[this.mountedEnd] + endHost.baseHeight;
+    const endBottom = this.baseTops[this.mountedEnd] + this.getPageDisplayHeight(endHost);
     const botPx = this.mountedEnd < n - 1 ? Math.max(0, this.totalBaseHeight - endBottom) * zoom : 0;
     this.windowEl.style.setProperty('--virt-top', `${topPx.toFixed(2)}px`);
     this.windowEl.style.setProperty('--virt-bottom', `${botPx.toFixed(2)}px`);
@@ -262,6 +388,7 @@ export class DocumentViewer {
       const frag = document.createDocumentFragment();
       for (let i = nextStart; i <= nextEnd; i++) {
         this.applyHostZoom(list[i], zoom);
+        this.paintFromPreviewCache(list[i]);
         frag.appendChild(list[i].wrapper);
       }
       this.windowEl.replaceChildren(frag);
@@ -289,6 +416,7 @@ export class DocumentViewer {
         const headFrag = document.createDocumentFragment();
         for (let i = nextStart; i < prevStart; i++) {
           this.applyHostZoom(list[i], zoom);
+          this.paintFromPreviewCache(list[i]);
           headFrag.appendChild(list[i].wrapper);
         }
         this.windowEl.prepend(headFrag);
@@ -297,6 +425,7 @@ export class DocumentViewer {
         const tailFrag = document.createDocumentFragment();
         for (let i = prevEnd + 1; i <= nextEnd; i++) {
           this.applyHostZoom(list[i], zoom);
+          this.paintFromPreviewCache(list[i]);
           tailFrag.appendChild(list[i].wrapper);
         }
         this.windowEl.append(tailFrag);
@@ -359,12 +488,12 @@ export class DocumentViewer {
     return out;
   }
 
-  private renderVisiblePages(loadForms = true): void {
+  private renderVisiblePages(loadForms = true, scrubDraft = false): void {
     if (this.hostList.length === 0) return;
     this.syncWindow();
     const viewTop = this.el.scrollTop;
     const viewBot = viewTop + this.el.clientHeight;
-    const margin = this.getPreRenderMargin();
+    const margin = scrubDraft ? 120 : this.getPreRenderMargin();
     const candidates = this.getHostsInRange(viewTop - margin, viewBot + margin);
 
     const onScreen: PageHost[] = [];
@@ -374,14 +503,16 @@ export class DocumentViewer {
       const bot = top + this.getPageHeight(host.index);
       if (bot >= viewTop - 120 && top <= viewBot + 120) {
         onScreen.push(host);
-      } else {
+      } else if (!scrubDraft) {
         buffered.push(host);
       }
     }
 
     // Paint all currently visible canvases first with worker priority, then pre-render buffer canvases sequentially
-    // (skipping any buffer page that already scrolled away or while user is actively typing in Find).
-    const visibleCanvasJobs = onScreen.map((h) => this.ensureCanvasRendered(h, true));
+    // (skipping any buffer page that already scrolled away or while user is actively typing in Find / scrubbing).
+    const visibleCanvasJobs = onScreen.map((h) => this.ensureCanvasRendered(h, true, scrubDraft));
+    if (scrubDraft) return;
+
     void Promise.all(visibleCanvasJobs).then(async () => {
       if (loadForms && !this.isBackgroundPaused()) {
         for (const h of onScreen) {
@@ -396,7 +527,7 @@ export class DocumentViewer {
       for (const h of buffered) {
         if (this.isBackgroundPaused()) break;
         if (!this.isNearViewport(h, this.getPreRenderMargin())) continue;
-        await this.ensureCanvasRendered(h, false);
+        await this.ensureCanvasRendered(h, false, false);
       }
     });
     if (this.searchMatchesByPage.size > 0) {
@@ -453,6 +584,7 @@ export class DocumentViewer {
       host.canvas = null;
     }
     host.renderedScale = 0;
+    host.wrapper.classList.remove('is-painted');
     if (host.cancelTextLayer) {
       host.cancelTextLayer();
       host.cancelTextLayer = null;
@@ -501,9 +633,7 @@ export class DocumentViewer {
   getFitWidthScale(): number {
     const doc = store.doc;
     if (!doc || doc.pages.length === 0) return 1;
-    const activePage = doc.pages[store.currentPageIndex] ?? doc.pages[0];
-    const host = this.hosts.get(activePage.id) ?? this.hosts.get(doc.pages[0].id);
-    return this.computeFitWidth(host?.baseWidth || 612);
+    return this.computeFitWidth(this.refWidth || 612);
   }
 
   private bindTouchZoom(): void {
@@ -784,6 +914,9 @@ export class DocumentViewer {
       }
       this.renderedHosts.clear();
       this.mountedStages.clear();
+      this.clearPreviewCache();
+      this.lastCacheDocId = null;
+      this.pageBadgeEl.classList.remove('is-visible');
       this.hosts.clear();
       this.hostList = [];
       this.baseTops = new Float64Array(0);
@@ -794,6 +927,11 @@ export class DocumentViewer {
       this.windowEl.innerHTML = '';
       this.updateVirtualSpacers();
       return;
+    }
+
+    if (this.lastCacheDocId !== doc.id) {
+      this.clearPreviewCache();
+      this.lastCacheDocId = doc.id;
     }
 
     // Resolve ONLY the immediate visible window (all pages if <= 12, otherwise just page 0 + active page + 1 neighbor)
@@ -821,7 +959,16 @@ export class DocumentViewer {
     );
     if (token !== this.rebuildToken) return;
 
-    const fallbackSize = resolvedMap.get(0) ?? { width: 612, height: 792 };
+    const firstSpec = validPages[0];
+    const firstResolved = resolvedMap.get(0) ?? { width: 612, height: 792 };
+    const firstSwap = firstSpec.rotation === 90 || firstSpec.rotation === 270;
+    const fallbackSize = firstSwap
+      ? { width: firstResolved.height, height: firstResolved.width }
+      : firstResolved;
+    // Normalize every page to a uniform column width (anchored to Page 1's natural unrotated width)
+    // so mixed portrait/landscape or rotated pages never create horizontal scroll wobble or zoom shifts.
+    this.refWidth = Math.max(100, fallbackSize.width);
+
     const sizes = validPages.map((spec, i) => {
       const exact = resolvedMap.get(i);
       if (exact) return { spec, width: exact.width, height: exact.height, resolved: true };
@@ -836,7 +983,7 @@ export class DocumentViewer {
 
     // Set initial fit-width zoom BEFORE creating wrappers & starting canvas renders (no double-render race!)
     if (fitInitialZoom && sizes.length > 0) {
-      store.zoom = Math.round(this.computeFitWidth(sizes[0].width, 1.25) * 100) / 100;
+      store.zoom = Math.round(this.computeFitWidth(this.refWidth, 1.25) * 100) / 100;
       onZoomReady?.();
     }
     this.currentZoom = store.zoom;
@@ -1120,9 +1267,13 @@ export class DocumentViewer {
       );
       this.syncWindow(false, targetTop, zoom);
       this.el.scrollTop = targetTop;
-      if (this.el.scrollWidth > this.el.clientWidth + 2 && anchorHost.wrapper.isConnected) {
-        const targetLeft = anchorHost.wrapper.offsetLeft + relX * anchorHost.wrapper.offsetWidth - endOffsetX;
-        this.el.scrollLeft = Math.max(0, targetLeft);
+      const pageLeft = anchorHost.wrapper.offsetLeft;
+      const pageW = anchorHost.wrapper.offsetWidth;
+      const padRight = window.innerWidth <= 768 ? 10 : 32;
+      const maxAnchorLeft = Math.max(0, pageLeft + pageW + padRight - this.el.clientWidth);
+      if (maxAnchorLeft > 1 && anchorHost.wrapper.isConnected) {
+        const targetLeft = pageLeft + relX * pageW - endOffsetX;
+        this.el.scrollLeft = Math.max(0, Math.min(maxAnchorLeft, targetLeft));
       } else {
         this.el.scrollLeft = 0;
       }
@@ -1163,6 +1314,7 @@ export class DocumentViewer {
       for (const host of this.renderedHosts) {
         if (!nearbySet.has(host) && store.zoom > host.renderedScale * 1.15) {
           host.renderedScale = 0;
+    host.wrapper.classList.remove('is-painted');
         }
       }
 
@@ -1329,12 +1481,16 @@ export class DocumentViewer {
     host.searchLayer.replaceChildren(frag);
   }
 
-  private async ensureCanvasRendered(host: PageHost, force = false): Promise<void> {
+  private async ensureCanvasRendered(host: PageHost, force = false, draft = false): Promise<void> {
     const doc = store.doc;
     if (!doc) return;
     if (!hasSourceDoc(doc, host.pageSpec.docId)) return;
 
-    const targetScale = store.zoom;
+    // During fast scrollbar scrub, if we already have any painted canvas (live or from LRU cache), keep it visible
+    if (draft && (host.canvas || host.pendingCanvas)) return;
+
+    const fullScale = store.zoom * this.getPageDisplayScale(host);
+    const targetScale = draft ? fullScale * 0.45 : fullScale;
     const effectiveScale = Math.max(host.renderedScale, host.pendingScale);
     const needsSharpen = effectiveScale === 0 || (!host.canvas && !host.pendingCanvas) || targetScale > effectiveScale * 1.12;
     if (!needsSharpen) return;
@@ -1363,9 +1519,10 @@ export class DocumentViewer {
         host.pageSpec.docId,
         host.pageSpec.sourcePageIndex,
         host.pageSpec.rotation,
-        targetScale,
+        fullScale,
         {
           priority: force,
+          draft,
           onAttach: () => {
             if (host.pendingCanvas !== nextCanvas || !host.wrapper.isConnected) return;
             // Attach to live DOM BEFORE drawing the ImageBitmap so WebKit paints immediately on reveal
@@ -1382,8 +1539,8 @@ export class DocumentViewer {
       if (!host.sizeResolved && res.baseWidth > 0 && res.baseHeight > 0) {
         host.sizeResolved = true;
         if (Math.abs(host.baseWidth - res.baseWidth) > 0.5 || Math.abs(host.baseHeight - res.baseHeight) > 0.5) {
-          const oldBaseH = host.baseHeight;
-          const oldBottom = this.getPageTop(host.index) + oldBaseH * store.zoom;
+          const oldDisplayH = this.getPageDisplayHeight(host);
+          const oldBottom = this.getPageTop(host.index) + oldDisplayH * store.zoom;
           host.baseWidth = res.baseWidth;
           host.baseHeight = res.baseHeight;
           host.stage.style.width = `${res.baseWidth}px`;
@@ -1392,7 +1549,7 @@ export class DocumentViewer {
           this.recomputeLayoutMetrics(host.index);
           this.updateVirtualSpacers();
           if (oldBottom <= this.el.scrollTop) {
-            this.el.scrollTop += (res.baseHeight - oldBaseH) * store.zoom;
+            this.el.scrollTop += (this.getPageDisplayHeight(host) - oldDisplayH) * store.zoom;
           }
         }
       }
@@ -1400,6 +1557,7 @@ export class DocumentViewer {
       if (host.pendingCanvas === nextCanvas && res.completed && nextCanvas.width > 0) {
         if (!nextCanvas.isConnected) host.wrapper.prepend(nextCanvas);
         nextCanvas.classList.remove('is-pending');
+        host.wrapper.classList.add('is-painted');
         const oldCanvas = host.canvas;
         host.canvas = nextCanvas;
         host.renderedScale = targetScale;
@@ -1412,6 +1570,7 @@ export class DocumentViewer {
           oldCanvas.remove();
         }
         host.wrapper.querySelector('.pdf-preview-img')?.remove();
+        this.stashPreviewCache(host, nextCanvas);
         this.mountStage(host);
       } else if (host.pendingCanvas === nextCanvas) {
         nextCanvas.width = 0;
@@ -2112,7 +2271,7 @@ export class DocumentViewer {
     );
     if (items.length === 0) return;
     this.mountStage(host);
-    host.overlayLayer.style.setProperty('--page-zoom', String(store.zoom));
+    host.overlayLayer.style.setProperty('--page-zoom', String(store.zoom * this.getPageDisplayScale(host)));
 
     for (const ov of items) {
       const selected = ov.id === store.selectedOverlayId;

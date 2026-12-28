@@ -1,6 +1,6 @@
 import { store } from '../state';
 import { hasSourceDoc } from '../storage';
-import { cancelPageRender, renderPageToCanvas } from '../pdf/renderer';
+import { cancelPageRender, hasActiveViewerRenders, renderPageToCanvas } from '../pdf/renderer';
 import { iconSvg } from '../icons';
 
 // Fixed card layout: 152px canvas wrap + 5px gap + 15px label = 172px card + 12px gap = 184px slot
@@ -68,6 +68,13 @@ export class PageSidebar {
         if (this.renderTimer !== null) window.clearTimeout(this.renderTimer);
         this.renderTimer = window.setTimeout(() => {
           this.renderTimer = null;
+          if (hasActiveViewerRenders()) {
+            this.renderTimer = window.setTimeout(() => {
+              this.renderTimer = null;
+              this.renderVisibleThumbnails();
+            }, 120);
+            return;
+          }
           this.renderVisibleThumbnails();
         }, 90);
       },

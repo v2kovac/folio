@@ -1447,35 +1447,58 @@ try {
     const sbClosedCards = await wkPage.locator('.sidebar .thumb-card').count();
     assert.equal(sbClosedCards, 0, `Closed sidebar must release mounted cards, got ${sbClosedCards}`);
 
-    // Mixed-orientation centering guard: with rotated landscape Page 200/201 mounted in the same window
-    // and wider than the 390px viewport (portrait fit zoom ~60%), neighboring portrait Page 199 MUST stay
-    // dead-center inside the 390px viewport (never shifted right / clipped by the wider sibling!).
+    // Uniform column width guard: rotating Page 200/201 to landscape must keep EVERY page the EXACT same
+    // width at Fit Width (zero horizontal scroll wobble, zero shift on portrait siblings, landscape stays landscape!).
     await wkPage.click('[data-m-zoom-fit]');
-    await wkPage.click('[data-m-zoom-in]');
     const mixedCenter = await wkPage.evaluate(() => {
       const sc = document.querySelector('.viewer-scroll');
-      sc.scrollLeft = 0;
       const p199 = document.querySelector('.pdf-page[data-page-index="198"]')?.getBoundingClientRect();
       const p200 = document.querySelector('.pdf-page[data-page-index="199"]')?.getBoundingClientRect();
       return p199 && p200
         ? {
-            left: p199.left,
-            right: p199.right,
-            width: p199.width,
-            centerDelta: Math.abs((p199.left + p199.right) / 2 - sc.clientWidth / 2),
-            p200Width: p200.width,
+            scrollW: sc.scrollWidth,
             vw: sc.clientWidth,
+            p199W: p199.width,
+            p200W: p200.width,
+            p200H: p200.height,
+            centerDelta: Math.abs((p199.left + p199.right) / 2 - sc.clientWidth / 2),
           }
         : null;
     });
     assert.ok(
       mixedCenter &&
-        mixedCenter.p200Width > mixedCenter.vw &&
-        mixedCenter.left >= 0 &&
-        mixedCenter.left <= 24 &&
-        mixedCenter.right <= mixedCenter.vw + 2,
-      `Rotated landscape sibling shifted portrait page off-center: ${JSON.stringify(mixedCenter)}`
+        mixedCenter.scrollW <= mixedCenter.vw + 1 &&
+        Math.abs(mixedCenter.p200W - mixedCenter.p199W) < 1.5 &&
+        mixedCenter.p200W > mixedCenter.p200H &&
+        mixedCenter.centerDelta <= 2,
+      `Rotated landscape page must match column width with zero horizontal overflow: ${JSON.stringify(mixedCenter)}`
     );
+    // Zoom in and back out to Fit Width -> must return with zero horizontal drift (scrollLeft === 0)
+    await wkPage.click('[data-m-zoom-in]');
+    await wkPage.click('[data-m-zoom-in]');
+    await wkPage.click('[data-m-zoom-fit]');
+    const afterZoomBack = await wkPage.evaluate(() => {
+      const sc = document.querySelector('.viewer-scroll');
+      return { scrollLeft: sc.scrollLeft, scrollW: sc.scrollWidth, vw: sc.clientWidth };
+    });
+    assert.equal(afterZoomBack.scrollLeft, 0, `Zooming in & back to Fit Width must leave scrollLeft=0: ${JSON.stringify(afterZoomBack)}`);
+    assert.ok(afterZoomBack.scrollW <= afterZoomBack.vw + 1, `Fit Width must have zero horizontal latitude: ${JSON.stringify(afterZoomBack)}`);
+
+    // Scrubbing back to a previously visited page (Page 121 -> Page 921 -> Page 121) must paint synchronously
+    // from the in-memory preview cache with zero blank flash!
+    await wkPage.evaluate(() => {
+      const sc = document.querySelector('.viewer-scroll');
+      if (sc) sc.scrollTop = Math.round((sc.scrollHeight - sc.clientHeight) * (120 / 999));
+    });
+    const instantCacheHit = await wkPage.evaluate(() => new Promise((resolve) => {
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          const c = document.querySelector('.pdf-page[data-page-index="120"] canvas:not(.is-pending)');
+          resolve(Boolean(c && c.width > 100 && getComputedStyle(c).opacity === '1'));
+        });
+      });
+    }));
+    assert.equal(instantCacheHit, true, 'Scrubbing back to a recently visited page must paint immediately from preview cache without flashing blank');
 
     await wkPage.evaluate(() => {
       const sc = document.querySelector('.viewer-scroll');
@@ -1547,6 +1570,34 @@ try {
     await wkPage.waitForFunction(() => document.querySelectorAll('.search-highlight.is-active').length === 1, { timeout: 8000 });
     await wkPage.click('[data-find-close]');
     assert.equal(await wkPage.locator('.search-highlight').count(), 0);
+
+    // 5) Merging a huge 2400x3200 scanned PDF into a normal 612x792 PDF normalizes both to the exact same column width!
+    const normDoc = await PDFDocument.create();
+    normDoc.addPage([612, 792]);
+    const giantDoc = await PDFDocument.create();
+    giantDoc.addPage([2400, 3200]);
+    await wkPage.setInputFiles('#file-open-input', {
+      name: 'normal-letter.pdf',
+      mimeType: 'application/pdf',
+      buffer: Buffer.from(await normDoc.save()),
+    });
+    await wkPage.waitForFunction(() => Number(document.querySelector('.viewer-stack')?.dataset.totalPages) === 1);
+    await wkPage.setInputFiles('#file-merge-input', {
+      name: 'giant-scan.pdf',
+      mimeType: 'application/pdf',
+      buffer: Buffer.from(await giantDoc.save()),
+    });
+    await wkPage.waitForFunction(() => Number(document.querySelector('.viewer-stack')?.dataset.totalPages) === 2);
+    const mergedSizes = await wkPage.evaluate(() => {
+      const sc = document.querySelector('.viewer-scroll');
+      const p1 = document.querySelector('.pdf-page[data-page-index="0"]').getBoundingClientRect();
+      const p2 = document.querySelector('.pdf-page[data-page-index="1"]').getBoundingClientRect();
+      return { p1W: p1.width, p2W: p2.width, scrollW: sc.scrollWidth, vw: sc.clientWidth };
+    });
+    assert.ok(
+      Math.abs(mergedSizes.p1W - mergedSizes.p2W) < 1.5 && mergedSizes.scrollW <= mergedSizes.vw + 1,
+      `Merged 2400x3200 page must match 612x792 column width with zero overflow: ${JSON.stringify(mergedSizes)}`
+    );
 
     await wkCtx.close();
     await wkBrowser.close();

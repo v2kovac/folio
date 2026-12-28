@@ -237,7 +237,7 @@ export async function renderPageToCanvas(
   pageIndex: number,
   extraRotation: Rotation,
   cssScale: number,
-  options: { priority?: boolean; onAttach?: () => void; renderAnnotations?: boolean } = {}
+  options: { priority?: boolean; draft?: boolean; onAttach?: () => void; renderAnnotations?: boolean } = {}
 ): Promise<{ width: number; height: number; baseWidth: number; baseHeight: number; completed: boolean }> {
   const token = (renderTokens.get(canvas) ?? 0) + 1;
   renderTokens.set(canvas, token);
@@ -249,9 +249,11 @@ export async function renderPageToCanvas(
     await loadPdfDocument(doc, srcId);
     if (isCancelled()) return { width: 0, height: 0, baseWidth: 0, baseHeight: 0, completed: false };
 
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    // Cap per-page backing-store megapixels so high zoom on iOS WebKit stays fast and under GPU canvas memory limits
-    const maxPixels = window.innerWidth <= 768 ? 2_500_000 : 6_000_000;
+    const isDraft = Boolean(options.draft);
+    const dpr = isDraft ? 1 : Math.min(window.devicePixelRatio || 1, 2);
+    // Draft scrub renders cap at ~240K pixels (~2ms in PDFium WASM) for smooth live scrollbar dragging;
+    // full renders cap per-page megapixels so high zoom on iOS WebKit stays under GPU memory limits.
+    const maxPixels = isDraft ? 240_000 : window.innerWidth <= 768 ? 2_500_000 : 6_000_000;
 
     const res = await callWorker<WorkerRenderResult | null>(
       'renderPage',
