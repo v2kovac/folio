@@ -10,6 +10,7 @@ interface PageHost {
   pageSpec: PageSpec;
   wrapper: HTMLDivElement;
   canvas: HTMLCanvasElement;
+  stage: HTMLDivElement;
   formLayer: HTMLDivElement;
   detectedLayer: HTMLDivElement;
   overlayLayer: HTMLDivElement;
@@ -27,14 +28,10 @@ export class DocumentViewer {
   el: HTMLDivElement;
   private stack: HTMLDivElement;
   private hosts = new Map<string, PageHost>();
-  private visiblePixels = new Map<string, number>();
-  private observer: IntersectionObserver;
   private onNeedSignature: () => void;
   private rebuildToken = 0;
-  private suppressObserverUntil = 0;
-  private resyncTimer: number | null = null;
+  private scrollRaf: number | null = null;
   private scrollRenderTimer: number | null = null;
-  private lastScrollTs = 0;
   private pendingZoomAnchor: { clientX: number; clientY: number } | null = null;
 
   constructor(onNeedSignature: () => void) {
@@ -57,47 +54,28 @@ export class DocumentViewer {
     this.el.addEventListener(
       'scroll',
       () => {
-        this.lastScrollTs = Date.now();
+        if (this.scrollRaf === null) {
+          this.scrollRaf = requestAnimationFrame(() => {
+            this.scrollRaf = null;
+            this.syncActivePageFromScroll();
+          });
+        }
         if (this.scrollRenderTimer !== null) window.clearTimeout(this.scrollRenderTimer);
         this.scrollRenderTimer = window.setTimeout(() => {
           this.scrollRenderTimer = null;
           this.renderVisiblePages();
-        }, 65);
+        }, 60);
       },
       { passive: true }
-    );
-
-    this.observer = new IntersectionObserver(
-      (entries) => {
-        const fastScrolling = Date.now() - this.lastScrollTs < 80;
-        for (const entry of entries) {
-          const pageId = (entry.target as HTMLElement).dataset.pageId;
-          if (!pageId) continue;
-          const host = this.hosts.get(pageId);
-          if (!host) continue;
-          if (entry.isIntersecting) {
-            this.visiblePixels.set(pageId, entry.intersectionRect.height);
-            if (!fastScrolling) {
-              void this.ensureRendered(host);
-            }
-          } else {
-            this.visiblePixels.set(pageId, 0);
-          }
-        }
-        if (Date.now() < this.suppressObserverUntil || !store.doc) {
-          this.scheduleVisiblePageSync();
-          return;
-        }
-        this.syncBestVisiblePage();
-      },
-      { root: this.el, rootMargin: '200px 0px', threshold: [0, 0.1, 0.25, 0.5, 0.75, 1] }
     );
   }
 
   private isNearViewport(host: PageHost, margin = 300): boolean {
-    const viewRect = this.el.getBoundingClientRect();
-    const r = host.wrapper.getBoundingClientRect();
-    return r.bottom >= viewRect.top - margin && r.top <= viewRect.bottom + margin;
+    const viewTop = this.el.scrollTop;
+    const viewBot = viewTop + this.el.clientHeight;
+    const top = host.wrapper.offsetTop;
+    const bot = top + host.wrapper.offsetHeight;
+    return bot >= viewTop - margin && top <= viewBot + margin;
   }
 
   private renderVisiblePages(): void {
@@ -108,24 +86,21 @@ export class DocumentViewer {
     }
   }
 
-  private scheduleVisiblePageSync(): void {
-    const remaining = this.suppressObserverUntil - Date.now();
-    if (remaining <= 0) return;
-    if (this.resyncTimer !== null) window.clearTimeout(this.resyncTimer);
-    this.resyncTimer = window.setTimeout(() => {
-      this.resyncTimer = null;
-      this.syncBestVisiblePage();
-    }, remaining + 20);
-  }
-
-  private syncBestVisiblePage(): void {
-    if (!store.doc) return;
+  private syncActivePageFromScroll(): void {
+    const doc = store.doc;
+    if (!doc || doc.pages.length === 0) return;
+    const viewTop = this.el.scrollTop;
+    const viewBot = viewTop + this.el.clientHeight;
     let bestIdx = -1;
     let bestPx = 0;
-    store.doc.pages.forEach((p, idx) => {
-      const px = this.visiblePixels.get(p.id) ?? 0;
-      if (px > bestPx) {
-        bestPx = px;
+    doc.pages.forEach((p, idx) => {
+      const host = this.hosts.get(p.id);
+      if (!host) return;
+      const top = host.wrapper.offsetTop;
+      const bot = top + host.wrapper.offsetHeight;
+      const overlap = Math.min(viewBot, bot) - Math.max(viewTop, top);
+      if (overlap > bestPx) {
+        bestPx = overlap;
         bestIdx = idx;
       }
     });
@@ -148,15 +123,18 @@ export class DocumentViewer {
     });
   }
 
+  private computeFitWidth(pageW: number, maxScale = 2.2): number {
+    const gutter = window.innerWidth <= 768 ? 20 : 72;
+    const avail = Math.max(240, this.el.clientWidth - gutter);
+    return Math.max(0.25, Math.min(maxScale, avail / Math.max(1, pageW)));
+  }
+
   getFitWidthScale(): number {
     const doc = store.doc;
     if (!doc || doc.pages.length === 0) return 1;
     const activePage = doc.pages[store.currentPageIndex] ?? doc.pages[0];
     const host = this.hosts.get(activePage.id) ?? this.hosts.get(doc.pages[0].id);
-    const pageW = host?.baseWidth || 612;
-    const gutter = window.innerWidth <= 768 ? 20 : 72;
-    const avail = Math.max(240, this.el.clientWidth - gutter);
-    return Math.max(0.25, Math.min(2.2, avail / pageW));
+    return this.computeFitWidth(host?.baseWidth || 612);
   }
 
   private bindTouchZoom(): void {
@@ -265,10 +243,9 @@ export class DocumentViewer {
     if (!page) return;
     const host = this.hosts.get(page.id);
     if (!host) return;
-    this.suppressObserverUntil = Date.now() + 120;
     this.el.scrollTop = Math.max(0, host.wrapper.offsetTop - 20);
     store.setCurrentPage(index);
-    void this.ensureRendered(host);
+    this.renderVisiblePages();
   }
 
   async rebuildPages(options: { preservePage?: boolean; fitInitialZoom?: boolean } = {}): Promise<void> {
@@ -278,7 +255,6 @@ export class DocumentViewer {
 
     const doc = store.doc;
     if (!doc) {
-      this.observer.disconnect();
       this.hosts.clear();
       this.stack.innerHTML = '';
       return;
@@ -323,20 +299,10 @@ export class DocumentViewer {
 
     // Set initial fit-width zoom BEFORE creating wrappers & starting canvas renders (no double-render race!)
     if (fitInitialZoom && sizes.length > 0) {
-      const gutter = window.innerWidth <= 768 ? 20 : 72;
-      const avail = Math.max(240, this.el.clientWidth - gutter);
-      const fit = Math.max(0.25, Math.min(1.25, avail / sizes[0].width));
-      store.zoom = Math.round(fit * 100) / 100;
+      store.zoom = Math.round(this.computeFitWidth(sizes[0].width, 1.25) * 100) / 100;
     }
 
-    if (preservePage) {
-      this.suppressObserverUntil = Date.now() + 250;
-    } else {
-      this.suppressObserverUntil = 0;
-    }
-    this.observer.disconnect();
     this.hosts.clear();
-    this.visiblePixels.clear();
     this.stack.innerHTML = '';
 
     for (let i = 0; i < sizes.length; i++) {
@@ -347,11 +313,19 @@ export class DocumentViewer {
       wrapper.dataset.pageId = spec.id;
       wrapper.style.width = `${width * store.zoom}px`;
       wrapper.style.height = `${height * store.zoom}px`;
+      wrapper.style.setProperty('--page-zoom', String(store.zoom));
 
       const canvas = document.createElement('canvas');
       canvas.className = 'pdf-canvas';
       canvas.width = 1;
       canvas.height = 1;
+
+      // Canonical 1:1 PDF-point stage scaled cleanly with a single CSS transform: scale(zoom)
+      const stage = document.createElement('div');
+      stage.className = 'pdf-stage';
+      stage.style.width = `${width}px`;
+      stage.style.height = `${height}px`;
+      stage.style.transform = `scale(${store.zoom})`;
 
       const formLayer = document.createElement('div');
       formLayer.className = 'pdf-form-layer';
@@ -365,13 +339,15 @@ export class DocumentViewer {
       const draftLayer = document.createElement('div');
       draftLayer.className = 'pdf-draft-layer';
 
-      wrapper.append(canvas, formLayer, detectedLayer, overlayLayer, draftLayer);
+      stage.append(formLayer, detectedLayer, overlayLayer, draftLayer);
+      wrapper.append(canvas, stage);
       this.stack.appendChild(wrapper);
 
       const host: PageHost = {
         pageSpec: spec,
         wrapper,
         canvas,
+        stage,
         formLayer,
         detectedLayer,
         overlayLayer,
@@ -387,7 +363,6 @@ export class DocumentViewer {
       this.hosts.set(spec.id, host);
       this.bindPageInteractions(host);
       this.renderPageOverlays(host);
-      this.observer.observe(wrapper);
 
       if (Math.abs(i - targetPageIndex) <= 1) {
         void this.ensureRendered(host);
@@ -396,7 +371,11 @@ export class DocumentViewer {
 
     if (preservePage && targetPageIndex > 0 && targetPageIndex < sizes.length) {
       const targetHost = this.hosts.get(sizes[targetPageIndex].spec.id);
-      targetHost?.wrapper.scrollIntoView({ behavior: 'auto', block: 'start' });
+      if (targetHost) {
+        this.el.scrollTop = Math.max(0, targetHost.wrapper.offsetTop - 20);
+      }
+    } else if (!preservePage) {
+      this.el.scrollTop = 0;
     }
 
     this.syncCursorClass();
@@ -457,14 +436,11 @@ export class DocumentViewer {
       ? (docAnchorX - anchorHost.wrapper.offsetLeft) / Math.max(1, anchorHost.wrapper.offsetWidth)
       : 0.5;
 
-    this.suppressObserverUntil = Date.now() + 120;
-
     for (const host of this.hosts.values()) {
       host.wrapper.style.width = `${host.baseWidth * zoom}px`;
       host.wrapper.style.height = `${host.baseHeight * zoom}px`;
-      this.syncFormScales(host);
-      this.syncDetectedScales(host);
-      this.renderPageOverlays(host);
+      host.wrapper.style.setProperty('--page-zoom', String(zoom));
+      host.stage.style.transform = `scale(${zoom})`;
     }
 
     if (anchorHost) {
@@ -478,7 +454,11 @@ export class DocumentViewer {
       }
     }
 
-    // Re-render visible canvases crisply at new zoom
+    // Re-clamp any visible selection pill for the new zoom & re-render visible canvases crisply
+    this.el.querySelectorAll<HTMLDivElement>('.overlay-pill').forEach((pill) => {
+      pill.style.removeProperty('--pill-shift');
+      this.clampPillIntoView(pill);
+    });
     for (const host of this.hosts.values()) {
       if (this.isNearViewport(host, 400)) {
         void this.ensureRendered(host, true);
@@ -495,7 +475,7 @@ export class DocumentViewer {
 
   renderAllOverlays(): void {
     for (const host of this.hosts.values()) {
-      this.renderDetectedFields(host);
+      this.syncDetectedValues(host);
       this.renderPageOverlays(host);
     }
   }
@@ -523,6 +503,8 @@ export class DocumentViewer {
         host.baseHeight = size.height;
         host.wrapper.style.width = `${size.width * store.zoom}px`;
         host.wrapper.style.height = `${size.height * store.zoom}px`;
+        host.stage.style.width = `${size.width}px`;
+        host.stage.style.height = `${size.height}px`;
       }
     }
 
@@ -563,23 +545,25 @@ export class DocumentViewer {
     }
   }
 
-  private syncFormScales(host: PageHost): void {
-    const scaleRatio = (host.baseHeight / 792) * store.zoom;
-    host.formLayer.querySelectorAll<HTMLElement>('[data-form-height]').forEach((el) => {
-      const normH = Number(el.dataset.formHeight) || 0.03;
-      const isMulti = el.dataset.formMulti === '1';
-      const pxH = normH * host.baseHeight * store.zoom;
-      const targetPt = isMulti ? 10.5 : 11;
-      const fontSize = Math.max(7.5, Math.min(pxH * 0.62, targetPt * scaleRatio));
-      el.style.fontSize = `${fontSize.toFixed(1)}px`;
-    });
-  }
-
-  private syncDetectedScales(host: PageHost): void {
-    const scaleRatio = (host.baseHeight / 792) * store.zoom;
-    host.detectedLayer.querySelectorAll<HTMLElement>('[data-base-font]').forEach((el) => {
-      const baseFont = Number(el.dataset.baseFont) || 12;
-      el.style.fontSize = `${Math.max(6, baseFont * scaleRatio).toFixed(1)}px`;
+  private syncDetectedValues(host: PageHost): void {
+    const doc = store.doc;
+    if (!doc) return;
+    host.detectedLayer.querySelectorAll<HTMLElement>('[data-detected-overlay-id]').forEach((el) => {
+      const overlayId = el.dataset.detectedOverlayId!;
+      const existing = doc.overlays.find((o) => o.id === overlayId);
+      if (el instanceof HTMLButtonElement) {
+        const checked = existing?.type === 'check';
+        el.classList.toggle('is-checked', checked);
+        el.setAttribute('aria-pressed', String(checked));
+        el.innerHTML = checked
+          ? `<svg viewBox="0 0 24 24"><polyline points="4 13 10 19 20 5" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/></svg>`
+          : '';
+      } else if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
+        if (document.activeElement === el) return;
+        const val = existing?.type === 'text' ? existing.text : '';
+        if (el.value !== val) el.value = val;
+        el.classList.toggle('is-filled', Boolean(val.trim()));
+      }
     });
   }
 
@@ -587,20 +571,10 @@ export class DocumentViewer {
     const doc = store.doc;
     if (!doc) return;
 
-    // Don't rebuild while actively typing inside an input/textarea on this page (but DO rebuild for checkbox clicks!)
-    const active = document.activeElement as HTMLElement | null;
-    if (
-      active &&
-      host.detectedLayer.contains(active) &&
-      (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA')
-    ) {
-      return;
-    }
-
     host.detectedLayer.innerHTML = '';
-    if (!store.detectFields || host.detectedFields.length === 0) return;
+    if (host.detectedFields.length === 0) return;
 
-    const scaleRatio = (host.baseHeight / 792) * store.zoom;
+    const baseScale = host.baseHeight / 792;
 
     for (const field of host.detectedFields) {
       const overlayId = `${host.pageSpec.id}__${field.id}`;
@@ -618,6 +592,7 @@ export class DocumentViewer {
         const btn = document.createElement('button');
         btn.type = 'button';
         btn.className = `detected-checkbox${checked ? ' is-checked' : ''}`;
+        btn.dataset.detectedOverlayId = overlayId;
         btn.setAttribute('aria-label', 'Detected checkbox');
         btn.setAttribute('aria-pressed', String(checked));
         if (checked) {
@@ -645,7 +620,7 @@ export class DocumentViewer {
           } else {
             store.setOverlayById(null, overlayId);
           }
-          this.renderDetectedFields(host);
+          this.syncDetectedValues(host);
         });
         wrap.appendChild(btn);
       } else {
@@ -657,11 +632,11 @@ export class DocumentViewer {
           input.type = 'text';
         }
         input.className = `detected-input${field.kind === 'textarea' ? ' is-multiline' : ''}${val ? ' is-filled' : ''}`;
+        input.dataset.detectedOverlayId = overlayId;
         input.value = val;
         input.placeholder = field.placeholder ?? '';
         input.spellcheck = false;
-        input.dataset.baseFont = String(field.fontSize);
-        input.style.fontSize = `${Math.max(6, field.fontSize * scaleRatio).toFixed(1)}px`;
+        input.style.fontSize = `${(field.fontSize * baseScale).toFixed(1)}px`;
 
         let snapshotted = false;
         input.addEventListener('focus', () => {
@@ -708,9 +683,14 @@ export class DocumentViewer {
     const doc = store.doc;
     if (!doc || fields.length === 0) return;
 
+    const baseScale = host.baseHeight / 792;
+
     for (const field of fields) {
       const stored = doc.formValues[field.name];
       const currentVal = stored !== undefined ? stored : field.defaultValue;
+      const boxPtH = field.h * host.baseHeight;
+      const singleFontPt = Math.max(7.5, Math.min(boxPtH * 0.62, 11 * baseScale));
+      const multiFontPt = Math.max(7.5, 10.5 * baseScale);
 
       const wrap = document.createElement('div');
       wrap.className = 'form-field-wrap';
@@ -751,7 +731,7 @@ export class DocumentViewer {
         select.className = 'pdf-form-input pdf-form-select';
         select.dataset.fieldName = field.name;
         select.dataset.defaultValue = String(field.defaultValue ?? '');
-        select.dataset.formHeight = String(field.h);
+        select.style.fontSize = `${singleFontPt.toFixed(1)}px`;
         for (const opt of field.options) {
           const o = document.createElement('option');
           o.value = opt.exportValue;
@@ -768,8 +748,7 @@ export class DocumentViewer {
         ta.className = 'pdf-form-input pdf-form-textarea';
         ta.dataset.fieldName = field.name;
         ta.dataset.defaultValue = String(field.defaultValue ?? '');
-        ta.dataset.formHeight = String(field.h);
-        ta.dataset.formMulti = '1';
+        ta.style.fontSize = `${multiFontPt.toFixed(1)}px`;
         ta.value = String(currentVal ?? '');
         ta.placeholder = '';
         ta.addEventListener('input', () => {
@@ -782,7 +761,7 @@ export class DocumentViewer {
         input.className = 'pdf-form-input';
         input.dataset.fieldName = field.name;
         input.dataset.defaultValue = String(field.defaultValue ?? '');
-        input.dataset.formHeight = String(field.h);
+        input.style.fontSize = `${singleFontPt.toFixed(1)}px`;
         input.value = String(currentVal ?? '');
         input.addEventListener('input', () => {
           store.setFormValue(field.name, input.value);
@@ -792,8 +771,6 @@ export class DocumentViewer {
 
       host.formLayer.appendChild(wrap);
     }
-
-    this.syncFormScales(host);
   }
 
   private bindPageInteractions(host: PageHost): void {
@@ -1146,7 +1123,7 @@ export class DocumentViewer {
         editor.spellcheck = false;
         editor.textContent = ov.text;
         editor.dataset.placeholder = 'Type text...';
-        const pxSize = ov.fontSize * (host.baseHeight / 792) * store.zoom;
+        const pxSize = ov.fontSize * (host.baseHeight / 792);
         editor.style.fontSize = `${pxSize}px`;
         editor.style.color = ov.color;
         editor.style.fontWeight = ov.fontWeight;
@@ -1307,14 +1284,15 @@ export class DocumentViewer {
       pill.classList.add('is-below');
       pRect = pill.getBoundingClientRect();
     }
-    let shift = 0;
+    let screenShift = 0;
     if (pRect.left < viewRect.left + pad) {
-      shift = viewRect.left + pad - pRect.left;
+      screenShift = viewRect.left + pad - pRect.left;
     } else if (pRect.right > viewRect.right - pad) {
-      shift = viewRect.right - pad - pRect.right;
+      screenShift = viewRect.right - pad - pRect.right;
     }
-    if (Math.abs(shift) > 0.5) {
-      pill.style.transform = `translateX(calc(-50% + ${Math.round(shift)}px))`;
+    if (Math.abs(screenShift) > 0.5) {
+      const stageShift = screenShift / Math.max(0.1, store.zoom);
+      pill.style.setProperty('--pill-shift', `${stageShift.toFixed(1)}px`);
     }
   }
 

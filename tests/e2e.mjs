@@ -555,6 +555,18 @@ try {
     await p2.scrollIntoViewIfNeeded();
     await p2.locator('.detected-input').first().waitFor({ state: 'visible' });
     await p2.locator('.detected-input').first().fill('Abc');
+    assert.equal(await p2.locator('.detected-input').first().inputValue(), 'Abc', 'Detected input value must persist');
+
+    // Also test switching straight from an active text overlay on Page 1 into a Page 2 detected field (must not drop focus/value!)
+    const p1 = mobPage.locator('.pdf-page').first();
+    await p1.scrollIntoViewIfNeeded();
+    const p1Box = await p1.boundingBox();
+    await mobPage.click('.dock-btn[data-tool-id="text"]');
+    await mobPage.mouse.click(p1Box.x + 20, p1Box.y + p1Box.height * 0.2);
+    await mobPage.keyboard.type('Overlay Text');
+    await p2.scrollIntoViewIfNeeded();
+    await p2.locator('.detected-input').nth(1).fill('2026-12-28');
+    assert.equal(await p2.locator('.detected-input').nth(1).inputValue(), '2026-12-28', 'Typing into detected field directly from active text overlay must not be dropped');
 
     // Every detected input must fit strictly inside its wrapper (no downward overflow over the underline)
     const overflows = await p2.evaluate(() => {
