@@ -62,6 +62,26 @@ function visualToPdf(vx: number, vy: number, box: PageBox): { x: number; y: numb
   }
 }
 
+function clampOversizedFieldFont(field: PDFTextField | PDFDropdown): void {
+  const da = field.acroField.getDefaultAppearance() ?? '';
+  const match = da.match(/(\d+(?:\.\d+)?)\s+Tf\b/);
+  const currentSize = match ? parseFloat(match[1]) : 0;
+  const widgets = field.acroField.getWidgets();
+  const rect = widgets[0]?.getRectangle();
+  const maxHeight = rect ? rect.height : 26;
+  const isMulti = field instanceof PDFTextField && field.isMultiline();
+  const target = isMulti ? 10.5 : Math.min(11, Math.max(8, Math.round(maxHeight * 0.45 * 2) / 2));
+
+  // Fix auto-sized (0 Tf) fields AND pdf-lib default oversized fonts (e.g. 20 Tf inside a 26pt box)
+  if (!match || currentSize === 0 || (!isMulti && currentSize > maxHeight * 0.55 && currentSize > target)) {
+    try {
+      field.setFontSize(target);
+    } catch {
+      // ignore if widget has no appearance dict
+    }
+  }
+}
+
 async function applyFormValuesToPdf(
   pdfDoc: PDFDocument,
   formValues: Record<string, string | boolean>,
@@ -83,20 +103,14 @@ async function applyFormValuesToPdf(
       const field = form.getFieldMaybe(fieldName);
       if (!field) continue;
       if (field instanceof PDFTextField && typeof val === 'string') {
-        const da = field.acroField.getDefaultAppearance() ?? '';
-        if (da && /\b0\s+Tf\b/.test(da)) {
-          try { field.setFontSize(field.isMultiline() ? 10.5 : 11); } catch {}
-        }
+        clampOversizedFieldFont(field);
         field.setText(val);
       } else if (field instanceof PDFCheckBox && typeof val === 'boolean') {
         if (val) field.check();
         else field.uncheck();
       } else if (field instanceof PDFDropdown && typeof val === 'string') {
         if (val) {
-          const da = field.acroField.getDefaultAppearance() ?? '';
-          if (da && /\b0\s+Tf\b/.test(da)) {
-            try { field.setFontSize(11); } catch {}
-          }
+          clampOversizedFieldFont(field);
           field.select(val);
         }
       } else if (field instanceof PDFRadioGroup && typeof val === 'string') {
@@ -110,6 +124,12 @@ async function applyFormValuesToPdf(
   }
 
   if (flatten) {
+    // Also normalize untouched default text/dropdown fields so flattened previews & exports match the editor 1:1
+    for (const field of form.getFields()) {
+      if (field instanceof PDFTextField || field instanceof PDFDropdown) {
+        clampOversizedFieldFont(field);
+      }
+    }
     try {
       form.flatten();
     } catch {
