@@ -907,7 +907,9 @@ export class DocumentViewer {
             this.el.scrollLeft = Math.max(0, targetX);
           }
           store.setCurrentPage(active.pageIndex);
-          this.renderVisiblePages(false);
+          // Paint the matched page immediately; nearby pages fill in naturally without blocking search typing
+          void this.ensureCanvasRendered(host, true);
+          this.renderVisibleSearchHighlights();
         });
         return;
       }

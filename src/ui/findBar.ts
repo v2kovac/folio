@@ -58,7 +58,7 @@ export class FindBar {
         this.callbacks.onQueryChange('');
         return;
       }
-      const delay = val.trim().length <= 1 ? 280 : 240;
+      const delay = val.trim().length <= 1 ? 340 : 300;
       this.debounceTimer = window.setTimeout(() => {
         this.debounceTimer = null;
         this.callbacks.onQueryChange(this.input.value);
