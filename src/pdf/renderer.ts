@@ -1,7 +1,7 @@
 import type { DocRecord, FormFieldInfo, Rotation } from '../types';
 import { registerWorkerOpfsWriter } from '../storage';
 import type { DetectionResult } from './detector';
-import type { SearchBatchMatch, SearchBatchPage, SearchRect, TextLayerSpan } from './pdfiumWorker';
+import type { SearchBatchMatch, SearchBatchPage, SearchRect, TextLayerLine } from './pdfiumWorker';
 
 interface WorkerJob {
   type: string;
@@ -339,7 +339,7 @@ export function renderTextLayer(
   const promise = (async () => {
     await loadPdfDocument(doc, srcId);
     if (cancelled) return;
-    const res = await callWorker<{ pageW: number; pageH: number; spans: TextLayerSpan[] } | null>(
+    const res = await callWorker<{ pageW: number; pageH: number; lines: TextLayerLine[] } | null>(
       'extractTextLayer',
       { docId: srcId, pageIndex, extraRotation },
       { priority: false, isCancelled: () => cancelled }
@@ -349,45 +349,73 @@ export function renderTextLayer(
     const ctx = getMeasureCtx();
     const frag = document.createDocumentFragment();
     let lastFont = '';
-    for (const sp of res.spans) {
-      const el = document.createElement('span');
-      el.textContent = sp.str;
-      const fontFamily = sp.isMono
-        ? 'ui-monospace, Menlo, Consolas, monospace'
-        : sp.isSerif
-          ? 'Georgia, "Times New Roman", serif'
-          : 'system-ui, -apple-system, Helvetica, Arial, sans-serif';
-      const fontWeight = sp.isBold ? '700' : '400';
-      const fontPx = Math.max(4, sp.fontSize);
 
-      el.style.left = `${sp.x.toFixed(2)}px`;
-      el.style.top = `${sp.y.toFixed(2)}px`;
-      el.style.fontSize = `${fontPx.toFixed(2)}px`;
-      el.style.lineHeight = `${Math.max(fontPx * 0.9, sp.h).toFixed(2)}px`;
-      el.style.fontFamily = fontFamily;
-      if (sp.isBold) el.style.fontWeight = fontWeight;
+    for (const line of res.lines) {
+      const lineEl = document.createElement('div');
+      lineEl.className = 'pdf-text-line';
+      lineEl.style.left = `${line.x.toFixed(2)}px`;
+      lineEl.style.top = `${line.y.toFixed(2)}px`;
+      lineEl.style.width = `${line.w.toFixed(2)}px`;
+      lineEl.style.height = `${line.h.toFixed(2)}px`;
+      if (line.angle !== 0) {
+        lineEl.style.transform = `rotate(${line.angle}deg)`;
+      }
 
-      let sx = 1;
-      if (ctx && sp.w > 1.5) {
-        const cssFont = `${fontWeight} ${fontPx.toFixed(2)}px ${fontFamily}`;
-        if (cssFont !== lastFont) {
-          ctx.font = cssFont;
-          lastFont = cssFont;
+      for (let wi = 0; wi < line.words.length; wi++) {
+        const w = line.words[wi];
+        const nextWord = line.words[wi + 1];
+        const el = document.createElement('span');
+        const fontFamily = w.isMono
+          ? 'ui-monospace, Menlo, Consolas, monospace'
+          : w.isSerif
+            ? 'Georgia, "Times New Roman", serif'
+            : 'system-ui, -apple-system, Helvetica, Arial, sans-serif';
+        const fontWeight = w.isBold ? '700' : '400';
+        const fontPx = Math.max(4, w.fontSize);
+
+        // Trailing space inside the word span (adjusted via word-spacing) cuts text-layer DOM nodes in HALF
+        // while keeping exact per-word C++ width, zero inter-word slits, and clean double-click word boundaries.
+        el.textContent = nextWord ? `${w.str} ` : w.str;
+        el.style.left = `${w.x.toFixed(2)}px`;
+        el.style.top = `${w.y.toFixed(2)}px`;
+        el.style.fontSize = `${fontPx.toFixed(2)}px`;
+        el.style.lineHeight = `${Math.max(fontPx * 0.9, w.h).toFixed(2)}px`;
+        el.style.fontFamily = fontFamily;
+        if (w.isBold) el.style.fontWeight = fontWeight;
+
+        let sx = 1;
+        if (ctx && w.w > 1.5) {
+          const cssFont = `${fontWeight} ${fontPx.toFixed(2)}px ${fontFamily}`;
+          if (cssFont !== lastFont) {
+            ctx.font = cssFont;
+            lastFont = cssFont;
+          }
+          const measured = ctx.measureText(w.str).width;
+          if (measured > 0.8) {
+            sx = Math.max(0.45, Math.min(2.2, w.w / measured));
+          }
+          if (nextWord) {
+            const gapW = Math.max(0.5, nextWord.x - (w.x + w.w));
+            const spMeasured = ctx.measureText(' ').width;
+            const extraWs = gapW / sx - spMeasured;
+            if (Math.abs(extraWs) > 0.2) {
+              el.style.wordSpacing = `${Math.max(-spMeasured * 0.8, Math.min(fontPx * 3, extraWs)).toFixed(2)}px`;
+            }
+          }
         }
-        const measured = ctx.measureText(sp.str).width;
-        if (measured > 0.8) {
-          sx = Math.max(0.45, Math.min(2.2, sp.w / measured));
+        if (Math.abs(sx - 1) > 0.005) {
+          el.style.transform = `scaleX(${sx.toFixed(4)})`;
         }
+        lineEl.appendChild(el);
       }
-      if (sp.angle !== 0) {
-        el.style.transform = `rotate(${sp.angle}deg) scaleX(${sx.toFixed(4)})`;
-      } else if (Math.abs(sx - 1) > 0.005) {
-        el.style.transform = `scaleX(${sx.toFixed(4)})`;
-      }
-      frag.appendChild(el);
-      if (sp.sep) {
-        frag.appendChild(document.createTextNode(sp.sep));
-      }
+
+      const br = document.createElement('br');
+      br.className = 'pdf-text-br';
+      br.style.left = `${line.w.toFixed(2)}px`;
+      br.style.top = '0px';
+      lineEl.appendChild(br);
+
+      frag.appendChild(lineEl);
     }
 
     if (cancelled) return;

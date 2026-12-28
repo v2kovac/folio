@@ -42,6 +42,7 @@ export class DocumentViewer {
   private hostList: PageHost[] = [];
   private baseTops: Float64Array = new Float64Array(0);
   private totalBaseHeight = 0;
+  private currentZoom = 1;
   private mountedStart = 0;
   private mountedEnd = -1;
   private renderedHosts = new Set<PageHost>();
@@ -181,6 +182,15 @@ export class DocumentViewer {
     return (this.hostList[index]?.baseHeight ?? 792) * zoom;
   }
 
+  private applyHostZoom(host: PageHost, zoom: number): void {
+    host.wrapper.style.width = `${(host.baseWidth * zoom).toFixed(2)}px`;
+    host.wrapper.style.height = `${(host.baseHeight * zoom).toFixed(2)}px`;
+    host.stage.style.transform = `scale(${zoom})`;
+    if (host.overlayLayer.childElementCount > 0) {
+      host.overlayLayer.style.setProperty('--page-zoom', String(zoom));
+    }
+  }
+
   private updateVirtualSpacers(zoom = store.zoom): void {
     const n = this.hostList.length;
     if (n === 0 || this.mountedEnd < this.mountedStart) {
@@ -249,6 +259,7 @@ export class DocumentViewer {
       }
       const frag = document.createDocumentFragment();
       for (let i = nextStart; i <= nextEnd; i++) {
+        this.applyHostZoom(list[i], zoom);
         frag.appendChild(list[i].wrapper);
       }
       this.windowEl.replaceChildren(frag);
@@ -274,12 +285,18 @@ export class DocumentViewer {
       }
       if (nextStart < prevStart) {
         const headFrag = document.createDocumentFragment();
-        for (let i = nextStart; i < prevStart; i++) headFrag.appendChild(list[i].wrapper);
+        for (let i = nextStart; i < prevStart; i++) {
+          this.applyHostZoom(list[i], zoom);
+          headFrag.appendChild(list[i].wrapper);
+        }
         this.windowEl.prepend(headFrag);
       }
       if (nextEnd > prevEnd) {
         const tailFrag = document.createDocumentFragment();
-        for (let i = prevEnd + 1; i <= nextEnd; i++) tailFrag.appendChild(list[i].wrapper);
+        for (let i = prevEnd + 1; i <= nextEnd; i++) {
+          this.applyHostZoom(list[i], zoom);
+          tailFrag.appendChild(list[i].wrapper);
+        }
         this.windowEl.append(tailFrag);
       }
     }
@@ -691,14 +708,15 @@ export class DocumentViewer {
     const baseW = 612;
     const baseH = 792;
     const zoom = Math.round(this.computeFitWidth(baseW, 1.25) * 100) / 100;
-    this.stack.style.setProperty('--viewer-zoom', String(zoom));
+    this.currentZoom = zoom;
+    this.windowEl.style.gap = `${(20 * zoom).toFixed(2)}px`;
     this.windowEl.style.setProperty('--virt-top', '0px');
     this.windowEl.style.setProperty('--virt-bottom', '0px');
 
     const wrapper = document.createElement('div');
     wrapper.className = 'pdf-page is-preview-placeholder';
-    wrapper.style.setProperty('--base-w', `${baseW}px`);
-    wrapper.style.setProperty('--base-h', `${baseH}px`);
+    wrapper.style.width = `${(baseW * zoom).toFixed(2)}px`;
+    wrapper.style.height = `${(baseH * zoom).toFixed(2)}px`;
 
     if (thumbnailDataUrl) {
       const img = document.createElement('img');
@@ -709,7 +727,7 @@ export class DocumentViewer {
       img.onload = () => {
         if (!wrapper.isConnected || img.naturalWidth < 10) return;
         const aspectH = Math.round((img.naturalHeight / img.naturalWidth) * baseW);
-        wrapper.style.setProperty('--base-h', `${aspectH}px`);
+        wrapper.style.height = `${(aspectH * zoom).toFixed(2)}px`;
       };
       wrapper.appendChild(img);
     }
@@ -795,7 +813,8 @@ export class DocumentViewer {
       store.zoom = Math.round(this.computeFitWidth(sizes[0].width, 1.25) * 100) / 100;
       onZoomReady?.();
     }
-    this.stack.style.setProperty('--viewer-zoom', String(store.zoom));
+    this.currentZoom = store.zoom;
+    this.windowEl.style.gap = `${(20 * store.zoom).toFixed(2)}px`;
 
     // Reuse already-rendered hosts when merging/reordering/deleting pages so painted canvases never flash blank
     const prevHosts = new Map(this.hosts);
@@ -1005,7 +1024,7 @@ export class DocumentViewer {
 
   syncZoom(): void {
     const zoom = store.zoom;
-    const prevZoom = parseFloat(this.stack.style.getPropertyValue('--viewer-zoom')) || zoom;
+    const prevZoom = this.currentZoom || zoom;
     const zoomToken = ++this.zoomSessionToken;
     const viewRect = this.el.getBoundingClientRect();
     const anchor = this.pendingZoomAnchor;
@@ -1052,8 +1071,14 @@ export class DocumentViewer {
         ? (docAnchorX - anchorHost.wrapper.offsetLeft) / Math.max(1, anchorHost.wrapper.offsetWidth)
         : 0.5;
 
-    // Single CSS variable + virtualized ~12-node window zooms 4,000+ pages in < 1ms!
-    this.stack.style.setProperty('--viewer-zoom', String(zoom));
+    // Apply non-inherited width/height/transform directly to ONLY the ~6-12 mounted pages (0 style recalc on 3,000 text spans!)
+    this.currentZoom = zoom;
+    this.windowEl.style.gap = `${(20 * zoom).toFixed(2)}px`;
+    if (this.mountedEnd >= this.mountedStart) {
+      for (let i = this.mountedStart; i <= Math.min(this.mountedEnd, this.hostList.length - 1); i++) {
+        this.applyHostZoom(this.hostList[i], zoom);
+      }
+    }
 
     if (anchorHost) {
       const targetTop = Math.max(
@@ -1325,10 +1350,9 @@ export class DocumentViewer {
           const oldBottom = this.getPageTop(host.index) + oldBaseH * store.zoom;
           host.baseWidth = res.baseWidth;
           host.baseHeight = res.baseHeight;
-          host.wrapper.style.setProperty('--base-w', `${res.baseWidth}px`);
-          host.wrapper.style.setProperty('--base-h', `${res.baseHeight}px`);
           host.stage.style.width = `${res.baseWidth}px`;
           host.stage.style.height = `${res.baseHeight}px`;
+          this.applyHostZoom(host, store.zoom);
           this.recomputeLayoutMetrics(host.index);
           this.updateVirtualSpacers();
           if (oldBottom <= this.el.scrollTop) {
@@ -1983,6 +2007,7 @@ export class DocumentViewer {
     );
     if (items.length === 0) return;
     this.mountStage(host);
+    host.overlayLayer.style.setProperty('--page-zoom', String(store.zoom));
 
     for (const ov of items) {
       const selected = ov.id === store.selectedOverlayId;
@@ -2033,6 +2058,13 @@ export class DocumentViewer {
         editor.style.fontWeight = ov.fontWeight;
         editor.addEventListener('pointerdown', (e) => {
           if (editor.isContentEditable) e.stopPropagation();
+        });
+        editor.addEventListener('keydown', (e) => {
+          if (e.key === 'Escape' && editor.isContentEditable) {
+            e.preventDefault();
+            e.stopPropagation();
+            editor.blur();
+          }
         });
         editor.addEventListener('input', () => {
           store.updateOverlay(ov.id, { text: editor.innerText }, false);

@@ -137,24 +137,66 @@ try {
     assert.ok((await page.locator('.pdf-form-input, .pdf-form-checkbox').count()) >= 7, 'AcroForm fields should render');
     assert.ok((await page.locator('.detected-input, .detected-checkbox').count()) >= 2, 'Auto-detected fields should render');
 
-    // Verify native PDF text selection works across multiple words in Select mode (preserving spaces!)
+    // Verify native PDF text selection works across multiple words & multiple lines with ZERO stray (0,0) rects!
     await page.waitForSelector('.pdf-page .pdf-text-layer span');
     const titleSpanBox = await page.evaluate(() => {
       const spans = Array.from(document.querySelectorAll('.pdf-page:first-child .pdf-text-layer span'));
-      const s1 = spans.find((s) => (s.textContent || '').includes('PROJECT'));
-      const s2 = spans.find((s) => (s.textContent || '').includes('HANDOFF'));
-      if (!s1 || !s2) return null;
+      const s1 = spans.find((s) => (s.textContent || '').trim() === 'PROJECT');
+      const s2 = spans.find((s) => (s.textContent || '').trim() === 'HANDOFF');
+      const s3 = spans.find((s) => (s.textContent || '').trim() === 'Sample');
+      const s4 = spans.find((s) => (s.textContent || '').trim() === 'interactive');
+      if (!s1 || !s2 || !s3 || !s4) return null;
       const r1 = s1.getBoundingClientRect();
       const r2 = s2.getBoundingClientRect();
-      return { x: r1.left, y: r1.top + r1.height / 2, endX: r2.right };
+      const r3 = s3.getBoundingClientRect();
+      const r4 = s4.getBoundingClientRect();
+      return {
+        x: r1.left,
+        y: (r1.top + r1.bottom) / 2,
+        top: r1.top,
+        bottom: r1.bottom,
+        endX: r2.right,
+        line2EndX: r4.right,
+        line2Y: (r4.top + r4.bottom) / 2,
+        line2Bottom: Math.max(r3.bottom, r4.bottom),
+      };
     });
     assert.ok(titleSpanBox, 'Text layer should render selectable PDF text spans');
     await page.mouse.move(titleSpanBox.x + 1, titleSpanBox.y);
     await page.mouse.down();
     await page.mouse.move(titleSpanBox.endX - 1, titleSpanBox.y, { steps: 8 });
     await page.mouse.up();
-    const selectedText = await page.evaluate(() => window.getSelection()?.toString() || '');
-    assert.ok(selectedText.includes('PROJECT') && selectedText.includes('HANDOFF'), `Expected selected PDF text to include "PROJECT HANDOFF", got "${selectedText}"`);
+    const singleSel = await page.evaluate(() => {
+      const sel = window.getSelection();
+      const rects = sel && sel.rangeCount > 0
+        ? Array.from(sel.getRangeAt(0).getClientRects()).map((r) => ({ top: r.top, bottom: r.bottom, width: r.width, height: r.height }))
+        : [];
+      return { text: sel?.toString() || '', rects };
+    });
+    assert.ok(singleSel.text.includes('PROJECT HANDOFF'), `Expected selected PDF text to include "PROJECT HANDOFF", got "${singleSel.text}"`);
+    for (const r of singleSel.rects) {
+      if (r.width < 0.5 && r.height < 0.5) continue;
+      assert.ok(r.top >= titleSpanBox.top - 12 && r.bottom <= titleSpanBox.bottom + 12, `Stray single-line selection rect: ${JSON.stringify(r)}`);
+    }
+
+    // Drag across 2 lines ("PROJECT ... Sample interactive") and verify newlines + zero stray rects
+    await page.evaluate(() => window.getSelection()?.removeAllRanges());
+    await page.mouse.move(titleSpanBox.x + 1, titleSpanBox.y);
+    await page.mouse.down();
+    await page.mouse.move(titleSpanBox.line2EndX - 1, titleSpanBox.line2Y, { steps: 10 });
+    await page.mouse.up();
+    const multiSel = await page.evaluate(() => {
+      const sel = window.getSelection();
+      const rects = sel && sel.rangeCount > 0
+        ? Array.from(sel.getRangeAt(0).getClientRects()).map((r) => ({ top: r.top, bottom: r.bottom, width: r.width, height: r.height }))
+        : [];
+      return { text: sel?.toString() || '', rects };
+    });
+    assert.ok(multiSel.text.includes('PROJECT HANDOFF') && multiSel.text.includes('\n') && multiSel.text.includes('Sample'), `Expected multi-line selection with newline, got ${JSON.stringify(multiSel.text)}`);
+    for (const r of multiSel.rects) {
+      if (r.width < 0.5 && r.height < 0.5) continue;
+      assert.ok(r.top >= titleSpanBox.top - 12 && r.bottom <= titleSpanBox.line2Bottom + 12, `Stray multi-line selection rect: ${JSON.stringify(r)}`);
+    }
     await page.evaluate(() => window.getSelection()?.removeAllRanges());
 
     // Verify canvas is locked 1:1 with the .pdf-page wrapper (never desynced from form/overlay layers)
@@ -350,6 +392,26 @@ try {
       return r && r.width > r.height;
     });
     assert.equal(await page.locator('.pdf-page').count(), 2, 'Page count stays 2 after rotate CW');
+
+    // Verify rotated 90 CW text selection works cleanly along the rotated axis (on unobstructed text)
+    await page.waitForSelector('.pdf-page:first-child .pdf-text-layer span');
+    const rotSelBox = await page.evaluate(() => {
+      const spans = Array.from(document.querySelectorAll('.pdf-page:first-child .pdf-text-layer span'));
+      const p = spans.find((s) => (s.textContent || '').trim() === 'Verification');
+      const h = spans.find((s) => (s.textContent || '').trim() === 'Checklist');
+      if (!p || !h) return null;
+      const pr = p.getBoundingClientRect();
+      const hr = h.getBoundingClientRect();
+      return { x1: (pr.left + pr.right) / 2, y1: pr.top + 2, x2: (hr.left + hr.right) / 2, y2: hr.bottom - 2 };
+    });
+    assert.ok(rotSelBox, 'Rotated 90 page must render selectable Verification & Checklist spans');
+    await page.mouse.move(rotSelBox.x1, rotSelBox.y1);
+    await page.mouse.down();
+    await page.mouse.move(rotSelBox.x2, rotSelBox.y2, { steps: 8 });
+    await page.mouse.up();
+    const rotSelText = await page.evaluate(() => window.getSelection()?.toString() || '');
+    assert.ok(rotSelText.includes('Verification Checklist'), `Rotated 90 text selection failed, got "${rotSelText}"`);
+    await page.evaluate(() => window.getSelection()?.removeAllRanges());
 
     // Rapid double rotate via keyboard shortcut R twice back-to-back to catch race conditions
     await page.keyboard.press('r');
@@ -1017,20 +1079,58 @@ try {
     assert.equal(await wkPage.locator('.pdf-form-input[data-field-name="full_name"]').inputValue(), 'WebKit User');
     const titleBox = await wkPage.evaluate(() => {
       const spans = Array.from(document.querySelectorAll('.pdf-page:first-child .pdf-text-layer span'));
-      const s1 = spans.find((el) => (el.textContent || '').includes('PROJECT'));
-      const s2 = spans.find((el) => (el.textContent || '').includes('HANDOFF'));
-      if (!s1 || !s2) return null;
+      const s1 = spans.find((el) => (el.textContent || '').trim() === 'PROJECT');
+      const s2 = spans.find((el) => (el.textContent || '').trim() === 'HANDOFF');
+      const s3 = spans.find((el) => (el.textContent || '').trim() === 'interactive');
+      if (!s1 || !s2 || !s3) return null;
       const r1 = s1.getBoundingClientRect();
       const r2 = s2.getBoundingClientRect();
-      return { x: r1.left, y: r1.top + r1.height / 2, endX: r2.right };
+      const r3 = s3.getBoundingClientRect();
+      return {
+        x: r1.left,
+        y: (r1.top + r1.bottom) / 2,
+        top: r1.top,
+        bottom: r1.bottom,
+        endX: r2.right,
+        line2EndX: r3.right,
+        line2Y: (r3.top + r3.bottom) / 2,
+        line2Bottom: r3.bottom,
+      };
     });
     assert.ok(titleBox, 'WebKit text layer must render selectable spans');
     await wkPage.mouse.move(titleBox.x + 1, titleBox.y);
     await wkPage.mouse.down();
     await wkPage.mouse.move(titleBox.endX - 1, titleBox.y, { steps: 8 });
     await wkPage.mouse.up();
-    const wkSel = await wkPage.evaluate(() => window.getSelection()?.toString() || '');
-    assert.ok(wkSel.includes('PROJECT') && wkSel.includes('HANDOFF'), `WebKit text selection failed, got "${wkSel}"`);
+    const wkSel = await wkPage.evaluate(() => {
+      const sel = window.getSelection();
+      const rects = sel && sel.rangeCount > 0
+        ? Array.from(sel.getRangeAt(0).getClientRects()).map((r) => ({ top: r.top, bottom: r.bottom, width: r.width, height: r.height }))
+        : [];
+      return { text: sel?.toString() || '', rects };
+    });
+    assert.ok(wkSel.text.includes('PROJECT HANDOFF'), `WebKit text selection failed, got "${wkSel.text}"`);
+    for (const r of wkSel.rects) {
+      if (r.width < 0.5 && r.height < 0.5) continue;
+      assert.ok(r.top >= titleBox.top - 12 && r.bottom <= titleBox.bottom + 12, `WebKit stray single-line rect: ${JSON.stringify(r)}`);
+    }
+    await wkPage.evaluate(() => window.getSelection()?.removeAllRanges());
+    await wkPage.mouse.move(titleBox.x + 1, titleBox.y);
+    await wkPage.mouse.down();
+    await wkPage.mouse.move(titleBox.line2EndX - 1, titleBox.line2Y, { steps: 10 });
+    await wkPage.mouse.up();
+    const wkMulti = await wkPage.evaluate(() => {
+      const sel = window.getSelection();
+      const rects = sel && sel.rangeCount > 0
+        ? Array.from(sel.getRangeAt(0).getClientRects()).map((r) => ({ top: r.top, bottom: r.bottom, width: r.width, height: r.height }))
+        : [];
+      return { text: sel?.toString() || '', rects };
+    });
+    assert.ok(wkMulti.text.includes('PROJECT HANDOFF') && wkMulti.text.includes('\n'), `WebKit multi-line selection failed, got ${JSON.stringify(wkMulti.text)}`);
+    for (const r of wkMulti.rects) {
+      if (r.width < 0.5 && r.height < 0.5) continue;
+      assert.ok(r.top >= titleBox.top - 12 && r.bottom <= titleBox.line2Bottom + 12, `WebKit stray multi-line rect: ${JSON.stringify(r)}`);
+    }
     await wkPage.evaluate(() => window.getSelection()?.removeAllRanges());
 
     // 3) Verify Command Palette scrolls smoothly in mobile WebKit

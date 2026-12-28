@@ -26,18 +26,25 @@ interface LoadedDoc {
   syncHandle: SyncAccessHandleLike | null;
 }
 
-export interface TextLayerSpan {
+export interface TextLayerWord {
   str: string;
-  sep: '' | ' ' | '\n';
+  x: number; // offset from line.x in unrotated page pts
+  y: number; // offset from line.y in unrotated page pts
+  w: number;
+  h: number;
+  fontSize: number;
+  isSerif: boolean;
+  isMono: boolean;
+  isBold: boolean;
+}
+
+export interface TextLayerLine {
   x: number;
   y: number;
   w: number;
   h: number;
-  fontSize: number;
   angle: Rotation;
-  isSerif: boolean;
-  isMono: boolean;
-  isBold: boolean;
+  words: TextLayerWord[];
 }
 
 export interface SearchRect {
@@ -647,36 +654,51 @@ function handleExtractFormFields(
 }
 
 /**
- * Extract word-level text spans using exact C++ glyph boxes (FPDFText_GetCharBox) in natural page orientation,
- * then map anchor points for any extra Folio rotation (0/90/180/270).
- * Word-level spans eliminate justified inter-word spacing drift and embedded-font width drift across lines!
+ * Extract line-grouped word spans using exact C++ glyph boxes (FPDFText_GetCharBox) in natural page orientation,
+ * then map line anchors for any extra Folio rotation (0/90/180/270).
+ * Grouping words inside positioned block line divs gives exact per-word alignment, unbroken multi-word/multi-line
+ * selection highlights (zero stray (0,0) rects), and clean spaces/newlines on copy in both Chrome and WebKit.
  */
 function handleExtractTextLayer(
   m: WrappedPdfiumModule,
   docId: string,
   pageIndex: number,
   extraRotation: Rotation
-): { pageW: number; pageH: number; spans: TextLayerSpan[] } {
+): { pageW: number; pageH: number; lines: TextLayerLine[] } {
   const entry = docs.get(docId);
-  if (!entry) return { pageW: 612, pageH: 792, spans: [] };
+  if (!entry) return { pageW: 612, pageH: 792, lines: [] };
 
   const page = m.FPDF_LoadPage(entry.docPtr, pageIndex);
-  if (!page) return { pageW: 612, pageH: 792, spans: [] };
+  if (!page) return { pageW: 612, pageH: 792, lines: [] };
 
   let tp = 0;
   const fontNameBuf = malloc(m, 96);
   try {
     const { pageW, pageH, natW, natH } = getVisualPageSize(m, page, extraRotation);
     tp = m.FPDFText_LoadPage(page);
-    if (!tp) return { pageW, pageH, spans: [] };
+    if (!tp) return { pageW, pageH, lines: [] };
 
     const count = m.FPDFText_CountChars(tp);
-    if (count <= 0) return { pageW, pageH, spans: [] };
+    if (count <= 0) return { pageW, pageH, lines: [] };
 
-    // Always extract in natural unrotated page coords (fpdfRot = 0) so words stay intact on rotated pages
+    // Extract in natural unrotated page coords (fpdfRot = 0) so words & lines stay intact on rotated pages
     const aff = buildPageToVisualMatrix(m, page, natW, natH, 0);
     const dv = new DataView(heapU8(m).buffer);
-    const spans: TextLayerSpan[] = [];
+
+    interface RawWord {
+      str: string;
+      x: number;
+      y: number;
+      w: number;
+      h: number;
+      fontSize: number;
+      isSerif: boolean;
+      isMono: boolean;
+      isBold: boolean;
+    }
+
+    const rawLines: RawWord[][] = [];
+    let curLine: RawWord[] = [];
 
     let curStr = '';
     let minX = Infinity;
@@ -691,66 +713,52 @@ function handleExtractTextLayer(
     let curBold = false;
     let hasVisible = false;
 
-    const mapAnchor = (x: number, y: number): [number, number] => {
-      if (extraRotation === 90) return [natH - y, x];
-      if (extraRotation === 180) return [natW - x, natH - y];
-      if (extraRotation === 270) return [y, natW - x];
-      return [x, y];
-    };
-
-    const flushWord = (sep: '' | ' ' | '\n') => {
-      if (!hasVisible || !curStr) {
-        if (sep === '\n' && spans.length > 0) spans[spans.length - 1].sep = '\n';
-        else if (sep === ' ' && spans.length > 0 && spans[spans.length - 1].sep === '') spans[spans.length - 1].sep = ' ';
-        curStr = '';
-        hasVisible = false;
-        return;
+    const flushWord = (endLine: boolean) => {
+      if (hasVisible && curStr) {
+        const rawW = Math.max(1.5, maxX - minX);
+        const rawH = Math.max(curFontSize * 0.72, maxY - minY);
+        const padY = Math.min(curFontSize * 0.08, 1.2);
+        const clampedH = Math.min(curFontSize * 1.18, rawH + padY * 2);
+        const adjY = Math.max(0, minY - padY);
+        curLine.push({
+          str: curStr,
+          x: minX,
+          y: adjY,
+          w: rawW,
+          h: clampedH,
+          fontSize: curFontSize,
+          isSerif: curSerif,
+          isMono: curMono,
+          isBold: curBold,
+        });
       }
-      const rawW = Math.max(1.5, maxX - minX);
-      const rawH = Math.max(curFontSize * 0.72, maxY - minY);
-      // Hug glyph ink bounds tightly without poking up into the previous line
-      const padY = Math.min(curFontSize * 0.08, 1.2);
-      const clampedH = Math.min(curFontSize * 1.18, rawH + padY * 2);
-      const adjY = Math.max(0, minY - padY);
-      const [ax, ay] = mapAnchor(minX, adjY);
-
-      spans.push({
-        str: curStr,
-        sep,
-        x: ax,
-        y: ay,
-        w: rawW,
-        h: clampedH,
-        fontSize: curFontSize,
-        angle: extraRotation,
-        isSerif: curSerif,
-        isMono: curMono,
-        isBold: curBold,
-      });
-
       curStr = '';
       minX = Infinity;
       minY = Infinity;
       maxX = -Infinity;
       maxY = -Infinity;
       hasVisible = false;
+
+      if (endLine && curLine.length > 0) {
+        rawLines.push(curLine);
+        curLine = [];
+      }
     };
 
     for (let i = 0; i < count; i++) {
       const code = m.FPDFText_GetUnicode(tp, i);
       if (code === 0) continue;
       if (code === 10 || code === 13) {
-        flushWord('\n');
+        flushWord(true);
         continue;
       }
       if (code === 32 || code === 160 || code === 9) {
-        flushWord(' ');
+        flushWord(false);
         continue;
       }
 
       const fs = Math.max(4, m.FPDFText_GetFontSize(tp, i) || curFontSize);
 
-      // Prefer exact tight glyph box (FPDFText_GetCharBox) for pixel-accurate word width & height
       let gotBox = false;
       let left = 0;
       let right = 0;
@@ -792,10 +800,18 @@ function handleExtractTextLayer(
         const dy = Math.abs(midY - lastMidY);
         const dx = box.x - lastRight;
         const sizeDiff = Math.abs(fs - curFontSize) / Math.max(6, curFontSize);
-        if (dy > Math.max(curFontSize, fs) * 0.55) {
-          flushWord('\n');
+        if (dy > Math.max(curFontSize, fs) * 0.55 || dx < -curFontSize * 1.5) {
+          flushWord(true);
         } else if (dx > Math.max(curFontSize, fs) * 0.16 || dx < -curFontSize * 0.5 || sizeDiff > 0.22) {
-          flushWord(' ');
+          flushWord(false);
+        }
+      } else if (curLine.length > 0) {
+        // Check if this new word jumped to a different vertical line or far left (new column/line)
+        const prev = curLine[curLine.length - 1];
+        const prevMidY = prev.y + prev.h * 0.5;
+        if (Math.abs(midY - prevMidY) > Math.max(prev.fontSize, fs) * 0.6 || box.x < prev.x - prev.fontSize) {
+          rawLines.push(curLine);
+          curLine = [];
         }
       }
 
@@ -829,9 +845,52 @@ function handleExtractTextLayer(
       lastRight = box.x + box.w;
       lastMidY = midY;
     }
-    flushWord('');
+    flushWord(true);
 
-    return { pageW, pageH, spans };
+    const mapAnchor = (x: number, y: number): [number, number] => {
+      if (extraRotation === 90) return [natH - y, x];
+      if (extraRotation === 180) return [natW - x, natH - y];
+      if (extraRotation === 270) return [y, natW - x];
+      return [x, y];
+    };
+
+    const lines: TextLayerLine[] = rawLines.map((wl) => {
+      let lx = Infinity;
+      let ly = Infinity;
+      let lRight = -Infinity;
+      let lBot = -Infinity;
+      let maxFs = 4;
+      for (const w of wl) {
+        if (w.x < lx) lx = w.x;
+        if (w.y < ly) ly = w.y;
+        if (w.x + w.w > lRight) lRight = w.x + w.w;
+        if (w.y + w.h > lBot) lBot = w.y + w.h;
+        if (w.fontSize > maxFs) maxFs = w.fontSize;
+      }
+      const lineH = Math.min(maxFs * 1.22, Math.max(maxFs * 0.9, lBot - ly));
+      const [ax, ay] = mapAnchor(lx, ly);
+      return {
+        x: ax,
+        y: ay,
+        w: Math.max(2, lRight - lx),
+        h: lineH,
+        angle: extraRotation,
+        words: wl.map((w) => ({
+          str: w.str,
+          x: w.x - lx,
+          // Keep every word on a line vertically flush so ascender & descender words form one smooth selection bar
+          y: 0,
+          w: w.w,
+          h: lineH,
+          fontSize: w.fontSize,
+          isSerif: w.isSerif,
+          isMono: w.isMono,
+          isBold: w.isBold,
+        })),
+      };
+    });
+
+    return { pageW, pageH, lines };
   } finally {
     free(m, fontNameBuf);
     if (tp) m.FPDFText_ClosePage(tp);
