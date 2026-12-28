@@ -365,8 +365,8 @@ export async function detectFillableFields(
       const bx = run.x + startFrac * run.w;
       const bw = lenFrac * run.w;
       if (bw < 28) continue;
-      const bh = Math.max(18, run.fontSize * 1.55);
-      const by = run.y + run.h - bh + 2;
+      const bh = Math.max(16, run.fontSize * 1.45);
+      const by = run.y + run.h - bh - 1;
       // Skip if non-underscore text is already stamped over this blank
       if (textHorizontalCoverage(bx, bx + bw, by, by + bh, runs, run) >= 0.18) continue;
       tryAdd('text', { x: bx, y: by, w: bw, h: bh }, Math.min(14, Math.max(10, run.fontSize)));
@@ -386,7 +386,7 @@ export async function detectFillableFields(
     const stripBot = seg.y - 2;
     const hCov = textHorizontalCoverage(seg.x1, seg.x2, stripTop, stripBot, runs);
     if (hCov < 0.16) {
-      tryAdd('text', { x: seg.x1 + 1, y: seg.y - 19, w: w - 2, h: 19 }, 12);
+      tryAdd('text', { x: seg.x1 + 1, y: seg.y - 17, w: w - 2, h: 16 }, 11);
     }
   }
 

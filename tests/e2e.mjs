@@ -539,6 +539,41 @@ try {
     await v2Ctx.close();
   });
 
+  await step('Mobile viewport (390x844, ~62% zoom): detected inputs stay inside bounds & never overflow underline', async () => {
+    const mobCtx = await browser.newContext({
+      viewport: { width: 390, height: 844 },
+      hasTouch: true,
+      isMobile: true,
+    });
+    const mobPage = await mobCtx.newPage();
+    mobPage.on('pageerror', (err) => pageErrors.push(`mobile: ${err.message}`));
+    await mobPage.goto(URL, { waitUntil: 'networkidle' });
+    await mobPage.click('[data-sample]');
+    await mobPage.waitForSelector('.pdf-form-input');
+
+    const p2 = mobPage.locator('.pdf-page').nth(1);
+    await p2.scrollIntoViewIfNeeded();
+    await p2.locator('.detected-input').first().waitFor({ state: 'visible' });
+    await p2.locator('.detected-input').first().fill('Abc');
+
+    // Every detected input must fit strictly inside its wrapper (no downward overflow over the underline)
+    const overflows = await p2.evaluate(() => {
+      const bad = [];
+      for (const wrap of document.querySelectorAll('.pdf-page:nth-child(2) .detected-field-wrap')) {
+        const input = wrap.querySelector('.detected-input');
+        if (!input) continue;
+        const wr = wrap.getBoundingClientRect();
+        const ir = input.getBoundingClientRect();
+        if (ir.height > wr.height + 1.5 || ir.bottom > wr.bottom + 1.5) {
+          bad.push({ wrapH: wr.height, inputH: ir.height, diff: ir.bottom - wr.bottom });
+        }
+      }
+      return bad;
+    });
+    assert.deepEqual(overflows, [], `Detected inputs overflowed their box at mobile zoom: ${JSON.stringify(overflows)}`);
+    await mobCtx.close();
+  });
+
   assert.deepEqual(pageErrors, [], `Uncaught page errors: ${pageErrors.join('; ')}`);
   assert.deepEqual(consoleErrors, [], `Console errors: ${consoleErrors.join('; ')}`);
 

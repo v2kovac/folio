@@ -579,7 +579,7 @@ export class DocumentViewer {
     const scaleRatio = (host.baseHeight / 792) * store.zoom;
     host.detectedLayer.querySelectorAll<HTMLElement>('[data-base-font]').forEach((el) => {
       const baseFont = Number(el.dataset.baseFont) || 12;
-      el.style.fontSize = `${Math.max(8, baseFont * scaleRatio).toFixed(1)}px`;
+      el.style.fontSize = `${Math.max(6, baseFont * scaleRatio).toFixed(1)}px`;
     });
   }
 
@@ -661,7 +661,7 @@ export class DocumentViewer {
         input.placeholder = field.placeholder ?? '';
         input.spellcheck = false;
         input.dataset.baseFont = String(field.fontSize);
-        input.style.fontSize = `${Math.max(10, field.fontSize * scaleRatio)}px`;
+        input.style.fontSize = `${Math.max(6, field.fontSize * scaleRatio).toFixed(1)}px`;
 
         let snapshotted = false;
         input.addEventListener('focus', () => {
