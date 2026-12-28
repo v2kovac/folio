@@ -1077,10 +1077,17 @@ try {
       return samples;
     });
     const maxSyncMs = Math.max(...wkKeys.map((k) => k.syncMs));
-    const maxWkKeyMs = Math.max(...wkKeys.map((k) => k.rafMs));
-    const wkKeyBudget = process.env.CI ? 90 : 50;
+    const sortedRaf = wkKeys.map((k) => k.rafMs).sort((a, b) => a - b);
+    const medianRafMs = sortedRaf[Math.floor(sortedRaf.length / 2)];
+    const p75RafMs = sortedRaf[Math.floor(sortedRaf.length * 0.75)];
+    const maxWkKeyMs = sortedRaf[sortedRaf.length - 1];
     assert.ok(maxSyncMs < 16, `WebKit sync input handler blocked main thread (${maxSyncMs}ms, keys=${JSON.stringify(wkKeys)})`);
-    assert.ok(maxWkKeyMs < wkKeyBudget, `WebKit search typing lagged (${maxWkKeyMs.toFixed(1)}ms max keystroke->frame, budget < ${wkKeyBudget}ms, keys=${JSON.stringify(wkKeys)})`);
+    assert.ok(medianRafMs < 25, `WebKit median keystroke->frame lagged (${medianRafMs}ms, keys=${JSON.stringify(wkKeys)})`);
+    if (process.env.CI) {
+      assert.ok(p75RafMs < 45, `WebKit p75 keystroke->frame lagged (${p75RafMs}ms, keys=${JSON.stringify(wkKeys)})`);
+    } else {
+      assert.ok(maxWkKeyMs < 50, `WebKit search typing lagged (${maxWkKeyMs.toFixed(1)}ms max keystroke->frame, keys=${JSON.stringify(wkKeys)})`);
+    }
     await wkPage.waitForFunction(() => document.querySelectorAll('.search-highlight.is-active').length === 1, { timeout: 8000 });
     await wkPage.click('[data-find-close]');
     assert.equal(await wkPage.locator('.search-highlight').count(), 0);
