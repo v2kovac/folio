@@ -26,25 +26,18 @@ interface LoadedDoc {
   syncHandle: SyncAccessHandleLike | null;
 }
 
-export interface TextLayerWord {
-  str: string;
-  x: number; // offset from line.x in unrotated page pts
-  y: number; // offset from line.y in unrotated page pts
-  w: number;
-  h: number;
-  fontSize: number;
-  isSerif: boolean;
-  isMono: boolean;
-  isBold: boolean;
-}
-
 export interface TextLayerLine {
+  str: string;
   x: number;
   y: number;
   w: number;
   h: number;
+  fontSize: number;
+  avgGapW: number;
   angle: Rotation;
-  words: TextLayerWord[];
+  isSerif: boolean;
+  isMono: boolean;
+  isBold: boolean;
 }
 
 export interface SearchRect {
@@ -802,14 +795,21 @@ function handleExtractTextLayer(
         const sizeDiff = Math.abs(fs - curFontSize) / Math.max(6, curFontSize);
         if (dy > Math.max(curFontSize, fs) * 0.55 || dx < -curFontSize * 1.5) {
           flushWord(true);
+        } else if (dx > Math.max(curFontSize, fs) * 1.15) {
+          // Wide column/tab jump: start a separate line segment so multi-column layouts stay aligned
+          flushWord(true);
         } else if (dx > Math.max(curFontSize, fs) * 0.16 || dx < -curFontSize * 0.5 || sizeDiff > 0.22) {
           flushWord(false);
         }
       } else if (curLine.length > 0) {
-        // Check if this new word jumped to a different vertical line or far left (new column/line)
         const prev = curLine[curLine.length - 1];
         const prevMidY = prev.y + prev.h * 0.5;
-        if (Math.abs(midY - prevMidY) > Math.max(prev.fontSize, fs) * 0.6 || box.x < prev.x - prev.fontSize) {
+        const gap = box.x - (prev.x + prev.w);
+        if (
+          Math.abs(midY - prevMidY) > Math.max(prev.fontSize, fs) * 0.6 ||
+          box.x < prev.x - prev.fontSize ||
+          gap > Math.max(prev.fontSize, fs) * 1.15
+        ) {
           rawLines.push(curLine);
           curLine = [];
         }
@@ -860,33 +860,39 @@ function handleExtractTextLayer(
       let lRight = -Infinity;
       let lBot = -Infinity;
       let maxFs = 4;
-      for (const w of wl) {
+      let gapSum = 0;
+      let gapCount = 0;
+      for (let wi = 0; wi < wl.length; wi++) {
+        const w = wl[wi];
         if (w.x < lx) lx = w.x;
         if (w.y < ly) ly = w.y;
         if (w.x + w.w > lRight) lRight = w.x + w.w;
         if (w.y + w.h > lBot) lBot = w.y + w.h;
         if (w.fontSize > maxFs) maxFs = w.fontSize;
+        if (wi > 0) {
+          const prev = wl[wi - 1];
+          const g = w.x - (prev.x + prev.w);
+          if (g > 0 && g < maxFs * 1.4) {
+            gapSum += g;
+            gapCount++;
+          }
+        }
       }
-      const lineH = Math.min(maxFs * 1.22, Math.max(maxFs * 0.9, lBot - ly));
+      const first = wl[0];
+      const lineH = Math.min(maxFs * 1.18, Math.max(maxFs * 0.9, lBot - ly));
       const [ax, ay] = mapAnchor(lx, ly);
       return {
+        str: wl.map((w) => w.str).join(' '),
         x: ax,
         y: ay,
         w: Math.max(2, lRight - lx),
         h: lineH,
+        fontSize: first.fontSize,
+        avgGapW: gapCount > 0 ? gapSum / gapCount : 0,
         angle: extraRotation,
-        words: wl.map((w) => ({
-          str: w.str,
-          x: w.x - lx,
-          // Keep every word on a line vertically flush so ascender & descender words form one smooth selection bar
-          y: 0,
-          w: w.w,
-          h: lineH,
-          fontSize: w.fontSize,
-          isSerif: w.isSerif,
-          isMono: w.isMono,
-          isBold: w.isBold,
-        })),
+        isSerif: first.isSerif,
+        isMono: first.isMono,
+        isBold: first.isBold,
       };
     });
 

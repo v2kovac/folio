@@ -539,6 +539,7 @@ export class DocumentViewer {
           e.preventDefault();
           pinching = true;
           this.zoomSessionToken++;
+          this.pauseBackgroundWork(600);
           if (this.zoomRenderTimer !== null) {
             window.clearTimeout(this.zoomRenderTimer);
             this.zoomRenderTimer = null;
@@ -632,15 +633,28 @@ export class DocumentViewer {
     this.el.addEventListener('touchend', finishPinch);
     this.el.addEventListener('touchcancel', finishPinch);
 
-    // Desktop trackpad pinch-to-zoom (Chrome/Firefox/Edge send wheel with ctrlKey; Safari sends gesture* events)
+    // Desktop trackpad pinch-to-zoom (rAF-coalesced so 120Hz wheel events never thrash layout)
+    let pendingWheelZoom: { zoom: number; x: number; y: number } | null = null;
+    let wheelRaf: number | null = null;
+    const flushWheelZoom = () => {
+      wheelRaf = null;
+      if (!pendingWheelZoom) return;
+      const { zoom, x, y } = pendingWheelZoom;
+      pendingWheelZoom = null;
+      this.zoomAroundPoint(zoom, x, y);
+    };
     this.el.addEventListener(
       'wheel',
       (e) => {
         if (!e.ctrlKey || !store.doc) return;
         e.preventDefault();
+        const base = pendingWheelZoom ? pendingWheelZoom.zoom : store.zoom;
         const factor = Math.exp(-e.deltaY * 0.01);
-        const nextZoom = Math.max(0.25, Math.min(3, store.zoom * factor));
-        this.zoomAroundPoint(nextZoom, e.clientX, e.clientY);
+        const nextZoom = Math.max(0.25, Math.min(3, base * factor));
+        pendingWheelZoom = { zoom: nextZoom, x: e.clientX, y: e.clientY };
+        if (wheelRaf === null) {
+          wheelRaf = requestAnimationFrame(flushWheelZoom);
+        }
       },
       { passive: false }
     );
@@ -1107,40 +1121,43 @@ export class DocumentViewer {
       });
     }
 
-    // Debounce crisp high-res re-rendering during continuous trackpad/pinch zoom so zooming runs at 120fps.
-    // Sharpen on-screen pages first, then buffer pages sequentially (aborting if user starts zooming again).
+    // Debounce crisp high-res re-rendering during continuous trackpad/pinch zoom so zooming stays locked at 60-120fps.
+    // Sharpen ONLY currently visible on-screen pages first (never flooding mobile with 4-5 off-screen Retina renders!).
     if (this.zoomRenderTimer !== null) window.clearTimeout(this.zoomRenderTimer);
     this.zoomRenderTimer = window.setTimeout(() => {
       this.zoomRenderTimer = null;
       const viewTop = this.el.scrollTop;
       const viewBot = viewTop + this.el.clientHeight;
-      const margin = this.getPreRenderMargin();
+      const margin = window.innerWidth <= 768 ? 400 : this.getPreRenderMargin();
       const nearby = this.getHostsInRange(viewTop - margin, viewBot + margin);
       const nearbySet = new Set(nearby);
       const onScreen: PageHost[] = [];
       const buffered: PageHost[] = [];
 
       for (const host of nearby) {
-        if (host.renderedScale > 0 && store.zoom <= host.renderedScale * 1.12) continue;
+        if (host.renderedScale > 0 && store.zoom <= host.renderedScale * 1.15) continue;
         const top = this.getPageTop(host.index);
         const bot = top + this.getPageHeight(host.index);
-        if (bot >= viewTop - 120 && top <= viewBot + 120) onScreen.push(host);
+        if (bot >= viewTop - 80 && top <= viewBot + 80) onScreen.push(host);
         else buffered.push(host);
       }
       for (const host of this.renderedHosts) {
-        if (!nearbySet.has(host) && store.zoom > host.renderedScale * 1.12) {
+        if (!nearbySet.has(host) && store.zoom > host.renderedScale * 1.15) {
           host.renderedScale = 0;
         }
       }
 
       void Promise.all(onScreen.map((h) => this.ensureCanvasRendered(h, true))).then(async () => {
-        for (const h of buffered) {
+        // On mobile, cap post-zoom background sharpen to at most 1 adjacent buffer page so rapid pinches never queue up
+        const maxBuf = window.innerWidth <= 768 ? 1 : buffered.length;
+        for (let i = 0; i < Math.min(maxBuf, buffered.length); i++) {
+          const h = buffered[i];
           if (zoomToken !== this.zoomSessionToken || this.isBackgroundPaused()) break;
-          if (!this.isNearViewport(h, this.getPreRenderMargin())) continue;
+          if (!this.isNearViewport(h, margin)) continue;
           await this.ensureCanvasRendered(h, false);
         }
       });
-    }, 110);
+    }, 180);
   }
 
   syncCursorClass(): void {

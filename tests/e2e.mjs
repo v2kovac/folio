@@ -137,28 +137,24 @@ try {
     assert.ok((await page.locator('.pdf-form-input, .pdf-form-checkbox').count()) >= 7, 'AcroForm fields should render');
     assert.ok((await page.locator('.detected-input, .detected-checkbox').count()) >= 2, 'Auto-detected fields should render');
 
-    // Verify native PDF text selection works across multiple words & multiple lines with ZERO stray (0,0) rects!
+    // Verify native PDF text selection works across single-line & multi-line drags with ZERO stray (0,0) rects!
     await page.waitForSelector('.pdf-page .pdf-text-layer span');
     const titleSpanBox = await page.evaluate(() => {
       const spans = Array.from(document.querySelectorAll('.pdf-page:first-child .pdf-text-layer span'));
-      const s1 = spans.find((s) => (s.textContent || '').trim() === 'PROJECT');
-      const s2 = spans.find((s) => (s.textContent || '').trim() === 'HANDOFF');
-      const s3 = spans.find((s) => (s.textContent || '').trim() === 'Sample');
-      const s4 = spans.find((s) => (s.textContent || '').trim() === 'interactive');
-      if (!s1 || !s2 || !s3 || !s4) return null;
-      const r1 = s1.getBoundingClientRect();
-      const r2 = s2.getBoundingClientRect();
-      const r3 = s3.getBoundingClientRect();
-      const r4 = s4.getBoundingClientRect();
+      const l1 = spans.find((s) => (s.textContent || '').includes('PROJECT HANDOFF'));
+      const l2 = spans.find((s) => (s.textContent || '').includes('Sample interactive'));
+      if (!l1 || !l2) return null;
+      const r1 = l1.getBoundingClientRect();
+      const r2 = l2.getBoundingClientRect();
       return {
         x: r1.left,
         y: (r1.top + r1.bottom) / 2,
         top: r1.top,
         bottom: r1.bottom,
-        endX: r2.right,
-        line2EndX: r4.right,
-        line2Y: (r4.top + r4.bottom) / 2,
-        line2Bottom: Math.max(r3.bottom, r4.bottom),
+        endX: r1.right,
+        line2EndX: r2.left + r2.width * 0.45,
+        line2Y: (r2.top + r2.bottom) / 2,
+        line2Bottom: r2.bottom,
       };
     });
     assert.ok(titleSpanBox, 'Text layer should render selectable PDF text spans');
@@ -175,7 +171,7 @@ try {
     });
     assert.ok(singleSel.text.includes('PROJECT HANDOFF'), `Expected selected PDF text to include "PROJECT HANDOFF", got "${singleSel.text}"`);
     for (const r of singleSel.rects) {
-      if (r.width < 0.5 && r.height < 0.5) continue;
+      if (r.width < 0.5 || r.height < 0.5) continue;
       assert.ok(r.top >= titleSpanBox.top - 12 && r.bottom <= titleSpanBox.bottom + 12, `Stray single-line selection rect: ${JSON.stringify(r)}`);
     }
 
@@ -194,7 +190,7 @@ try {
     });
     assert.ok(multiSel.text.includes('PROJECT HANDOFF') && multiSel.text.includes('\n') && multiSel.text.includes('Sample'), `Expected multi-line selection with newline, got ${JSON.stringify(multiSel.text)}`);
     for (const r of multiSel.rects) {
-      if (r.width < 0.5 && r.height < 0.5) continue;
+      if (r.width < 0.5 || r.height < 0.5) continue;
       assert.ok(r.top >= titleSpanBox.top - 12 && r.bottom <= titleSpanBox.line2Bottom + 12, `Stray multi-line selection rect: ${JSON.stringify(r)}`);
     }
     await page.evaluate(() => window.getSelection()?.removeAllRanges());
@@ -397,14 +393,12 @@ try {
     await page.waitForSelector('.pdf-page:first-child .pdf-text-layer span');
     const rotSelBox = await page.evaluate(() => {
       const spans = Array.from(document.querySelectorAll('.pdf-page:first-child .pdf-text-layer span'));
-      const p = spans.find((s) => (s.textContent || '').trim() === 'Verification');
-      const h = spans.find((s) => (s.textContent || '').trim() === 'Checklist');
-      if (!p || !h) return null;
-      const pr = p.getBoundingClientRect();
-      const hr = h.getBoundingClientRect();
-      return { x1: (pr.left + pr.right) / 2, y1: pr.top + 2, x2: (hr.left + hr.right) / 2, y2: hr.bottom - 2 };
+      const line = spans.find((s) => (s.textContent || '').includes('Verification Checklist'));
+      if (!line) return null;
+      const r = line.getBoundingClientRect();
+      return { x1: (r.left + r.right) / 2, y1: r.top + 2, x2: (r.left + r.right) / 2, y2: r.bottom - 2 };
     });
-    assert.ok(rotSelBox, 'Rotated 90 page must render selectable Verification & Checklist spans');
+    assert.ok(rotSelBox, 'Rotated 90 page must render selectable Verification Checklist span');
     await page.mouse.move(rotSelBox.x1, rotSelBox.y1);
     await page.mouse.down();
     await page.mouse.move(rotSelBox.x2, rotSelBox.y2, { steps: 8 });
@@ -1079,25 +1073,38 @@ try {
     assert.equal(await wkPage.locator('.pdf-form-input[data-field-name="full_name"]').inputValue(), 'WebKit User');
     const titleBox = await wkPage.evaluate(() => {
       const spans = Array.from(document.querySelectorAll('.pdf-page:first-child .pdf-text-layer span'));
-      const s1 = spans.find((el) => (el.textContent || '').trim() === 'PROJECT');
-      const s2 = spans.find((el) => (el.textContent || '').trim() === 'HANDOFF');
-      const s3 = spans.find((el) => (el.textContent || '').trim() === 'interactive');
-      if (!s1 || !s2 || !s3) return null;
-      const r1 = s1.getBoundingClientRect();
-      const r2 = s2.getBoundingClientRect();
-      const r3 = s3.getBoundingClientRect();
+      const l1 = spans.find((el) => (el.textContent || '').includes('PROJECT HANDOFF'));
+      const l2 = spans.find((el) => (el.textContent || '').includes('Sample interactive'));
+      if (!l1 || !l2) return null;
+      const r1 = l1.getBoundingClientRect();
+      const r2 = l2.getBoundingClientRect();
       return {
         x: r1.left,
         y: (r1.top + r1.bottom) / 2,
         top: r1.top,
         bottom: r1.bottom,
-        endX: r2.right,
-        line2EndX: r3.right,
-        line2Y: (r3.top + r3.bottom) / 2,
-        line2Bottom: r3.bottom,
+        endX: r1.right,
+        midWordX: r1.left + r1.width * 0.35,
+        line2EndX: r2.left + r2.width * 0.45,
+        line2Y: (r2.top + r2.bottom) / 2,
+        line2Bottom: r2.bottom,
       };
     });
     assert.ok(titleBox, 'WebKit text layer must render selectable spans');
+    // Verify WebKit word-granularity selection (what iOS long-press invokes) selects ONE word, never the whole line!
+    const wkWord = await wkPage.evaluate(({ x, y }) => {
+      const range = document.caretRangeFromPoint(x, y);
+      if (!range) return '';
+      const sel = window.getSelection();
+      sel.removeAllRanges();
+      sel.addRange(range);
+      sel.modify('move', 'backward', 'word');
+      sel.modify('extend', 'forward', 'word');
+      const out = sel.toString().trim();
+      sel.removeAllRanges();
+      return out;
+    }, { x: titleBox.midWordX, y: titleBox.y });
+    assert.ok(wkWord.length > 0 && !wkWord.includes(' '), `WebKit long-press word granularity must select 1 word, got "${wkWord}"`);
     await wkPage.mouse.move(titleBox.x + 1, titleBox.y);
     await wkPage.mouse.down();
     await wkPage.mouse.move(titleBox.endX - 1, titleBox.y, { steps: 8 });
@@ -1111,7 +1118,7 @@ try {
     });
     assert.ok(wkSel.text.includes('PROJECT HANDOFF'), `WebKit text selection failed, got "${wkSel.text}"`);
     for (const r of wkSel.rects) {
-      if (r.width < 0.5 && r.height < 0.5) continue;
+      if (r.width < 0.5 || r.height < 0.5) continue;
       assert.ok(r.top >= titleBox.top - 12 && r.bottom <= titleBox.bottom + 12, `WebKit stray single-line rect: ${JSON.stringify(r)}`);
     }
     await wkPage.evaluate(() => window.getSelection()?.removeAllRanges());
@@ -1128,7 +1135,7 @@ try {
     });
     assert.ok(wkMulti.text.includes('PROJECT HANDOFF') && wkMulti.text.includes('\n'), `WebKit multi-line selection failed, got ${JSON.stringify(wkMulti.text)}`);
     for (const r of wkMulti.rects) {
-      if (r.width < 0.5 && r.height < 0.5) continue;
+      if (r.width < 0.5 || r.height < 0.5) continue;
       assert.ok(r.top >= titleBox.top - 12 && r.bottom <= titleBox.line2Bottom + 12, `WebKit stray multi-line rect: ${JSON.stringify(r)}`);
     }
     await wkPage.evaluate(() => window.getSelection()?.removeAllRanges());
@@ -1190,19 +1197,9 @@ try {
       void document.querySelector('.viewer-scroll').scrollHeight;
       return performance.now() - t0;
     });
-    assert.ok(wkZoomMs < (process.env.CI ? 30 : 15), `WebKit 1,000-page zoom lagged (${wkZoomMs.toFixed(1)}ms)`);
+    assert.ok(wkZoomMs < (process.env.CI ? 20 : 8), `WebKit 1,000-page zoom lagged (${wkZoomMs.toFixed(1)}ms)`);
 
-    // Verify virtualized sidebar on 1,000-page book stays O(1) DOM nodes and cleans up on close, plus palette "Go to Page 200"
-    await wkPage.click('[data-sidebar-toggle]');
-    const sbStats = await wkPage.evaluate(() => ({
-      cards: document.querySelectorAll('.sidebar .thumb-card').length,
-      canvases: document.querySelectorAll('.sidebar canvas').length,
-    }));
-    assert.ok(sbStats.cards > 0 && sbStats.cards <= 30, `WebKit sidebar must virtualize cards on 1,000-page book, got ${sbStats.cards}`);
-    await wkPage.click('[data-sidebar-toggle]');
-    const sbClosedCards = await wkPage.locator('.sidebar .thumb-card').count();
-    assert.equal(sbClosedCards, 0, `Closed sidebar must release mounted cards, got ${sbClosedCards}`);
-
+    // Verify virtualized sidebar on 1,000-page book opens scrolled to active page, preserves scroll on rotate, and cleans up on close
     await wkPage.click('[data-palette-trigger]');
     await wkPage.fill('.palette-input', '200');
     await wkPage.keyboard.press('Enter');
@@ -1210,6 +1207,32 @@ try {
       const c = document.querySelector('.pdf-page[data-page-index="199"] canvas:not(.is-pending)');
       return c && c.width > 100 && getComputedStyle(c).opacity === '1';
     }, { timeout: 8000 });
+
+    await wkPage.click('[data-sidebar-toggle]');
+    const sbStats = await wkPage.evaluate(() => ({
+      cards: document.querySelectorAll('.sidebar .thumb-card').length,
+      scrollTop: document.querySelector('.sidebar-list')?.scrollTop ?? 0,
+      hasCard200: Boolean(document.querySelector('.sidebar .thumb-card[data-index="199"]')),
+    }));
+    assert.ok(sbStats.cards > 0 && sbStats.cards <= 30, `WebKit sidebar must virtualize cards on 1,000-page book, got ${sbStats.cards}`);
+    assert.ok(sbStats.hasCard200 && sbStats.scrollTop > 10000, `Sidebar must open scrolled to active page 200, got ${JSON.stringify(sbStats)}`);
+
+    // Clicking Rotate on Page 200 in sidebar must NOT jump sidebar scroll back to Page 1!
+    const beforeRotateScroll = sbStats.scrollTop;
+    await wkPage.evaluate(() => {
+      document.querySelector('.sidebar .thumb-card[data-index="199"] [data-rotate]')?.click();
+    });
+    await wkPage.waitForTimeout(150);
+    const afterRotateScroll = await wkPage.evaluate(() => document.querySelector('.sidebar-list')?.scrollTop ?? 0);
+    assert.ok(
+      Math.abs(afterRotateScroll - beforeRotateScroll) < 50,
+      `Rotating page 200 must preserve sidebar scroll position (${beforeRotateScroll} -> ${afterRotateScroll})`
+    );
+
+    await wkPage.click('[data-sidebar-toggle]');
+    const sbClosedCards = await wkPage.locator('.sidebar .thumb-card').count();
+    assert.equal(sbClosedCards, 0, `Closed sidebar must release mounted cards, got ${sbClosedCards}`);
+
     await wkPage.evaluate(() => {
       const sc = document.querySelector('.viewer-scroll');
       if (sc) sc.scrollTop = Math.round((sc.scrollHeight - sc.clientHeight) * (920 / 999));

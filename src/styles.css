@@ -983,7 +983,6 @@ button:focus:not(:focus-visible) {
 
 /* Native PDF text selection layer (canonical scale=1 inside .pdf-stage) */
 .pdf-text-layer.textLayer {
-  contain: strict;
   text-align: initial;
   overflow: clip;
   opacity: 1;
@@ -993,11 +992,6 @@ button:focus:not(:focus-visible) {
   pointer-events: auto;
   user-select: text;
   -webkit-user-select: text;
-}
-
-.pdf-text-layer.textLayer .pdf-text-line {
-  position: absolute;
-  transform-origin: 0% 0%;
 }
 
 .pdf-text-layer.textLayer span {
@@ -1010,6 +1004,8 @@ button:focus:not(:focus-visible) {
 
 .pdf-text-layer.textLayer .pdf-text-br {
   position: absolute;
+  font-size: 0;
+  line-height: 0;
   pointer-events: none;
 }
 

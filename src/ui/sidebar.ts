@@ -19,6 +19,7 @@ export class PageSidebar {
   private mountedCards = new Map<number, HTMLDivElement>();
   private mountedStart = 0;
   private mountedEnd = -1;
+  private lastDocId: string | null = null;
   private lastActiveIndex = -1;
   private scrollRaf: number | null = null;
   private renderTimer: number | null = null;
@@ -154,7 +155,7 @@ export class PageSidebar {
   }
 
   /** Keep only ~12-18 visible thumbnail cards mounted so 4,000-page books use ~120 DOM nodes instead of 60,000. */
-  private syncWindow(force: boolean): void {
+  private syncWindow(force: boolean, scrollTopOverride?: number): void {
     const doc = store.doc;
     if (!doc || !store.sidebarOpen) {
       if (this.mountedCards.size > 0) this.clearMounted();
@@ -166,7 +167,7 @@ export class PageSidebar {
       return;
     }
 
-    const viewTop = this.listEl.scrollTop;
+    const viewTop = scrollTopOverride ?? this.listEl.scrollTop;
     const viewH = Math.max(400, this.listEl.clientHeight);
     const firstVis = Math.max(0, Math.floor(viewTop / SLOT_HEIGHT));
     const lastVis = Math.min(total - 1, Math.ceil((viewTop + viewH) / SLOT_HEIGHT));
@@ -175,6 +176,7 @@ export class PageSidebar {
 
     if (!force && nextStart === this.mountedStart && nextEnd === this.mountedEnd) {
       this.updateSpacers(total);
+      if (scrollTopOverride !== undefined) this.listEl.scrollTop = scrollTopOverride;
       return;
     }
 
@@ -232,6 +234,9 @@ export class PageSidebar {
     this.mountedStart = nextStart;
     this.mountedEnd = nextEnd;
     this.updateSpacers(total);
+    if (scrollTopOverride !== undefined) {
+      this.listEl.scrollTop = scrollTopOverride;
+    }
   }
 
   private renderVisibleThumbnails(): void {
@@ -356,6 +361,10 @@ export class PageSidebar {
 
   render(deferThumbnails = false): void {
     const doc = store.doc;
+    const sameDoc = Boolean(doc && this.lastDocId === doc.id);
+    const prevScrollTop = sameDoc ? this.listEl.scrollTop : 0;
+    this.lastDocId = doc?.id ?? null;
+
     this.clearMounted();
     this.thumbnailsEnabled = !deferThumbnails;
     this.el.classList.toggle('is-collapsed', !store.sidebarOpen || !doc);
@@ -365,8 +374,11 @@ export class PageSidebar {
     countEl.textContent = String(doc.pages.length);
 
     if (!store.sidebarOpen) return;
-    this.scrollActiveIntoView(store.currentPageIndex, true);
-    this.syncWindow(true);
+    const maxScroll = Math.max(0, doc.pages.length * SLOT_HEIGHT - Math.max(300, this.listEl.clientHeight));
+    const targetTop = sameDoc
+      ? Math.min(prevScrollTop, maxScroll)
+      : this.computeScrollTopForIndex(store.currentPageIndex, true);
+    this.syncWindow(true, targetTop);
     if (!deferThumbnails) {
       this.renderVisibleThumbnails();
     }
@@ -376,22 +388,23 @@ export class PageSidebar {
     this.thumbnailsEnabled = true;
     if (!store.doc || !store.sidebarOpen) return;
     if (this.mountedCards.size === 0) {
-      this.scrollActiveIntoView(store.currentPageIndex, true);
-      this.syncWindow(true);
+      const targetTop = this.computeScrollTopForIndex(store.currentPageIndex, true);
+      this.syncWindow(true, targetTop);
     }
     this.renderVisibleThumbnails();
   }
 
-  private scrollActiveIntoView(index: number, centerIfOffscreen = false): void {
+  private computeScrollTopForIndex(index: number, centerIfOffscreen = false, currentTop = this.listEl.scrollTop): number {
     const top = index * SLOT_HEIGHT;
     const bottom = top + CARD_HEIGHT;
-    const viewTop = this.listEl.scrollTop;
     const viewH = Math.max(300, this.listEl.clientHeight);
-    if (top < viewTop + 8) {
-      this.listEl.scrollTop = Math.max(0, centerIfOffscreen ? top - viewH * 0.35 : top - 12);
-    } else if (bottom > viewTop + viewH - 8) {
-      this.listEl.scrollTop = Math.max(0, centerIfOffscreen ? top - viewH * 0.35 : bottom - viewH + 12);
+    if (top < currentTop + 8) {
+      return Math.max(0, centerIfOffscreen ? top - viewH * 0.35 : top - 12);
     }
+    if (bottom > currentTop + viewH - 8) {
+      return Math.max(0, centerIfOffscreen ? top - viewH * 0.35 : bottom - viewH + 12);
+    }
+    return currentTop;
   }
 
   syncActive(): void {
@@ -409,8 +422,8 @@ export class PageSidebar {
 
     if (wasCollapsed) {
       this.thumbnailsEnabled = true;
-      this.scrollActiveIntoView(store.currentPageIndex, true);
-      this.syncWindow(true);
+      const targetTop = this.computeScrollTopForIndex(store.currentPageIndex, true, 0);
+      this.syncWindow(true, targetTop);
       this.renderVisibleThumbnails();
     }
 
@@ -422,8 +435,8 @@ export class PageSidebar {
       this.mountedCards.get(prevIdx)?.classList.remove('is-active');
     }
     if (activeChanged) {
-      this.scrollActiveIntoView(store.currentPageIndex, false);
-      this.syncWindow(false);
+      const nextTop = this.computeScrollTopForIndex(store.currentPageIndex, false);
+      this.syncWindow(false, nextTop);
     }
     this.mountedCards.get(store.currentPageIndex)?.classList.add('is-active');
   }
