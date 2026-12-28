@@ -540,6 +540,8 @@ try {
       return ev.defaultPrevented;
     });
     assert.equal(pinchResult, true, 'Trackpad pinch (ctrl+wheel) must call preventDefault() to stop browser page zoom');
+    // Trackpad wheel zoom is rAF-coalesced so 120Hz wheel streams apply once per frame
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
     const zoomedPct = parseInt(await page.locator('[data-zoom-fit]').innerText(), 10);
     assert.ok(zoomedPct > 110, `Expected trackpad pinch-in to zoom PDF above 110%, got ${zoomedPct}%`);
     await page.waitForTimeout(200);
