@@ -142,6 +142,19 @@ export class CommandPalette {
 
     this.onViewportChange = () => this.syncVisualViewport();
 
+    window.addEventListener(
+      'keydown',
+      (e) => {
+        if (!this.isOpen) return;
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          this.close();
+        }
+      },
+      true
+    );
+
     document.body.appendChild(this.backdrop);
   }
 

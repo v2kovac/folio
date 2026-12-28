@@ -165,6 +165,18 @@ export class SignatureModal {
       },
       { passive: false }
     );
+    window.addEventListener(
+      'keydown',
+      (e) => {
+        if (this.backdrop.hidden) return;
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          this.close();
+        }
+      },
+      true
+    );
     this.backdrop.querySelectorAll('[data-close]').forEach((btn) => {
       btn.addEventListener('click', () => this.close());
     });
