@@ -31,8 +31,14 @@ export class DocumentViewer {
   private rebuildToken = 0;
   private scrollRaf: number | null = null;
   private scrollRenderTimer: number | null = null;
+  private zoomRenderTimer: number | null = null;
   private lastScrollRenderAt = 0;
-  private pendingZoomAnchor: { clientX: number; clientY: number } | null = null;
+  private pendingZoomAnchor: {
+    startClientX: number;
+    startClientY: number;
+    endClientX: number;
+    endClientY: number;
+  } | null = null;
 
   constructor(onNeedSignature: () => void) {
     this.onNeedSignature = onNeedSignature;
@@ -176,6 +182,8 @@ export class DocumentViewer {
     let startScrollTop = 0;
     let midClientX = 0;
     let midClientY = 0;
+    let curMidX = 0;
+    let curMidY = 0;
     let lastTapTime = 0;
     let lastTapX = 0;
     let lastTapY = 0;
@@ -195,6 +203,8 @@ export class DocumentViewer {
           startScrollTop = this.el.scrollTop;
           midClientX = (e.touches[0].clientX + e.touches[1].clientX) / 2;
           midClientY = (e.touches[0].clientY + e.touches[1].clientY) / 2;
+          curMidX = midClientX;
+          curMidY = midClientY;
           this.stack.style.transformOrigin = '0 0';
           this.stack.style.willChange = 'transform';
           return;
@@ -234,8 +244,8 @@ export class DocumentViewer {
         const visualRatio = targetZoom / startZoom;
 
         const rect = this.el.getBoundingClientRect();
-        const curMidX = (e.touches[0].clientX + e.touches[1].clientX) / 2;
-        const curMidY = (e.touches[0].clientY + e.touches[1].clientY) / 2;
+        curMidX = (e.touches[0].clientX + e.touches[1].clientX) / 2;
+        curMidY = (e.touches[0].clientY + e.touches[1].clientY) / 2;
         const originX = startScrollLeft + (midClientX - rect.left);
         const originY = startScrollTop + (midClientY - rect.top);
         const tx = curMidX - midClientX + originX * (1 - visualRatio);
@@ -252,20 +262,80 @@ export class DocumentViewer {
       this.stack.style.transform = '';
       this.stack.style.transformOrigin = '';
       this.stack.style.willChange = '';
-      const committed = Math.round(targetZoom * 100) / 100;
-      if (Math.abs(committed - startZoom) >= 0.01) {
-        this.zoomAroundPoint(committed, midClientX, midClientY);
+      // Restore scroll to where the pinch started before anchoring so mid-pinch scroll drift never jumps pages
+      this.el.scrollLeft = startScrollLeft;
+      this.el.scrollTop = startScrollTop;
+      const committed = Math.round(targetZoom * 1000) / 1000;
+      if (Math.abs(committed - startZoom) >= 0.005) {
+        this.pendingZoomAnchor = {
+          startClientX: midClientX,
+          startClientY: midClientY,
+          endClientX: curMidX,
+          endClientY: curMidY,
+        };
+        store.setZoom(committed);
       }
     };
 
     this.el.addEventListener('touchend', finishPinch);
     this.el.addEventListener('touchcancel', finishPinch);
+
+    // Desktop trackpad pinch-to-zoom (Chrome/Firefox/Edge send wheel with ctrlKey; Safari sends gesture* events)
+    this.el.addEventListener(
+      'wheel',
+      (e) => {
+        if (!e.ctrlKey || !store.doc) return;
+        e.preventDefault();
+        const factor = Math.exp(-e.deltaY * 0.01);
+        const nextZoom = Math.max(0.25, Math.min(3, store.zoom * factor));
+        this.zoomAroundPoint(nextZoom, e.clientX, e.clientY);
+      },
+      { passive: false }
+    );
+
+    // Safari desktop trackpad pinch (ignored while touch-pinching on iOS)
+    let safariGestureStartZoom = 1;
+    let safariGestureActive = false;
+    this.el.addEventListener(
+      'gesturestart',
+      (e) => {
+        e.preventDefault();
+        if (pinching || !store.doc) return;
+        safariGestureActive = true;
+        safariGestureStartZoom = store.zoom;
+      },
+      { passive: false }
+    );
+    this.el.addEventListener(
+      'gesturechange',
+      (e) => {
+        e.preventDefault();
+        if (!safariGestureActive || pinching || !store.doc) return;
+        const ge = e as unknown as { scale?: number; clientX?: number; clientY?: number };
+        if (typeof ge.scale !== 'number') return;
+        const rect = this.el.getBoundingClientRect();
+        const cx = typeof ge.clientX === 'number' && ge.clientX > 0 ? ge.clientX : rect.left + rect.width / 2;
+        const cy = typeof ge.clientY === 'number' && ge.clientY > 0 ? ge.clientY : rect.top + rect.height / 2;
+        const nextZoom = Math.max(0.25, Math.min(3, safariGestureStartZoom * ge.scale));
+        this.zoomAroundPoint(nextZoom, cx, cy);
+      },
+      { passive: false }
+    );
+    this.el.addEventListener('gestureend', () => {
+      safariGestureActive = false;
+    });
   }
 
   zoomAroundPoint(nextZoom: number, clientX: number, clientY: number): void {
-    if (Math.abs(nextZoom - store.zoom) < 0.005) return;
-    this.pendingZoomAnchor = { clientX, clientY };
-    store.setZoom(nextZoom);
+    const clamped = Math.max(0.25, Math.min(3, Math.round(nextZoom * 1000) / 1000));
+    if (Math.abs(clamped - store.zoom) < 0.001) return;
+    this.pendingZoomAnchor = {
+      startClientX: clientX,
+      startClientY: clientY,
+      endClientX: clientX,
+      endClientY: clientY,
+    };
+    store.setZoom(clamped);
   }
 
   scrollToPage(index: number): void {
@@ -456,13 +526,18 @@ export class DocumentViewer {
     const anchor = this.pendingZoomAnchor;
     this.pendingZoomAnchor = null;
 
-    // Anchor zoom around the pinch/tap point or viewport center so zooming NEVER jumps you to another page
-    const anchorClientX = anchor ? anchor.clientX : viewRect.left + viewRect.width / 2;
-    const anchorClientY = anchor ? anchor.clientY : viewRect.top + viewRect.height / 2;
-    const offsetXInView = anchorClientX - viewRect.left;
-    const offsetYInView = anchorClientY - viewRect.top;
-    const docAnchorX = this.el.scrollLeft + offsetXInView;
-    const docAnchorY = this.el.scrollTop + offsetYInView;
+    // Anchor zoom around the pinch/cursor point (or viewport center) so zooming NEVER jumps you to another page
+    const startClientX = anchor ? anchor.startClientX : viewRect.left + viewRect.width / 2;
+    const startClientY = anchor ? anchor.startClientY : viewRect.top + viewRect.height / 2;
+    const endClientX = anchor ? anchor.endClientX : startClientX;
+    const endClientY = anchor ? anchor.endClientY : startClientY;
+
+    const startOffsetX = startClientX - viewRect.left;
+    const startOffsetY = startClientY - viewRect.top;
+    const endOffsetX = endClientX - viewRect.left;
+    const endOffsetY = endClientY - viewRect.top;
+    const docAnchorX = this.el.scrollLeft + startOffsetX;
+    const docAnchorY = this.el.scrollTop + startOffsetY;
 
     let anchorHost: PageHost | undefined;
     let bestDist = Infinity;
@@ -480,9 +555,10 @@ export class DocumentViewer {
       }
     }
 
-    const relY = anchorHost
+    const rawRelY = anchorHost
       ? (docAnchorY - anchorHost.wrapper.offsetTop) / Math.max(1, anchorHost.wrapper.offsetHeight)
       : 0;
+    const relY = Math.max(-0.1, Math.min(1.1, rawRelY));
     const relX = anchorHost
       ? (docAnchorX - anchorHost.wrapper.offsetLeft) / Math.max(1, anchorHost.wrapper.offsetWidth)
       : 0.5;
@@ -495,28 +571,40 @@ export class DocumentViewer {
     }
 
     if (anchorHost) {
-      const targetTop = anchorHost.wrapper.offsetTop + relY * anchorHost.wrapper.offsetHeight - offsetYInView;
+      const targetTop = anchorHost.wrapper.offsetTop + relY * anchorHost.wrapper.offsetHeight - endOffsetY;
       this.el.scrollTop = Math.max(0, targetTop);
       if (this.el.scrollWidth > this.el.clientWidth + 2) {
-        const targetLeft = anchorHost.wrapper.offsetLeft + relX * anchorHost.wrapper.offsetWidth - offsetXInView;
+        const targetLeft = anchorHost.wrapper.offsetLeft + relX * anchorHost.wrapper.offsetWidth - endOffsetX;
         this.el.scrollLeft = Math.max(0, targetLeft);
       } else {
         this.el.scrollLeft = 0;
       }
+      this.syncActivePageFromScroll();
     }
 
-    // Re-clamp any visible selection pill for the new zoom & re-render visible canvases crisply
+    // Re-clamp any visible selection pill for the new zoom
     this.el.querySelectorAll<HTMLDivElement>('.overlay-pill').forEach((pill) => {
       pill.style.removeProperty('--pill-shift');
       this.clampPillIntoView(pill);
     });
-    for (const host of this.hosts.values()) {
-      if (this.isNearViewport(host, 400)) {
-        void this.ensureRendered(host, true);
-      } else {
-        host.renderedScale = 0;
+
+    // Debounce crisp high-res re-rendering during continuous trackpad/button zoom so zooming runs at 120fps.
+    // Never downgrade already-sharp canvases when zooming OUT; only sharpen when zooming IN past current resolution.
+    if (this.zoomRenderTimer !== null) window.clearTimeout(this.zoomRenderTimer);
+    this.zoomRenderTimer = window.setTimeout(() => {
+      this.zoomRenderTimer = null;
+      const margin = this.getPreRenderMargin();
+      for (const host of this.hosts.values()) {
+        const needsSharpen = host.renderedScale === 0 || store.zoom > host.renderedScale * 1.12;
+        if (this.isNearViewport(host, margin)) {
+          if (needsSharpen) {
+            void this.ensureRendered(host, true);
+          }
+        } else if (needsSharpen) {
+          host.renderedScale = 0;
+        }
       }
-    }
+    }, 100);
   }
 
   syncCursorClass(): void {
@@ -537,19 +625,20 @@ export class DocumentViewer {
     const buf = doc.sourceDocs[host.pageSpec.docId];
     if (!buf) return;
 
-    if (force || Math.abs(host.renderedScale - store.zoom) > 0.005) {
+    const needsSharpen = host.renderedScale === 0 || store.zoom > host.renderedScale * 1.12;
+    if (needsSharpen) {
       if (!force && !this.isNearViewport(host, this.getPreRenderMargin())) return;
-      if (Math.abs(host.renderedScale - store.zoom) <= 0.005) return;
-      host.renderedScale = store.zoom;
+      const targetScale = store.zoom;
+      host.renderedScale = targetScale;
       await renderPageToCanvas(
         host.canvas,
         host.pageSpec.docId,
         buf,
         host.pageSpec.sourcePageIndex,
         host.pageSpec.rotation,
-        store.zoom
+        targetScale
       ).catch(() => {
-        host.renderedScale = 0;
+        if (host.renderedScale === targetScale) host.renderedScale = 0;
       });
     }
   }

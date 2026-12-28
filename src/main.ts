@@ -1038,9 +1038,20 @@ if ('serviceWorker' in navigator && import.meta.env.PROD) {
   });
 }
 
-// Prevent iOS Safari/Chrome page-level pinch-zoom from blowing up the topbar/dock
+// Prevent browser page-level pinch-zoom (top bar / dock) on both iOS and desktop trackpads when a doc is open
 document.addEventListener('gesturestart', (e) => e.preventDefault(), { passive: false });
 document.addEventListener('gesturechange', (e) => e.preventDefault(), { passive: false });
+window.addEventListener(
+  'wheel',
+  (e) => {
+    if (!e.ctrlKey || !store.doc) return;
+    if (viewer.el.contains(e.target as Node)) return; // viewer handles zoom around cursor directly
+    e.preventDefault();
+    const factor = Math.exp(-e.deltaY * 0.01);
+    store.setZoom(store.zoom * factor);
+  },
+  { passive: false }
+);
 
 // Browser Back / Forward navigation between Home (/) and open documents (/?doc=<id>)
 window.addEventListener('popstate', () => {

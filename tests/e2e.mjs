@@ -388,6 +388,49 @@ try {
     assert.equal(await page.locator('[data-zoom-fit]').innerText(), '100%');
     await page.waitForTimeout(150);
     assert.equal(await page.locator('.thumb-card').nth(1).evaluate((el) => el.classList.contains('is-active')), true, 'Zooming Out on Page 2 must stay on Page 2');
+
+    // Desktop trackpad pinch (ctrlKey wheel) must zoom the PDF (not browser page) and keep Page 2 active
+    const canvasWidthBeforeZoomOut = await page.locator('.pdf-page').nth(1).locator('canvas').evaluate((c) => c.width);
+    const pinchResult = await page.evaluate(() => {
+      const el = document.querySelector('.viewer-scroll');
+      const r = el.getBoundingClientRect();
+      const ev = new WheelEvent('wheel', {
+        deltaY: -40,
+        ctrlKey: true,
+        clientX: r.left + r.width / 2,
+        clientY: r.top + r.height / 2,
+        bubbles: true,
+        cancelable: true,
+      });
+      el.dispatchEvent(ev);
+      return ev.defaultPrevented;
+    });
+    assert.equal(pinchResult, true, 'Trackpad pinch (ctrl+wheel) must call preventDefault() to stop browser page zoom');
+    const zoomedPct = parseInt(await page.locator('[data-zoom-fit]').innerText(), 10);
+    assert.ok(zoomedPct > 110, `Expected trackpad pinch-in to zoom PDF above 110%, got ${zoomedPct}%`);
+    await page.waitForTimeout(200);
+    const canvasWidthHigh = await page.locator('.pdf-page').nth(1).locator('canvas').evaluate((c) => c.width);
+    assert.ok(canvasWidthHigh >= canvasWidthBeforeZoomOut, 'Zooming in should sharpen or keep canvas resolution');
+
+    // Zooming OUT via trackpad must NOT downgrade/blur the already-sharp canvas
+    await page.evaluate(() => {
+      const el = document.querySelector('.viewer-scroll');
+      const r = el.getBoundingClientRect();
+      el.dispatchEvent(
+        new WheelEvent('wheel', {
+          deltaY: 90,
+          ctrlKey: true,
+          clientX: r.left + r.width / 2,
+          clientY: r.top + r.height / 2,
+          bubbles: true,
+          cancelable: true,
+        })
+      );
+    });
+    await page.waitForTimeout(200);
+    const canvasWidthAfterZoomOut = await page.locator('.pdf-page').nth(1).locator('canvas').evaluate((c) => c.width);
+    assert.equal(canvasWidthAfterZoomOut, canvasWidthHigh, 'Zooming out must keep existing high-res canvas without re-rendering blurry');
+
     await runCommand('Fit Page to Width', 'Fit Page to Width');
     await page.locator('.thumb-card').first().click();
 

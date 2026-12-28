@@ -123,20 +123,24 @@ export async function renderPageToCanvas(
   const cssViewport = page.getViewport({ scale: cssScale, rotation: totalRotation });
   const renderViewport = page.getViewport({ scale: cssScale * dpr, rotation: totalRotation });
 
-  canvas.width = Math.max(1, Math.floor(renderViewport.width));
-  canvas.height = Math.max(1, Math.floor(renderViewport.height));
+  const targetW = Math.max(1, Math.floor(renderViewport.width));
+  const targetH = Math.max(1, Math.floor(renderViewport.height));
 
-  const ctx = canvas.getContext('2d', { alpha: false });
-  if (!ctx) {
+  // Double-buffer into an off-screen canvas so pages NEVER flash white or half-paint while rendering or zooming
+  const bufferCanvas = document.createElement('canvas');
+  bufferCanvas.width = targetW;
+  bufferCanvas.height = targetH;
+  const bufferCtx = bufferCanvas.getContext('2d', { alpha: false });
+  if (!bufferCtx) {
     return { width: cssViewport.width, height: cssViewport.height };
   }
 
-  ctx.fillStyle = '#ffffff';
-  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  bufferCtx.fillStyle = '#ffffff';
+  bufferCtx.fillRect(0, 0, targetW, targetH);
 
   const task = page.render({
-    canvas,
-    canvasContext: ctx,
+    canvas: bufferCanvas,
+    canvasContext: bufferCtx,
     viewport: renderViewport,
     annotationMode: pdfjsLib.AnnotationMode.DISABLE,
   });
@@ -145,11 +149,29 @@ export async function renderPageToCanvas(
   try {
     await task.promise;
   } catch (err: unknown) {
+    bufferCanvas.width = 0;
+    bufferCanvas.height = 0;
     if (err && typeof err === 'object' && 'name' in err && err.name === 'RenderingCancelledException') {
       return { width: cssViewport.width, height: cssViewport.height };
     }
     throw err;
   }
+
+  if (renderTokens.get(canvas) !== token) {
+    bufferCanvas.width = 0;
+    bufferCanvas.height = 0;
+    return { width: cssViewport.width, height: cssViewport.height };
+  }
+
+  // Atomic 1-frame swap onto the visible canvas, then immediately release the temporary backing store
+  canvas.width = targetW;
+  canvas.height = targetH;
+  const ctx = canvas.getContext('2d', { alpha: false });
+  if (ctx) {
+    ctx.drawImage(bufferCanvas, 0, 0);
+  }
+  bufferCanvas.width = 0;
+  bufferCanvas.height = 0;
 
   return { width: cssViewport.width, height: cssViewport.height };
 }
