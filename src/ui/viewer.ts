@@ -110,7 +110,7 @@ export class DocumentViewer {
       <button type="button" class="scroll-page-btn" title="Click to jump to a page (G)" aria-label="Go to page"></button>
       <form class="scroll-page-form" hidden>
         <span class="scroll-page-prefix">Page</span>
-        <input class="scroll-page-input" type="text" inputmode="numeric" pattern="[0-9]*" autocomplete="off" aria-label="Page number" />
+        <input class="scroll-page-input" type="text" enterkeyhint="go" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" aria-label="Page number" />
         <span class="scroll-page-total"></span>
         <button type="submit" class="scroll-page-go" title="Jump to page" aria-label="Jump to page">→</button>
       </form>
@@ -129,7 +129,11 @@ export class DocumentViewer {
       this.commitGoToPage();
     });
     this.pageBadgeInput.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape') {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        e.stopPropagation();
+        this.commitGoToPage();
+      } else if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
         this.closeGoToPage();
