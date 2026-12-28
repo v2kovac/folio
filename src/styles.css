@@ -947,16 +947,12 @@ button:focus:not(:focus-visible) {
 
 .pdf-page {
   position: relative;
-  background: var(--bg-surface);
+  background: #ffffff;
   box-shadow: var(--page-shadow);
   border-radius: 3px;
   user-select: none;
   flex-shrink: 0;
   margin-inline: auto;
-}
-
-.pdf-page.is-painted {
-  background: #ffffff;
 }
 
 .scroll-page-badge {

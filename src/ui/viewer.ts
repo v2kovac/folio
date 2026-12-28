@@ -77,6 +77,7 @@ export class DocumentViewer {
   private viewSaveTimer: number | null = null;
   private zoomRenderTimer: number | null = null;
   private lastScrollRenderAt = 0;
+  private scrollDir: 1 | -1 = 1;
   private backgroundPausedUntil = 0;
   private scrubPausedUntil = 0;
   private lastUserScrollAt = 0;
@@ -165,7 +166,9 @@ export class DocumentViewer {
           this.scrollRaf = requestAnimationFrame(() => {
             this.scrollRaf = null;
             const curY = this.el.scrollTop;
-            const velocity = Math.abs(curY - lastScrollY);
+            const deltaY = curY - lastScrollY;
+            const velocity = Math.abs(deltaY);
+            if (deltaY !== 0) this.scrollDir = deltaY > 0 ? 1 : -1;
             lastScrollY = curY;
             this.syncWindow();
             this.syncActivePageFromScroll();
@@ -174,17 +177,14 @@ export class DocumentViewer {
             }
             this.cancelOffscreenPendingRenders();
             const now = performance.now();
-            if (velocity >= 450) {
-              // Fast scrollbar scrub: pause off-screen buffers/text/forms and stream ~2ms draft previews live
-              // so dragging across thousands of pages shows real pages instead of flashing blank boxes!
-              this.scrubPausedUntil = now + 250;
-              if (!hasActiveViewerRenders() || now - this.lastScrollRenderAt >= 48) {
-                this.lastScrollRenderAt = now;
-                this.renderVisiblePages(false, true);
-              }
-            } else if (now - this.lastScrollRenderAt >= 50) {
+            if (velocity >= 300) {
+              // Keep text/links/forms paused during fast flick/scrub so 100% of the worker renders crisp pages + lookahead
+              this.scrubPausedUntil = now + 220;
+            }
+            // Kick off crisp on-screen + directional lookahead renders immediately (0ms delay if worker is idle)
+            if (!hasActiveViewerRenders() || now - this.lastScrollRenderAt >= 24) {
               this.lastScrollRenderAt = now;
-              this.renderVisiblePages(false, false);
+              this.renderVisiblePages(false);
             }
           });
         }
@@ -195,7 +195,7 @@ export class DocumentViewer {
           this.lastScrollRenderAt = performance.now();
           this.syncWindow();
           this.cancelOffscreenPendingRenders();
-          this.renderVisiblePages(true, false);
+          this.renderVisiblePages(true);
           this.scheduleSaveViewState();
         }, 75);
       },
@@ -279,7 +279,8 @@ export class DocumentViewer {
   private stashPreviewCache(host: PageHost, srcCanvas: HTMLCanvasElement): void {
     if (srcCanvas.width < 10 || srcCanvas.height < 10) return;
     const key = this.getPreviewCacheKey(host);
-    const maxW = window.innerWidth <= 768 ? 320 : 480;
+    // Keep cached pages crisp (not blurry thumbnails) so scrolling up/down across recent pages is instant with zero fuzzy->sharp snap
+    const maxW = window.innerWidth <= 768 ? 780 : 1200;
     const w = Math.min(srcCanvas.width, maxW);
     const h = Math.max(1, Math.round(srcCanvas.height * (w / srcCanvas.width)));
     const existing = this.previewCache.get(key);
@@ -297,11 +298,11 @@ export class DocumentViewer {
     const ctx = thumb.getContext('2d', { alpha: false });
     if (!ctx) return;
     ctx.drawImage(srcCanvas, 0, 0, w, h);
-    // Keep preview scale below full Retina target so settling on a cached page upgrades cleanly in-place
-    const scale = (w / Math.max(1, host.baseWidth)) * 0.45;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const scale = w / Math.max(1, host.baseWidth * dpr);
     this.previewCache.set(key, { canvas: thumb, scale });
 
-    const maxEntries = window.innerWidth <= 768 ? 20 : 44;
+    const maxEntries = window.innerWidth <= 768 ? 14 : 28;
     while (this.previewCache.size > maxEntries) {
       const oldestKey = this.previewCache.keys().next().value;
       if (oldestKey === undefined) break;
@@ -338,10 +339,11 @@ export class DocumentViewer {
     return true;
   }
 
-  /** Cancel any queued pending renders that have already scrolled out of view so the current page renders first. */
+  /** Cancel pending renders ONLY once they fall outside the active lookahead window (never kill in-flight lookahead pages!). */
   private cancelOffscreenPendingRenders(): void {
+    const keepMargin = this.getPreRenderMargin() + 240;
     for (const h of this.renderedHosts) {
-      if (h.pendingCanvas && !this.isNearViewport(h, 240)) {
+      if (h.pendingCanvas && !this.isNearViewport(h, keepMargin)) {
         cancelPageRender(h.pendingCanvas);
         h.pendingCanvas.width = 0;
         h.pendingCanvas.height = 0;
@@ -539,7 +541,7 @@ export class DocumentViewer {
   }
 
   private getPreRenderMargin(): number {
-    return Math.max(900, Math.round(this.el.clientHeight * 1.5));
+    return Math.max(1200, Math.round(this.el.clientHeight * 2.0));
   }
 
   private mountStage(host: PageHost): void {
@@ -589,31 +591,38 @@ export class DocumentViewer {
     return out;
   }
 
-  private renderVisiblePages(loadForms = true, scrubDraft = false): void {
+  private renderVisiblePages(loadForms = true): void {
     if (this.hostList.length === 0) return;
     this.syncWindow();
     const viewTop = this.el.scrollTop;
     const viewBot = viewTop + this.el.clientHeight;
-    const margin = scrubDraft ? 120 : this.getPreRenderMargin();
+    const margin = this.getPreRenderMargin();
     const candidates = this.getHostsInRange(viewTop - margin, viewBot + margin);
 
     const onScreen: PageHost[] = [];
-    const buffered: PageHost[] = [];
+    const ahead: PageHost[] = [];
+    const behind: PageHost[] = [];
     for (const host of candidates) {
       const top = this.getPageTop(host.index);
       const bot = top + this.getPageHeight(host.index);
       if (bot >= viewTop - 120 && top <= viewBot + 120) {
         onScreen.push(host);
-      } else if (!scrubDraft) {
-        buffered.push(host);
+      } else if ((this.scrollDir > 0 && top > viewBot) || (this.scrollDir < 0 && bot < viewTop)) {
+        ahead.push(host);
+      } else {
+        behind.push(host);
       }
     }
+    // Always render pages closest in our scroll direction FIRST so incoming pages are already crisp before entering screen
+    if (this.scrollDir < 0) {
+      ahead.reverse();
+    } else {
+      behind.reverse();
+    }
+    const buffered = [...ahead, ...behind];
 
-    // Paint all currently visible canvases first with worker priority, then pre-render buffer canvases sequentially
-    // (skipping any buffer page that already scrolled away or while user is actively typing in Find / scrubbing).
-    const visibleCanvasJobs = onScreen.map((h) => this.ensureCanvasRendered(h, true, scrubDraft));
-    if (scrubDraft) return;
-
+    // Paint all currently visible canvases first with worker priority, then directional lookahead buffer pages
+    const visibleCanvasJobs = onScreen.map((h) => this.ensureCanvasRendered(h, true));
     void Promise.all(visibleCanvasJobs).then(async () => {
       if (loadForms && !this.isBackgroundPaused()) {
         for (const h of onScreen) {
@@ -626,9 +635,10 @@ export class DocumentViewer {
         }
       }
       for (const h of buffered) {
-        if (this.isBackgroundPaused()) break;
+        // Still allow directional lookahead buffer renders during fast scroll (only pause when typing in Find / pinching)
+        if (performance.now() < this.backgroundPausedUntil) break;
         if (!this.isNearViewport(h, this.getPreRenderMargin())) continue;
-        await this.ensureCanvasRendered(h, false, false);
+        await this.ensureCanvasRendered(h, false);
       }
     });
     if (this.searchMatchesByPage.size > 0) {
@@ -1694,16 +1704,12 @@ export class DocumentViewer {
     host.searchLayer.replaceChildren(frag);
   }
 
-  private async ensureCanvasRendered(host: PageHost, force = false, draft = false): Promise<void> {
+  private async ensureCanvasRendered(host: PageHost, force = false): Promise<void> {
     const doc = store.doc;
     if (!doc) return;
     if (!hasSourceDoc(doc, host.pageSpec.docId)) return;
 
-    // During fast scrollbar scrub, if we already have any painted canvas (live or from LRU cache), keep it visible
-    if (draft && (host.canvas || host.pendingCanvas)) return;
-
-    const fullScale = store.zoom * this.getPageDisplayScale(host);
-    const targetScale = draft ? fullScale * 0.45 : fullScale;
+    const targetScale = store.zoom * this.getPageDisplayScale(host);
     const effectiveScale = Math.max(host.renderedScale, host.pendingScale);
     const needsSharpen = effectiveScale === 0 || (!host.canvas && !host.pendingCanvas) || targetScale > effectiveScale * 1.12;
     if (!needsSharpen) return;
@@ -1732,10 +1738,9 @@ export class DocumentViewer {
         host.pageSpec.docId,
         host.pageSpec.sourcePageIndex,
         host.pageSpec.rotation,
-        fullScale,
+        targetScale,
         {
           priority: force,
-          draft,
           onAttach: () => {
             if (host.pendingCanvas !== nextCanvas || !host.wrapper.isConnected) return;
             // Attach to live DOM BEFORE drawing the ImageBitmap so WebKit paints immediately on reveal
