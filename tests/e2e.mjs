@@ -408,6 +408,18 @@ try {
     assert.equal(await page.locator('.pdf-form-input[data-field-name="full_name"]').inputValue(), 'Jane Doe');
     assert.ok((await page.locator('.pdf-page').first().locator('.overlay-item').count()) >= 5);
 
+    // URL routing: open doc sets ?doc=<id>, reload stays in the same doc, Back returns to Home, Forward re-opens it
+    assert.ok(new globalThis.URL(page.url()).searchParams.get('doc'), 'Opening a doc must set ?doc=<id> in URL');
+    await page.reload({ waitUntil: 'networkidle' });
+    await page.waitForSelector('.pdf-form-input[data-field-name="full_name"]');
+    assert.equal(await page.locator('.pdf-form-input[data-field-name="full_name"]').inputValue(), 'Jane Doe', 'Reloading /?doc=<id> must restore the open doc');
+    await page.goBack();
+    await page.waitForSelector('.recent-card');
+    assert.equal(new globalThis.URL(page.url()).searchParams.get('doc'), null, 'Browser Back must return to Home (/)');
+    await page.goForward();
+    await page.waitForSelector('.pdf-form-input[data-field-name="full_name"]');
+    assert.equal(await page.locator('.pdf-form-input[data-field-name="full_name"]').inputValue(), 'Jane Doe', 'Browser Forward must reopen the doc');
+
     // Open a second tab concurrently while the first tab holds folio-db open: recent docs & saving must never block
     const tab2 = await context.newPage();
     await tab2.goto(URL, { waitUntil: 'networkidle' });

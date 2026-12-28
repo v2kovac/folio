@@ -581,36 +581,7 @@ async function handlePasteFromClipboard(): Promise<void> {
 }
 
 function openExternalUrl(url: string): void {
-  const isMobile = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent);
-  if (!isMobile) {
-    window.open(url, '_blank', 'noopener,noreferrer');
-    return;
-  }
-
-  // Open without 'noopener' on mobile so we keep a handle to clean up any orphaned about:blank
-  // tab left behind when iOS/Android Universal Links hands off github.com to the native GitHub app.
-  const win = window.open(url, '_blank');
-  if (!win) {
-    window.location.assign(url);
-    return;
-  }
-
-  const cleanupOrphan = () => {
-    try {
-      if (!win.closed && win.location.href === 'about:blank') {
-        win.close();
-      }
-    } catch {
-      // Cross-origin means github.com actually loaded in that tab — leave it alone
-    }
-    document.removeEventListener('visibilitychange', onReturn);
-    window.removeEventListener('focus', cleanupOrphan);
-  };
-  const onReturn = () => {
-    if (document.visibilityState === 'visible') cleanupOrphan();
-  };
-  document.addEventListener('visibilitychange', onReturn);
-  window.addEventListener('focus', cleanupOrphan);
+  window.open(url, '_blank', 'noopener,noreferrer');
 }
 
 const commandActions = {
@@ -909,8 +880,25 @@ updateToastEl.querySelector('[data-update-dismiss]')!.addEventListener('click', 
   updateToastEl.hidden = true;
 });
 
+let syncingFromPopstate = false;
+
+function getDocIdFromUrl(): string | null {
+  return new URLSearchParams(window.location.search).get('doc');
+}
+
+function syncUrlWithDoc(docId: string | null, replace = false): void {
+  if (syncingFromPopstate) return;
+  if (getDocIdFromUrl() === docId) return;
+  const nextUrl = new URL(window.location.href);
+  if (docId) nextUrl.searchParams.set('doc', docId);
+  else nextUrl.searchParams.delete('doc');
+  if (replace) history.replaceState({ docId }, '', nextUrl);
+  else history.pushState({ docId }, '', nextUrl);
+}
+
 store.subscribe((kind) => {
   if (kind === 'doc') {
+    syncUrlWithDoc(store.doc?.id ?? null);
     if (!store.doc) {
       clearPdfProxyCache();
       if (updatePending) {
@@ -1023,8 +1011,41 @@ if ('serviceWorker' in navigator && import.meta.env.PROD) {
 document.addEventListener('gesturestart', (e) => e.preventDefault(), { passive: false });
 document.addEventListener('gesturechange', (e) => e.preventDefault(), { passive: false });
 
+// Browser Back / Forward navigation between Home (/) and open documents (/?doc=<id>)
+window.addEventListener('popstate', () => {
+  const targetId = getDocIdFromUrl();
+  if (targetId === (store.doc?.id ?? null)) return;
+  syncingFromPopstate = true;
+  void (async () => {
+    try {
+      if (targetId) {
+        openingDocument = true;
+        const ok = await store.openRecentById(targetId);
+        openingDocument = false;
+        if (!ok) {
+          syncingFromPopstate = false;
+          syncUrlWithDoc(null, true);
+        }
+      } else if (store.doc) {
+        await store.closeDocument();
+      }
+    } finally {
+      openingDocument = false;
+      syncingFromPopstate = false;
+    }
+  })();
+});
+
 // Boot
-void store.init().then(() => {
+void store.init().then(async () => {
+  const initialDocId = getDocIdFromUrl();
+  if (initialDocId) {
+    openingDocument = true;
+    const ok = await store.openRecentById(initialDocId).finally(() => {
+      openingDocument = false;
+    });
+    if (!ok) syncUrlWithDoc(null, true);
+  }
   syncShell();
   homeView.render();
   prewarmPdfWorker();
