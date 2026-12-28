@@ -1,4 +1,4 @@
-const CACHE_NAME = 'folio-v42';
+const CACHE_NAME = 'folio-v43';
 const NAV_CACHE_KEY = './index.html';
 const NAV_TIMEOUT_MS = 700;
 
@@ -70,8 +70,8 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Immutable Vite hashed assets: pure cache-first (never re-download already-cached bundles/workers)
-  if (url.pathname.includes('/assets/')) {
+  // Immutable Vite hashed assets & PDF.js font/CMap/WASM data: pure cache-first
+  if (url.pathname.includes('/assets/') || url.pathname.includes('/pdfjs/')) {
     event.respondWith(
       caches.match(req).then((cached) => {
         if (cached) return cached;

@@ -382,6 +382,19 @@ export async function detectFillableFields(
     if (seg.y < pageH * 0.06 || seg.y > pageH * 0.95) continue;
     if (w > pageW * 0.78) continue;
 
+    // Skip tightly-stacked parallel horizontal line clusters (e.g., musical staves, ruled graphics)
+    let closeParallel = 0;
+    for (const other of mergedSegs) {
+      if (other === seg) continue;
+      if (Math.abs(other.y - seg.y) > 15) continue;
+      const overlapX = Math.min(other.x2, seg.x2) - Math.max(other.x1, seg.x1);
+      if (overlapX > Math.min(w, other.x2 - other.x1) * 0.6) {
+        closeParallel++;
+        if (closeParallel >= 2) break;
+      }
+    }
+    if (closeParallel >= 2) continue;
+
     const stripTop = seg.y - 17;
     const stripBot = seg.y - 2;
     const hCov = textHorizontalCoverage(seg.x1, seg.x2, stripTop, stripBot, runs);

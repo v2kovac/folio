@@ -39,13 +39,30 @@ const docCache = new Map<string, Promise<PDFDocumentProxy>>();
 const activeRenders = new WeakMap<HTMLCanvasElement, RenderTask>();
 const renderTokens = new WeakMap<HTMLCanvasElement, number>();
 
+function pdfjsAssetUrl(subdir: string): string {
+  if (typeof window === 'undefined') return `./pdfjs/${subdir}/`;
+  return new URL(`./pdfjs/${subdir}/`, document.baseURI).href;
+}
+
+function pdfDocumentParams(data: Uint8Array) {
+  return {
+    data,
+    worker: getSharedWorker(),
+    cMapUrl: pdfjsAssetUrl('cmaps'),
+    cMapPacked: true,
+    standardFontDataUrl: pdfjsAssetUrl('standard_fonts'),
+    wasmUrl: pdfjsAssetUrl('wasm'),
+    iccUrl: pdfjsAssetUrl('iccs'),
+  };
+}
+
 export function loadPdfProxy(docId: string, buffer: ArrayBuffer): Promise<PDFDocumentProxy> {
   const existing = docCache.get(docId);
   if (existing) return existing;
 
   // Always copy the buffer because pdf.js transfers/detaches ArrayBuffers to its worker
   const copy = new Uint8Array(buffer.slice(0));
-  const promise = pdfjsLib.getDocument({ data: copy, worker: getSharedWorker() }).promise;
+  const promise = pdfjsLib.getDocument(pdfDocumentParams(copy)).promise;
   docCache.set(docId, promise);
   return promise;
 }
@@ -277,7 +294,7 @@ export async function generateLiveThumbnail(doc: DocRecord): Promise<string> {
   const singlePageDoc: DocRecord = { ...doc, pages: [firstPage] };
   const { exportDocument } = await import('./exporter');
   const bytes = await exportDocument(singlePageDoc, { flatten: true });
-  const pdf = await pdfjsLib.getDocument({ data: new Uint8Array(bytes), worker: getSharedWorker() }).promise;
+  const pdf = await pdfjsLib.getDocument(pdfDocumentParams(new Uint8Array(bytes))).promise;
   try {
     const page = await pdf.getPage(1);
     const baseVp = page.getViewport({ scale: 1 });
