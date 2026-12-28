@@ -339,6 +339,11 @@ try {
     await runCommand('Toggle Page Sidebar', 'Toggle Page Sidebar');
     assert.equal(await page.locator('.sidebar').isVisible(), true);
 
+    await runCommand('Toggle Bottom Toolbar', 'Toggle Bottom Toolbar');
+    assert.equal(await page.locator('.tool-dock').isVisible(), false, 'Bottom toolbar must hide when toggled');
+    await page.click('[data-toolbar-toggle]');
+    assert.equal(await page.locator('.tool-dock').isVisible(), true, 'Bottom toolbar must reappear on toggle button click');
+
     await runCommand('Toggle Auto-Detected', 'Toggle Auto-Detected Text Fields');
     assert.equal(await page.locator('.viewer-scroll').getAttribute('data-detect'), 'off');
     await runCommand('Toggle Auto-Detected', 'Toggle Auto-Detected Text Fields');

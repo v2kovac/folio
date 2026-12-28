@@ -1184,6 +1184,10 @@ button:focus:not(:focus-visible) {
   overflow-x: auto;
 }
 
+.is-toolbar-hidden .viewer-stack {
+  padding-bottom: 32px;
+}
+
 .dock-btn {
   display: inline-flex;
   align-items: center;
@@ -1763,6 +1767,7 @@ button:focus:not(:focus-visible) {
 
   .save-badge,
   .zoom-group,
+  .toolbar-toggle-btn,
   .history-group [data-redo],
   [data-theme-toggle] {
     display: none !important;
@@ -1865,6 +1870,10 @@ button:focus:not(:focus-visible) {
     border: 1px solid var(--border);
     box-shadow: var(--shadow-md);
     z-index: 26;
+  }
+
+  .is-toolbar-hidden .mobile-zoom-pill {
+    bottom: calc(14px + env(safe-area-inset-bottom, 0px));
   }
 
   .mobile-zoom-pill .icon-btn {

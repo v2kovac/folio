@@ -391,6 +391,17 @@ export function buildCommands(actions: CommandActions): CommandItem[] {
       run: () => store.toggleSidebar(),
     },
     {
+      id: 'view.toolbar',
+      title: 'Toggle Bottom Toolbar',
+      subtitle: 'Hide or show the floating editing tools dock',
+      category: 'View',
+      keywords: ['toolbar', 'dock', 'tools', 'hide', 'show', 'bottom', 'bar', 'zen', 'read', 'reading'],
+      shortcut: '⌘.',
+      icon: 'panel-bottom',
+      when: hasDoc,
+      run: () => store.toggleToolbar(),
+    },
+    {
       id: 'view.detect-fields',
       title: 'Toggle Auto-Detected Text Fields',
       subtitle: 'Show or hide clickable blanks detected on flat PDFs',

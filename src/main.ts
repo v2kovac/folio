@@ -42,6 +42,9 @@ appEl.innerHTML = `
       <button type="button" class="icon-btn doc-only" data-sidebar-toggle title="Toggle pages sidebar (⌘B)" hidden>
         ${iconSvg('panel-left', 16)}
       </button>
+      <button type="button" class="icon-btn doc-only toolbar-toggle-btn" data-toolbar-toggle title="Toggle bottom toolbar (⌘.)" hidden>
+        ${iconSvg('panel-bottom', 16)}
+      </button>
       <div class="doc-title-wrap doc-only" hidden>
         <input class="doc-title-input" type="text" aria-label="Document name" spellcheck="false" />
         <span class="save-badge" data-save-badge>Saved</span>
@@ -625,6 +628,7 @@ appEl.querySelector('[data-home]')!.addEventListener('click', () => {
   if (store.doc) void store.closeDocument();
 });
 appEl.querySelector('[data-sidebar-toggle]')!.addEventListener('click', () => store.toggleSidebar());
+appEl.querySelector('[data-toolbar-toggle]')!.addEventListener('click', () => store.toggleToolbar());
 appEl.querySelector('[data-palette-trigger]')!.addEventListener('click', () => palette.open());
 appEl.querySelector('[data-zoom-out]')!.addEventListener('click', () => store.setZoom(store.zoom - 0.15));
 appEl.querySelector('[data-zoom-in]')!.addEventListener('click', () => store.setZoom(store.zoom + 0.15));
@@ -762,6 +766,12 @@ window.addEventListener('keydown', (e) => {
     return;
   }
 
+  if (meta && e.key === '.') {
+    e.preventDefault();
+    store.toggleToolbar();
+    return;
+  }
+
   if (meta && e.key.toLowerCase() === 'z' && !isTyping) {
     e.preventDefault();
     if (e.shiftKey) store.redo();
@@ -828,6 +838,10 @@ function syncShell(): void {
   });
   editorShellEl.hidden = !hasDoc;
   homeView.el.hidden = hasDoc;
+  toolDockEl.hidden = !(hasDoc && store.toolbarOpen);
+  appEl.classList.toggle('is-toolbar-hidden', !store.toolbarOpen);
+  appEl.querySelector('[data-toolbar-toggle]')?.setAttribute('aria-pressed', String(store.toolbarOpen));
+  appEl.querySelector('[data-sidebar-toggle]')?.setAttribute('aria-pressed', String(store.sidebarOpen));
 
   if (store.doc) {
     if (document.activeElement !== docTitleInput) {

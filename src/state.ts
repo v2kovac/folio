@@ -51,6 +51,13 @@ class AppStore {
   currentPageIndex = 0;
   zoom = 1;
   sidebarOpen = typeof window !== 'undefined' ? window.innerWidth >= 900 : true;
+  toolbarOpen = (() => {
+    try {
+      return typeof localStorage === 'undefined' || localStorage.getItem('folio-toolbar') !== '0';
+    } catch {
+      return true;
+    }
+  })();
   detectFields = true;
   saveStatus: 'saved' | 'saving' | 'error' | 'idle' = 'idle';
   lastStorageError: string | null = null;
@@ -133,6 +140,16 @@ class AppStore {
 
   toggleSidebar(): void {
     this.sidebarOpen = !this.sidebarOpen;
+    this.emit('ui');
+  }
+
+  toggleToolbar(): void {
+    this.toolbarOpen = !this.toolbarOpen;
+    try {
+      localStorage.setItem('folio-toolbar', this.toolbarOpen ? '1' : '0');
+    } catch {
+      // ignore storage errors
+    }
     this.emit('ui');
   }
 
