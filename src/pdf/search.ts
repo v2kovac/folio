@@ -12,7 +12,10 @@ export interface SearchRect {
 export interface SearchMatch {
   pageId: string;
   pageIndex: number;
-  rects: SearchRect[];
+  /** 0-based index of this match within its page */
+  matchIndexInPage: number;
+  charStart: number;
+  charEnd: number;
 }
 
 interface TextSegment {
@@ -25,32 +28,107 @@ interface TextSegment {
   end: number;
 }
 
-interface PageTextIndex {
-  lowerText: string;
-  segments: TextSegment[];
+export const MAX_SEARCH_MATCHES = 1000;
+
+/** Compact per-page text cache (just a single lowercase string per page — tiny RAM even on 4,000-page books). */
+const pageTextCache = new Map<string, string>();
+const pageTextInFlight = new Map<string, Promise<string>>();
+
+/** Small LRU cache of per-page segment geometry (only populated for pages currently visible with matches). */
+const MAX_GEOM_CACHE = 16;
+const pageGeomCache = new Map<string, Promise<{ lowerText: string; segments: TextSegment[] }>>();
+
+function textCacheKey(spec: PageSpec): string {
+  return `${spec.docId}:${spec.sourcePageIndex}`;
 }
 
-const pageTextCache = new Map<string, Promise<PageTextIndex>>();
-
-function cacheKey(spec: PageSpec): string {
+function geomCacheKey(spec: PageSpec): string {
   return `${spec.docId}:${spec.sourcePageIndex}:${spec.rotation}`;
 }
 
 export function clearSearchIndexCache(): void {
   pageTextCache.clear();
+  pageTextInFlight.clear();
+  pageGeomCache.clear();
 }
 
-function getPageTextIndex(doc: DocRecord, spec: PageSpec): Promise<PageTextIndex> {
-  const key = cacheKey(spec);
-  const cached = pageTextCache.get(key);
-  if (cached) return cached;
+/** Fast text-only extraction (no matrix/bounding-box math) for scanning thousands of pages without freezing. */
+async function getPageLowerText(doc: DocRecord, spec: PageSpec): Promise<string> {
+  const key = textCacheKey(spec);
+  const hit = pageTextCache.get(key);
+  if (hit !== undefined) return hit;
+
+  const pending = pageTextInFlight.get(key);
+  if (pending) return pending;
+
+  const buf = doc.sourceDocs[spec.docId];
+  if (!buf) return '';
+
+  const promise = (async (): Promise<string> => {
+    const pdf = await loadPdfProxy(spec.docId, buf);
+    const page = await pdf.getPage(spec.sourcePageIndex + 1);
+    const textContent = await page.getTextContent();
+
+    let out = '';
+    let prevX = -Infinity;
+    let prevY = -Infinity;
+    let prevH = 12;
+
+    for (const rawItem of textContent.items) {
+      if (!('str' in rawItem) || !rawItem.str) continue;
+      const str = rawItem.str;
+      const tr = rawItem.transform;
+      const h = Math.max(rawItem.height || Math.abs(tr[3]) || Math.abs(tr[0]) || 11, 6);
+      const x = tr[4];
+      const y = tr[5];
+      const w = Math.max(rawItem.width || h * str.length * 0.5, 2);
+
+      if (out.length > 0 && !out.endsWith(' ') && !str.startsWith(' ')) {
+        const sameLine = Math.abs(y - prevY) < Math.max(prevH, h) * 0.65;
+        const gap = x - prevX;
+        if (!sameLine || gap > Math.min(prevH, h) * 0.22) {
+          out += ' ';
+        }
+      }
+      out += str;
+      prevX = x + w;
+      prevY = y;
+      prevH = h;
+    }
+
+    const lower = out.toLowerCase();
+    pageTextCache.set(key, lower);
+    return lower;
+  })()
+    .catch(() => '')
+    .finally(() => {
+      pageTextInFlight.delete(key);
+    });
+
+  pageTextInFlight.set(key, promise);
+  return promise;
+}
+
+/** Full per-page geometry index — ONLY called lazily for visible pages that actually contain search matches. */
+function getPageGeomIndex(
+  doc: DocRecord,
+  spec: PageSpec
+): Promise<{ lowerText: string; segments: TextSegment[] }> {
+  const key = geomCacheKey(spec);
+  const cached = pageGeomCache.get(key);
+  if (cached) {
+    // Refresh LRU order
+    pageGeomCache.delete(key);
+    pageGeomCache.set(key, cached);
+    return cached;
+  }
 
   const buf = doc.sourceDocs[spec.docId];
   if (!buf) {
     return Promise.resolve({ lowerText: '', segments: [] });
   }
 
-  const promise = (async (): Promise<PageTextIndex> => {
+  const promise = (async () => {
     const pdf = await loadPdfProxy(spec.docId, buf);
     const page = await pdf.getPage(spec.sourcePageIndex + 1);
     const totalRotation = (page.rotate + spec.rotation) % 360;
@@ -61,28 +139,34 @@ function getPageTextIndex(doc: DocRecord, spec: PageSpec): Promise<PageTextIndex
 
     const segments: TextSegment[] = [];
     let fullText = '';
-    let prevEndX = -Infinity;
+    let prevX = -Infinity;
     let prevY = -Infinity;
     let prevH = 12;
 
     for (const rawItem of textContent.items) {
       if (!('str' in rawItem) || !rawItem.str) continue;
       const str = rawItem.str;
-      const m = pdfjsLib.Util.transform(vp.transform, rawItem.transform);
+      const tr = rawItem.transform;
+      const rawH = Math.max(rawItem.height || Math.abs(tr[3]) || Math.abs(tr[0]) || 11, 6);
+      const rawX = tr[4];
+      const rawY = tr[5];
+      const rawW = Math.max(rawItem.width || rawH * str.length * 0.5, 2);
+
+      // Must match getPageLowerText's exact spacing heuristic so char offsets align 1:1
+      if (fullText.length > 0 && !fullText.endsWith(' ') && !str.startsWith(' ')) {
+        const sameLine = Math.abs(rawY - prevY) < Math.max(prevH, rawH) * 0.65;
+        const gap = rawX - prevX;
+        if (!sameLine || gap > Math.min(prevH, rawH) * 0.22) {
+          fullText += ' ';
+        }
+      }
+
+      const m = pdfjsLib.Util.transform(vp.transform, tr);
       const fontSize = Math.max(6, Math.hypot(m[2], m[3]) || Math.hypot(m[0], m[1]) || 11);
       const w = Math.max(rawItem.width || fontSize * str.length * 0.5, 2);
       const h = Math.max(rawItem.height || fontSize, fontSize * 0.95);
       const x = m[4];
       const y = m[5] - h * 0.85;
-
-      // Insert a virtual space between visually separated runs so multi-word phrases match naturally
-      if (fullText.length > 0 && !fullText.endsWith(' ') && !str.startsWith(' ')) {
-        const sameLine = Math.abs(y - prevY) < Math.max(prevH, h) * 0.65;
-        const gap = x - prevEndX;
-        if (!sameLine || gap > Math.min(prevH, h) * 0.22) {
-          fullText += ' ';
-        }
-      }
 
       const start = fullText.length;
       fullText += str;
@@ -98,15 +182,21 @@ function getPageTextIndex(doc: DocRecord, spec: PageSpec): Promise<PageTextIndex
         end,
       });
 
-      prevEndX = x + w;
-      prevY = y;
-      prevH = h;
+      prevX = rawX + rawW;
+      prevY = rawY;
+      prevH = rawH;
     }
 
-    return { lowerText: fullText.toLowerCase(), segments };
+    const lowerText = fullText.toLowerCase();
+    pageTextCache.set(textCacheKey(spec), lowerText);
+    return { lowerText, segments };
   })().catch(() => ({ lowerText: '', segments: [] }));
 
-  pageTextCache.set(key, promise);
+  pageGeomCache.set(key, promise);
+  if (pageGeomCache.size > MAX_GEOM_CACHE) {
+    const oldest = pageGeomCache.keys().next().value;
+    if (oldest) pageGeomCache.delete(oldest);
+  }
   return promise;
 }
 
@@ -144,7 +234,6 @@ function rectsForRange(segments: TextSegment[], matchStart: number, matchEnd: nu
     const rx = seg.x + seg.w * startFrac;
     const rw = Math.max(0.004, seg.w * (endFrac - startFrac));
 
-    // Merge adjacent rects on the same visual line into one clean highlight box
     const prev = rects[rects.length - 1];
     if (
       prev &&
@@ -163,29 +252,108 @@ function rectsForRange(segments: TextSegment[], matchStart: number, matchEnd: nu
   return rects;
 }
 
-export async function searchDocumentText(doc: DocRecord, rawQuery: string): Promise<SearchMatch[]> {
+/** Resolve exact highlight rects lazily for just ONE page (only called for visible pages / active jump target). */
+export async function resolvePageMatchRects(
+  doc: DocRecord,
+  spec: PageSpec,
+  matchesOnPage: SearchMatch[]
+): Promise<SearchRect[][]> {
+  if (matchesOnPage.length === 0) return [];
+  const geom = await getPageGeomIndex(doc, spec);
+  return matchesOnPage.map((m) => rectsForRange(geom.segments, m.charStart, m.charEnd));
+}
+
+export interface SearchProgress {
+  matches: SearchMatch[];
+  done: boolean;
+  capped: boolean;
+}
+
+/**
+ * Incremental, cancellable document search.
+ * Scans pages in small chunks starting from startPageIndex (wrapping around), yielding to the main thread
+ * between chunks so even 4,000+ page books stay 100% responsive and jump to the first match in <50ms.
+ */
+export async function searchDocumentIncremental(
+  doc: DocRecord,
+  rawQuery: string,
+  options: {
+    startPageIndex: number;
+    signal: AbortSignal;
+    onProgress: (progress: SearchProgress) => void;
+  }
+): Promise<void> {
   const query = rawQuery.trim().toLowerCase();
-  if (!query) return [];
+  const { startPageIndex, signal, onProgress } = options;
+  if (!query || doc.pages.length === 0) {
+    onProgress({ matches: [], done: true, capped: false });
+    return;
+  }
 
-  const indices = await Promise.all(doc.pages.map((spec) => getPageTextIndex(doc, spec)));
+  const totalPages = doc.pages.length;
+  const start = Math.max(0, Math.min(totalPages - 1, startPageIndex));
+
+  // Scan order: current page forward to end, then wrap 0..start-1 so the nearest match appears instantly
+  const order: number[] = [];
+  for (let i = start; i < totalPages; i++) order.push(i);
+  for (let i = 0; i < start; i++) order.push(i);
+
   const matches: SearchMatch[] = [];
+  let capped = false;
+  let lastEmitAt = 0;
+  let lastEmitCount = 0;
 
-  for (let pageIndex = 0; pageIndex < doc.pages.length; pageIndex++) {
-    const spec = doc.pages[pageIndex];
-    const idx = indices[pageIndex];
-    if (!idx.lowerText) continue;
+  const BATCH_SIZE = 4;
+  for (let offset = 0; offset < order.length; offset += BATCH_SIZE) {
+    if (signal.aborted) return;
 
-    let pos = 0;
-    while (pos <= idx.lowerText.length - query.length) {
-      const found = idx.lowerText.indexOf(query, pos);
-      if (found === -1) break;
-      const rects = rectsForRange(idx.segments, found, found + query.length);
-      if (rects.length > 0) {
-        matches.push({ pageId: spec.id, pageIndex, rects });
+    const slice = order.slice(offset, offset + BATCH_SIZE);
+    const texts = await Promise.all(slice.map((pageIdx) => getPageLowerText(doc, doc.pages[pageIdx])));
+    if (signal.aborted) return;
+
+    for (let k = 0; k < slice.length; k++) {
+      const pageIndex = slice[k];
+      const spec = doc.pages[pageIndex];
+      const lowerText = texts[k];
+      if (!lowerText) continue;
+
+      let pos = 0;
+      let matchIndexInPage = 0;
+      while (pos <= lowerText.length - query.length) {
+        const found = lowerText.indexOf(query, pos);
+        if (found === -1) break;
+        matches.push({
+          pageId: spec.id,
+          pageIndex,
+          matchIndexInPage: matchIndexInPage++,
+          charStart: found,
+          charEnd: found + query.length,
+        });
+        if (matches.length >= MAX_SEARCH_MATCHES) {
+          capped = true;
+          break;
+        }
+        pos = found + Math.max(1, query.length);
       }
-      pos = found + Math.max(1, query.length);
+      if (capped) break;
+    }
+
+    const now = performance.now();
+    const gotFirstMatches = lastEmitCount === 0 && matches.length > 0;
+    if (gotFirstMatches || capped || (matches.length !== lastEmitCount && now - lastEmitAt >= 90)) {
+      lastEmitAt = now;
+      lastEmitCount = matches.length;
+      onProgress({ matches: matches.slice(), done: capped, capped });
+    }
+    if (capped) return;
+
+    // Yield to browser paint & user input between uncached batches so typing/scrolling NEVER freezes
+    const nextIdx = order[offset + BATCH_SIZE];
+    if (nextIdx !== undefined && !pageTextCache.has(textCacheKey(doc.pages[nextIdx]))) {
+      await new Promise<void>((r) => setTimeout(r, 0));
     }
   }
 
-  return matches;
+  if (signal.aborted) return;
+  onProgress({ matches, done: true, capped });
 }

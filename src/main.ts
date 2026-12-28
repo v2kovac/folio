@@ -2,7 +2,7 @@ import './styles.css';
 import { store, uid } from './state';
 import { getTheme, toggleTheme } from './storage';
 import { clearPdfProxyCache, loadPdfProxy, prewarmPdfWorker, snapshotCanvasThumbnail } from './pdf/renderer';
-import { clearSearchIndexCache, searchDocumentText, type SearchMatch } from './pdf/search';
+import { clearSearchIndexCache, searchDocumentIncremental, type SearchMatch } from './pdf/search';
 import { buildCommands } from './commands';
 import { iconSvg } from './icons';
 import { CommandPalette } from './ui/palette';
@@ -161,41 +161,74 @@ sidebarBackdrop.hidden = true;
 sidebarBackdrop.addEventListener('click', () => {
   if (store.sidebarOpen) store.toggleSidebar();
 });
-let searchToken = 0;
+let searchAbort: AbortController | null = null;
 let searchMatches: SearchMatch[] = [];
 let activeSearchIndex = -1;
+let searchCapped = false;
+let searchInProgress = false;
 
 async function runDocumentSearch(query: string): Promise<void> {
-  const token = ++searchToken;
+  searchAbort?.abort();
+  searchAbort = null;
+
   const doc = store.doc;
   const clean = query.trim();
   if (!doc || !clean) {
     searchMatches = [];
     activeSearchIndex = -1;
+    searchCapped = false;
+    searchInProgress = false;
     findBar.setMatchStatus(0, 0, query);
     viewer.setSearchMatches([], -1, false);
     return;
   }
-  const matches = await searchDocumentText(doc, clean);
-  if (token !== searchToken || store.doc !== doc) return;
-  searchMatches = matches;
-  if (matches.length === 0) {
-    activeSearchIndex = -1;
-    findBar.setMatchStatus(0, 0, clean);
-    viewer.setSearchMatches([], -1, false);
-    return;
-  }
-  // Start at the first match on or after the current page for natural navigation
-  const fromCurrent = matches.findIndex((m) => m.pageIndex >= store.currentPageIndex);
-  activeSearchIndex = fromCurrent >= 0 ? fromCurrent : 0;
-  findBar.setMatchStatus(activeSearchIndex, matches.length, clean);
-  viewer.setSearchMatches(matches, activeSearchIndex, true);
+
+  const controller = new AbortController();
+  searchAbort = controller;
+  searchMatches = [];
+  activeSearchIndex = -1;
+  searchCapped = false;
+  searchInProgress = true;
+  let jumpedToFirst = false;
+  findBar.setMatchStatus(0, 0, clean, { searching: true });
+
+  await searchDocumentIncremental(doc, clean, {
+    startPageIndex: store.currentPageIndex,
+    signal: controller.signal,
+    onProgress: ({ matches, done, capped }) => {
+      if (controller.signal.aborted || store.doc !== doc) return;
+      searchMatches = matches;
+      searchCapped = capped;
+      searchInProgress = !done;
+
+      if (matches.length === 0) {
+        activeSearchIndex = -1;
+        findBar.setMatchStatus(0, 0, clean, { searching: !done, capped });
+        if (done) viewer.setSearchMatches([], -1, false);
+        return;
+      }
+
+      if (!jumpedToFirst) {
+        jumpedToFirst = true;
+        activeSearchIndex = 0;
+        findBar.setMatchStatus(activeSearchIndex, matches.length, clean, { searching: !done, capped });
+        viewer.setSearchMatches(matches, activeSearchIndex, true);
+      } else {
+        if (activeSearchIndex < 0 || activeSearchIndex >= matches.length) activeSearchIndex = 0;
+        findBar.setMatchStatus(activeSearchIndex, matches.length, clean, { searching: !done, capped });
+        viewer.setSearchMatches(matches, activeSearchIndex, false);
+      }
+    },
+  });
 }
 
 function stepDocumentSearch(delta: 1 | -1): void {
   if (searchMatches.length === 0) return;
   activeSearchIndex = (activeSearchIndex + delta + searchMatches.length) % searchMatches.length;
-  findBar.setMatchStatus(activeSearchIndex, searchMatches.length, findBar.query);
+  findBar.setMatchStatus(activeSearchIndex, searchMatches.length, findBar.query, {
+    searching: searchInProgress,
+    capped: searchCapped,
+  });
   viewer.setSearchMatches(searchMatches, activeSearchIndex, true);
 }
 
@@ -203,9 +236,12 @@ const findBar = new FindBar({
   onQueryChange: (q) => void runDocumentSearch(q),
   onStep: (delta) => stepDocumentSearch(delta),
   onClose: () => {
-    searchToken++;
+    searchAbort?.abort();
+    searchAbort = null;
     searchMatches = [];
     activeSearchIndex = -1;
+    searchCapped = false;
+    searchInProgress = false;
     viewer.setSearchMatches([], -1, false);
   },
 });

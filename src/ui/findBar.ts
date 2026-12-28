@@ -55,10 +55,11 @@ export class FindBar {
         this.callbacks.onQueryChange('');
         return;
       }
+      const delay = val.trim().length <= 1 ? 220 : 120;
       this.debounceTimer = window.setTimeout(() => {
         this.debounceTimer = null;
         this.callbacks.onQueryChange(this.input.value);
-      }, 90);
+      }, delay);
     });
 
     this.input.addEventListener('keydown', (e) => {
@@ -110,16 +111,23 @@ export class FindBar {
     this.callbacks.onClose();
   }
 
-  setMatchStatus(activeIndex: number, total: number, query: string): void {
+  setMatchStatus(
+    activeIndex: number,
+    total: number,
+    query: string,
+    opts: { searching?: boolean; capped?: boolean } = {}
+  ): void {
     const hasQuery = Boolean(query.trim());
+    const { searching = false, capped = false } = opts;
     if (!hasQuery) {
       this.countEl.textContent = '';
       this.countEl.classList.remove('is-empty');
     } else if (total === 0) {
-      this.countEl.textContent = '0 / 0';
-      this.countEl.classList.add('is-empty');
+      this.countEl.textContent = searching ? '…' : '0 / 0';
+      this.countEl.classList.toggle('is-empty', !searching);
     } else {
-      this.countEl.textContent = `${activeIndex + 1} / ${total}`;
+      const suffix = capped ? '+' : searching ? '…' : '';
+      this.countEl.textContent = `${activeIndex + 1} / ${total}${suffix}`;
       this.countEl.classList.remove('is-empty');
     }
     this.prevBtn.disabled = total === 0;

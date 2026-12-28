@@ -1,6 +1,6 @@
 import { store, uid } from '../state';
 import { extractDetectedFields, extractFormFields, getPageSize, renderPageToCanvas } from '../pdf/renderer';
-import type { SearchMatch } from '../pdf/search';
+import { resolvePageMatchRects, type SearchMatch } from '../pdf/search';
 import type { DetectedField, FormFieldInfo, OverlayItem, PageSpec, TextOverlay } from '../types';
 import { iconSvg } from '../icons';
 
@@ -35,8 +35,9 @@ export class DocumentViewer {
   private scrollRenderTimer: number | null = null;
   private zoomRenderTimer: number | null = null;
   private lastScrollRenderAt = 0;
-  private searchMatches: SearchMatch[] = [];
+  private searchMatchesByPage = new Map<string, Array<{ matchIdx: number; match: SearchMatch }>>();
   private activeSearchIndex = -1;
+  private searchRenderToken = 0;
   private pendingZoomAnchor: {
     startClientX: number;
     startClientY: number;
@@ -116,6 +117,9 @@ export class DocumentViewer {
       for (const h of onScreen) void this.ensureFormsLoaded(h);
       for (const h of buffered) void this.ensureRendered(h);
     });
+    if (this.searchMatchesByPage.size > 0) {
+      this.renderVisibleSearchHighlights();
+    }
   }
 
   getFirstPageCanvas(): HTMLCanvasElement | null {
@@ -483,7 +487,9 @@ export class DocumentViewer {
     }
 
     this.syncCursorClass();
-    this.renderSearchHighlights();
+    if (this.searchMatchesByPage.size > 0) {
+      this.renderVisibleSearchHighlights();
+    }
 
     // Paint ALL currently on-screen pages first with exclusive worker access, then forms + 1.5x viewport pre-render buffer
     const margin = this.getPreRenderMargin();
@@ -632,57 +638,105 @@ export class DocumentViewer {
   }
 
   setSearchMatches(matches: SearchMatch[], activeIndex: number, scrollToActive = true): void {
-    this.searchMatches = matches;
+    const token = ++this.searchRenderToken;
+    const prevHadMatches = this.searchMatchesByPage.size > 0;
     this.activeSearchIndex = matches.length > 0 ? Math.max(0, Math.min(matches.length - 1, activeIndex)) : -1;
-    this.renderSearchHighlights();
+
+    this.searchMatchesByPage.clear();
+    matches.forEach((match, matchIdx) => {
+      const list = this.searchMatchesByPage.get(match.pageId);
+      if (list) list.push({ matchIdx, match });
+      else this.searchMatchesByPage.set(match.pageId, [{ matchIdx, match }]);
+    });
+
+    // Clear highlights on any pages that no longer have matches (fast O(pages with rendered children) clear)
+    if (matches.length === 0) {
+      if (prevHadMatches) {
+        for (const host of this.hosts.values()) {
+          if (host.searchLayer.childElementCount > 0) host.searchLayer.innerHTML = '';
+        }
+      }
+      return;
+    }
+
     if (scrollToActive && this.activeSearchIndex >= 0) {
       const active = matches[this.activeSearchIndex];
       const host = this.hosts.get(active.pageId);
-      if (host && active.rects.length > 0) {
-        const firstRect = active.rects[0];
-        const targetY =
-          host.wrapper.offsetTop +
-          firstRect.y * host.wrapper.offsetHeight -
-          Math.max(80, this.el.clientHeight * 0.34);
-        this.el.scrollTop = Math.max(0, targetY);
-        if (this.el.scrollWidth > this.el.clientWidth + 2) {
-          const targetX =
-            host.wrapper.offsetLeft +
-            firstRect.x * host.wrapper.offsetWidth -
-            this.el.clientWidth * 0.25;
-          this.el.scrollLeft = Math.max(0, targetX);
-        }
-        store.setCurrentPage(active.pageIndex);
-        this.renderVisiblePages();
+      const doc = store.doc;
+      if (host && doc) {
+        const pageEntries = this.searchMatchesByPage.get(active.pageId) ?? [];
+        void resolvePageMatchRects(
+          doc,
+          host.pageSpec,
+          pageEntries.map((e) => e.match)
+        ).then((rectGroups) => {
+          if (token !== this.searchRenderToken || store.doc !== doc) return;
+          this.paintPageSearchHighlights(host, pageEntries, rectGroups);
+          const activeLocalIdx = pageEntries.findIndex((e) => e.matchIdx === this.activeSearchIndex);
+          const activeRect = rectGroups[activeLocalIdx]?.[0];
+          const targetY =
+            host.wrapper.offsetTop +
+            (activeRect ? activeRect.y * host.wrapper.offsetHeight : 0) -
+            Math.max(80, this.el.clientHeight * 0.34);
+          this.el.scrollTop = Math.max(0, targetY);
+          if (activeRect && this.el.scrollWidth > this.el.clientWidth + 2) {
+            const targetX =
+              host.wrapper.offsetLeft + activeRect.x * host.wrapper.offsetWidth - this.el.clientWidth * 0.25;
+            this.el.scrollLeft = Math.max(0, targetX);
+          }
+          store.setCurrentPage(active.pageIndex);
+          this.renderVisiblePages();
+        });
+        return;
       }
+    }
+
+    this.renderVisibleSearchHighlights();
+  }
+
+  private renderVisibleSearchHighlights(): void {
+    const doc = store.doc;
+    if (!doc) return;
+    const token = this.searchRenderToken;
+    const margin = Math.max(400, this.el.clientHeight * 0.75);
+
+    for (const [pageId, host] of this.hosts) {
+      const pageEntries = this.searchMatchesByPage.get(pageId);
+      if (!pageEntries || !this.isNearViewport(host, margin)) {
+        if (host.searchLayer.childElementCount > 0) host.searchLayer.innerHTML = '';
+        continue;
+      }
+      void resolvePageMatchRects(
+        doc,
+        host.pageSpec,
+        pageEntries.map((e) => e.match)
+      ).then((rectGroups) => {
+        if (token !== this.searchRenderToken || store.doc !== doc) return;
+        this.paintPageSearchHighlights(host, pageEntries, rectGroups);
+      });
     }
   }
 
-  private renderSearchHighlights(): void {
-    const byPage = new Map<string, Array<{ matchIdx: number; rects: SearchMatch['rects'] }>>();
-    this.searchMatches.forEach((m, idx) => {
-      const list = byPage.get(m.pageId);
-      if (list) list.push({ matchIdx: idx, rects: m.rects });
-      else byPage.set(m.pageId, [{ matchIdx: idx, rects: m.rects }]);
-    });
-
-    for (const [pageId, host] of this.hosts) {
-      host.searchLayer.innerHTML = '';
-      const pageMatches = byPage.get(pageId);
-      if (!pageMatches) continue;
-      for (const pm of pageMatches) {
-        const isActive = pm.matchIdx === this.activeSearchIndex;
-        for (const r of pm.rects) {
-          const mark = document.createElement('div');
-          mark.className = `search-highlight${isActive ? ' is-active' : ''}`;
-          mark.style.left = `${r.x * 100}%`;
-          mark.style.top = `${r.y * 100}%`;
-          mark.style.width = `${r.w * 100}%`;
-          mark.style.height = `${r.h * 100}%`;
-          host.searchLayer.appendChild(mark);
-        }
+  private paintPageSearchHighlights(
+    host: PageHost,
+    pageEntries: Array<{ matchIdx: number; match: SearchMatch }>,
+    rectGroups: Array<Array<{ x: number; y: number; w: number; h: number }>>
+  ): void {
+    const frag = document.createDocumentFragment();
+    for (let i = 0; i < pageEntries.length; i++) {
+      const isActive = pageEntries[i].matchIdx === this.activeSearchIndex;
+      const rects = rectGroups[i] ?? [];
+      for (const r of rects) {
+        const mark = document.createElement('div');
+        mark.className = `search-highlight${isActive ? ' is-active' : ''}`;
+        mark.style.left = `${r.x * 100}%`;
+        mark.style.top = `${r.y * 100}%`;
+        mark.style.width = `${r.w * 100}%`;
+        mark.style.height = `${r.h * 100}%`;
+        frag.appendChild(mark);
       }
     }
+    host.searchLayer.replaceChildren(frag);
   }
 
   private async ensureCanvasRendered(host: PageHost, force = false): Promise<void> {
