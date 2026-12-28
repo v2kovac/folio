@@ -19,7 +19,8 @@ function findChrome() {
   for (const p of candidates) {
     if (fs.existsSync(p)) return p;
   }
-  throw new Error('No Chrome/Chromium executable found. Set CHROME_PATH.');
+  // Fall back to Playwright's bundled Chromium (e.g. inside mcr.microsoft.com/playwright container)
+  return undefined;
 }
 
 async function waitForServer(url, timeoutMs = 8000) {
@@ -747,7 +748,8 @@ try {
     await tab2.close();
   });
 
-  await step('Transition from previous IndexedDB schema (v1 held open in old tab + multi-doc + v2)', async () => {
+  await Promise.all([
+    step('Transition from previous IndexedDB schema (v1 held open in old tab + multi-doc + v2)', async () => {
     // Build a tiny real PDF with one AcroForm field to seed into an older folio-db
     const legacyPdf = await PDFDocument.create();
     const lp = legacyPdf.addPage([612, 792]);
@@ -865,9 +867,8 @@ try {
     await v2App.waitForSelector('.recent-card', { timeout: 5000 });
     assert.equal(await v2App.locator('.recent-name').first().textContent(), 'Existing V2 Doc');
     await v2Ctx.close();
-  });
-
-  await step('PDF link annotations (TOC GoTo, named dest Y-offset, external URI, unsafe scheme filter, rotated link)', async () => {
+    }),
+    step('PDF link annotations (TOC GoTo, named dest Y-offset, external URI, unsafe scheme filter, rotated link)', async () => {
     const linkPdf = await PDFDocument.create();
     const font = await linkPdf.embedFont(StandardFonts.Helvetica);
     const p1 = linkPdf.addPage([612, 792]);
@@ -1004,9 +1005,8 @@ try {
     assert.equal(activeAfterRotClick, true, 'Clicking a rotated internal link must still jump to Page 3');
 
     await linkCtx.close();
-  });
-
-  await step('Mobile viewport (390x844, ~62% zoom): detected inputs stay inside bounds & never overflow underline', async () => {
+    }),
+    step('Mobile viewport (390x844, ~62% zoom): detected inputs stay inside bounds & never overflow underline', async () => {
     const mobCtx = await browser.newContext({
       viewport: { width: 390, height: 844 },
       hasTouch: true,
@@ -1054,7 +1054,8 @@ try {
     });
     assert.deepEqual(overflows, [], `Detected inputs overflowed their box at mobile zoom: ${JSON.stringify(overflows)}`);
     await mobCtx.close();
-  });
+    }),
+  ]);
 
   await step('Performance regression suite: 1,000-page dense book on 4x-throttled mobile (open, scroll, zoom, search typing, zero black-flash)', async () => {
     // Generate a 1,000-page dense serif PDF cleanly in ~100ms
