@@ -64,10 +64,18 @@ function textCoverage(box: Box, runs: TextRun[], ignoreUnderscores = false): num
   return covered / area;
 }
 
-function textHorizontalCoverage(x1: number, x2: number, yTop: number, yBot: number, runs: TextRun[]): number {
+function textHorizontalCoverage(
+  x1: number,
+  x2: number,
+  yTop: number,
+  yBot: number,
+  runs: TextRun[],
+  excludeRun?: TextRun
+): number {
   const span = Math.max(1, x2 - x1);
   let covered = 0;
   for (const r of runs) {
+    if (r === excludeRun) continue;
     if (/^[_\.\-─\s]+$/.test(r.str)) continue;
     const ry1 = r.y;
     const ry2 = r.y + r.h;
@@ -359,6 +367,8 @@ export async function detectFillableFields(
       if (bw < 28) continue;
       const bh = Math.max(18, run.fontSize * 1.55);
       const by = run.y + run.h - bh + 2;
+      // Skip if non-underscore text is already stamped over this blank
+      if (textHorizontalCoverage(bx, bx + bw, by, by + bh, runs, run) >= 0.18) continue;
       tryAdd('text', { x: bx, y: by, w: bw, h: bh }, Math.min(14, Math.max(10, run.fontSize)));
     }
   }

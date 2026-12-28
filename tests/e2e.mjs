@@ -143,19 +143,32 @@ try {
     await page.selectOption('.pdf-form-select[data-field-name="role"]', 'Founder');
     await page.locator('.pdf-form-checkbox[data-field-name="check_palette"]').check();
 
-    // Scroll to page 2 and type into an auto-detected blank line
+    // Scroll to page 2 and type into an auto-detected blank line + click auto-detected checkbox
     const page2 = page.locator('.pdf-page').nth(1);
     await page2.scrollIntoViewIfNeeded();
     await page2.locator('.detected-input').first().waitFor({ state: 'visible' });
+    assert.equal(await page2.locator('.detected-input').count(), 4, 'Page 2 must detect all 4 text/textarea blanks including inline underscore runs');
+    assert.equal(await page2.locator('.detected-checkbox').count(), 2, 'Page 2 must detect both checkboxes');
     await page2.locator('.detected-input').first().fill('Vlad Kovac');
-    await page2.locator('.detected-checkbox').first().click();
+    const detCb = page2.locator('.detected-checkbox').first();
+    await detCb.click();
+    assert.equal(await detCb.getAttribute('aria-pressed'), 'true', 'Auto-detected checkbox must visibly toggle to checked on click');
+    assert.equal(await detCb.locator('svg').count(), 1, 'Auto-detected checkbox must render checkmark SVG immediately');
+    assert.equal(await page.locator('[data-undo]').isDisabled(), false, 'Undo must be enabled after editing auto-detected fields');
+
+    // Verify no duplicate category headers in the command palette
+    await openPalette();
+    const groups = await page.locator('.palette-group').allInnerTexts();
+    assert.equal(new Set(groups).size, groups.length, `Duplicate palette group headers found: ${groups.join(', ')}`);
+    await page.keyboard.press('Escape');
 
     // Return to top of page 1
     await page.evaluate(() => {
       const sc = document.querySelector('.viewer-scroll');
       if (sc) sc.scrollTop = 0;
     });
-    await page.waitForTimeout(100);
+    await page.waitForTimeout(150);
+    assert.equal(await page.locator('.thumb-card').first().evaluate((el) => el.classList.contains('is-active')), true, 'Page 1 must be active when viewing Page 1');
   });
 
   await step('Run all editing tools via palette (Text, Date, Check, Sign, Highlight, Whiteout, Draw)', async () => {
@@ -163,12 +176,23 @@ try {
     const box = await p1.boundingBox();
     assert.ok(box);
 
-    // Text tool
+    // Text tool — also verify clicking Bold in floating pill while actively typing works on the first click!
     await runCommand('Add Text', 'Add Text');
     await page.mouse.click(box.x + box.width * 0.2, box.y + box.height * 0.14);
     await page.keyboard.type('Approved Note');
+    await p1.locator('.overlay-item.is-text .pill-btn[title="Toggle bold"]').click();
+    assert.equal(
+      await p1.locator('.overlay-item.is-text .overlay-text-edit').evaluate((el) => el.style.fontWeight),
+      'bold',
+      'Clicking Bold in floating pill while typing must apply on the very first click'
+    );
     await page.mouse.click(box.x + 10, box.y + 10);
     assert.equal(await p1.locator('.overlay-item.is-text').count(), 1);
+    assert.equal(
+      await page.locator('.thumb-card').first().locator('.thumb-badge').textContent(),
+      '1',
+      'Sidebar thumbnail edit badge must update live as overlays are added'
+    );
 
     // Date tool
     await runCommand('Stamp Today', 'Stamp Today’s Date');
@@ -193,13 +217,15 @@ try {
     await page.mouse.click(box.x + box.width * 0.3, box.y + 240);
     await p1.locator('.overlay-item.is-signature').waitFor({ state: 'visible' });
 
-    // Highlight drag
+    // Highlight drag — verify selection pill stays crisp at opacity 1 (not dimmed to 0.36)
     await runCommand('Highlight', 'Highlight');
     await page.mouse.move(box.x + box.width * 0.12, box.y + 80);
     await page.mouse.down();
     await page.mouse.move(box.x + box.width * 0.45, box.y + 105);
     await page.mouse.up();
     assert.equal(await p1.locator('.overlay-item.is-highlight').count(), 1);
+    const hlOpacity = await p1.locator('.overlay-item.is-highlight').evaluate((el) => getComputedStyle(el).opacity);
+    assert.equal(hlOpacity, '1', 'Highlight overlay wrapper/pill must stay opacity 1 while fill is translucent');
 
     // Whiteout drag
     await runCommand('Whiteout', 'Whiteout / Cover');

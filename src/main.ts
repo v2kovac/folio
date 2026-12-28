@@ -719,9 +719,11 @@ window.addEventListener('keydown', (e) => {
 
   if (meta && e.key.toLowerCase() === 'k') {
     e.preventDefault();
-    palette.toggle();
+    if (!signatureModal.isOpen) palette.toggle();
     return;
   }
+
+  if (palette.isOpen || signatureModal.isOpen) return;
 
   if (meta && e.key.toLowerCase() === 'o') {
     e.preventDefault();

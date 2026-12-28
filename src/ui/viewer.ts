@@ -26,10 +26,12 @@ export class DocumentViewer {
   el: HTMLDivElement;
   private stack: HTMLDivElement;
   private hosts = new Map<string, PageHost>();
+  private visiblePixels = new Map<string, number>();
   private observer: IntersectionObserver;
   private onNeedSignature: () => void;
   private rebuildToken = 0;
   private suppressObserverUntil = 0;
+  private resyncTimer: number | null = null;
 
   constructor(onNeedSignature: () => void) {
     this.onNeedSignature = onNeedSignature;
@@ -50,8 +52,6 @@ export class DocumentViewer {
 
     this.observer = new IntersectionObserver(
       (entries) => {
-        let bestIdx = -1;
-        let bestRatio = 0;
         for (const entry of entries) {
           const pageId = (entry.target as HTMLElement).dataset.pageId;
           if (!pageId) continue;
@@ -59,19 +59,45 @@ export class DocumentViewer {
           if (!host) continue;
           if (entry.isIntersecting) {
             void this.ensureRendered(host);
-            if (entry.intersectionRatio > bestRatio) {
-              bestRatio = entry.intersectionRatio;
-              const idx = store.doc?.pages.findIndex((p) => p.id === pageId) ?? -1;
-              if (idx >= 0) bestIdx = idx;
-            }
+            this.visiblePixels.set(pageId, entry.intersectionRect.height);
+          } else {
+            this.visiblePixels.set(pageId, 0);
           }
         }
-        if (bestIdx >= 0 && Date.now() >= this.suppressObserverUntil) {
-          store.setCurrentPage(bestIdx);
+        if (Date.now() < this.suppressObserverUntil || !store.doc) {
+          this.scheduleVisiblePageSync();
+          return;
         }
+        this.syncBestVisiblePage();
       },
-      { root: this.el, rootMargin: '400px 0px', threshold: [0, 0.25, 0.5, 0.75] }
+      { root: this.el, rootMargin: '200px 0px', threshold: [0, 0.1, 0.25, 0.5, 0.75, 1] }
     );
+  }
+
+  private scheduleVisiblePageSync(): void {
+    const remaining = this.suppressObserverUntil - Date.now();
+    if (remaining <= 0) return;
+    if (this.resyncTimer !== null) window.clearTimeout(this.resyncTimer);
+    this.resyncTimer = window.setTimeout(() => {
+      this.resyncTimer = null;
+      this.syncBestVisiblePage();
+    }, remaining + 20);
+  }
+
+  private syncBestVisiblePage(): void {
+    if (!store.doc) return;
+    let bestIdx = -1;
+    let bestPx = 0;
+    store.doc.pages.forEach((p, idx) => {
+      const px = this.visiblePixels.get(p.id) ?? 0;
+      if (px > bestPx) {
+        bestPx = px;
+        bestIdx = idx;
+      }
+    });
+    if (bestIdx >= 0) {
+      store.setCurrentPage(bestIdx);
+    }
   }
 
   getFitWidthScale(): number {
@@ -237,9 +263,14 @@ export class DocumentViewer {
       store.zoom = Math.round(fit * 100) / 100;
     }
 
-    this.suppressObserverUntil = Date.now() + 250;
+    if (preservePage) {
+      this.suppressObserverUntil = Date.now() + 250;
+    } else {
+      this.suppressObserverUntil = 0;
+    }
     this.observer.disconnect();
     this.hosts.clear();
+    this.visiblePixels.clear();
     this.stack.innerHTML = '';
 
     for (let i = 0; i < sizes.length; i++) {
@@ -420,9 +451,13 @@ export class DocumentViewer {
     const doc = store.doc;
     if (!doc) return;
 
-    // Don't rebuild while typing inside a detected field on this page
+    // Don't rebuild while actively typing inside an input/textarea on this page (but DO rebuild for checkbox clicks!)
     const active = document.activeElement as HTMLElement | null;
-    if (active && host.detectedLayer.contains(active)) {
+    if (
+      active &&
+      host.detectedLayer.contains(active) &&
+      (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA')
+    ) {
       return;
     }
 
@@ -945,8 +980,11 @@ export class DocumentViewer {
       if (ov.type === 'whiteout') {
         el.style.background = ov.color;
       } else if (ov.type === 'highlight') {
-        el.style.background = ov.color;
-        el.style.opacity = String(ov.opacity);
+        const fill = document.createElement('div');
+        fill.className = 'overlay-highlight-fill';
+        fill.style.background = ov.color;
+        fill.style.opacity = String(ov.opacity);
+        el.appendChild(fill);
       } else if (ov.type === 'signature') {
         const img = document.createElement('img');
         img.src = ov.dataUrl;
@@ -1124,7 +1162,19 @@ export class DocumentViewer {
   private buildSelectionPill(ov: OverlayItem, hostEl: HTMLElement): HTMLDivElement {
     const pill = document.createElement('div');
     pill.className = `overlay-pill${ov.y < 0.09 ? ' is-below' : ''}`;
-    pill.addEventListener('pointerdown', (e) => e.stopPropagation());
+    pill.addEventListener('pointerdown', (e) => {
+      e.stopPropagation();
+      e.preventDefault();
+    });
+
+    const commitEditingText = () => {
+      const ed = hostEl.querySelector<HTMLElement>('.overlay-text-edit');
+      if (ed && ed.isContentEditable) {
+        ed.contentEditable = 'false';
+        ed.classList.remove('is-editing');
+        ed.blur();
+      }
+    };
 
     if (ov.type === 'text') {
       const edit = document.createElement('button');
@@ -1140,15 +1190,18 @@ export class DocumentViewer {
           ed.focus();
         }
       });
-      const dec = this.pillBtn('A-', 'Smaller font', () =>
-        store.updateOverlay(ov.id, { fontSize: Math.max(8, ov.fontSize - 2) }, true)
-      );
-      const inc = this.pillBtn('A+', 'Larger font', () =>
-        store.updateOverlay(ov.id, { fontSize: Math.min(48, ov.fontSize + 2) }, true)
-      );
-      const bold = this.pillBtn('B', 'Toggle bold', () =>
-        store.updateOverlay(ov.id, { fontWeight: ov.fontWeight === 'bold' ? 'normal' : 'bold' }, true)
-      );
+      const dec = this.pillBtn('A-', 'Smaller font', () => {
+        commitEditingText();
+        store.updateOverlay(ov.id, { fontSize: Math.max(8, ov.fontSize - 2) }, true);
+      });
+      const inc = this.pillBtn('A+', 'Larger font', () => {
+        commitEditingText();
+        store.updateOverlay(ov.id, { fontSize: Math.min(48, ov.fontSize + 2) }, true);
+      });
+      const bold = this.pillBtn('B', 'Toggle bold', () => {
+        commitEditingText();
+        store.updateOverlay(ov.id, { fontWeight: ov.fontWeight === 'bold' ? 'normal' : 'bold' }, true);
+      });
       if (ov.fontWeight === 'bold') bold.classList.add('is-active');
       pill.append(edit, dec, inc, bold);
 
@@ -1157,7 +1210,10 @@ export class DocumentViewer {
         dot.type = 'button';
         dot.className = `pill-dot${ov.color === c ? ' is-active' : ''}`;
         dot.style.background = c;
-        dot.addEventListener('click', () => store.updateOverlay(ov.id, { color: c }, true));
+        dot.addEventListener('click', () => {
+          commitEditingText();
+          store.updateOverlay(ov.id, { color: c }, true);
+        });
         pill.appendChild(dot);
       }
     } else if (ov.type === 'highlight') {
@@ -1187,14 +1243,20 @@ export class DocumentViewer {
     dup.className = 'pill-btn';
     dup.title = 'Duplicate';
     dup.innerHTML = iconSvg('copy', 13);
-    dup.addEventListener('click', () => store.duplicateSelectedOverlay());
+    dup.addEventListener('click', () => {
+      commitEditingText();
+      store.duplicateSelectedOverlay();
+    });
 
     const del = document.createElement('button');
     del.type = 'button';
     del.className = 'pill-btn is-danger';
     del.title = 'Delete';
     del.innerHTML = iconSvg('trash', 13);
-    del.addEventListener('click', () => store.deleteOverlay(ov.id));
+    del.addEventListener('click', () => {
+      commitEditingText();
+      store.deleteOverlay(ov.id);
+    });
 
     pill.append(dup, del);
     return pill;

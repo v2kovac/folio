@@ -122,6 +122,10 @@ export class SignatureModal {
     this.backdrop.style.bottom = 'auto';
   }
 
+  get isOpen(): boolean {
+    return !this.backdrop.hidden;
+  }
+
   open(onSelect: (dataUrl: string) => void): void {
     this.onSelect = onSelect;
     this.backdrop.hidden = false;
@@ -229,6 +233,12 @@ export class SignatureModal {
     this.canvas.addEventListener('pointercancel', endDraw);
 
     this.typeInput.addEventListener('input', () => this.renderTypedCanvas());
+    this.typeInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        void this.applyCurrent();
+      }
+    });
 
     this.uploadInput.addEventListener('change', async () => {
       const file = this.uploadInput.files?.[0];

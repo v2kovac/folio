@@ -93,6 +93,10 @@ button {
   cursor: pointer;
 }
 
+button:focus:not(:focus-visible) {
+  outline: none;
+}
+
 #app {
   display: flex;
   flex-direction: column;
@@ -970,6 +974,13 @@ button {
   min-height: 18px;
 }
 
+.overlay-highlight-fill {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+}
+
 .overlay-text-edit {
   position: relative;
   width: 100%;
@@ -1582,7 +1593,7 @@ button {
   box-shadow: var(--shadow-md);
   opacity: 0;
   transition: opacity 0.15s, transform 0.15s;
-  z-index: 70;
+  z-index: 45;
   pointer-events: none;
 }
 

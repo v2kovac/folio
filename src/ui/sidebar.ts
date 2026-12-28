@@ -50,6 +50,7 @@ export class PageSidebar {
       card.className = `thumb-card${index === store.currentPageIndex ? ' is-active' : ''}`;
       card.draggable = true;
       card.dataset.index = String(index);
+      card.dataset.pageId = page.id;
 
       const overlayCount = doc.overlays.filter((o) => o.pageId === page.id).length;
 
@@ -126,10 +127,28 @@ export class PageSidebar {
   }
 
   syncActive(): void {
-    this.el.classList.toggle('is-collapsed', !store.sidebarOpen || !store.doc);
+    const doc = store.doc;
+    this.el.classList.toggle('is-collapsed', !store.sidebarOpen || !doc);
     this.listEl.querySelectorAll<HTMLElement>('.thumb-card').forEach((card) => {
       const idx = Number(card.dataset.index);
       card.classList.toggle('is-active', idx === store.currentPageIndex);
+      if (!doc) return;
+      const pageId = card.dataset.pageId;
+      if (!pageId) return;
+      const count = doc.overlays.filter((o) => o.pageId === pageId).length;
+      const wrap = card.querySelector<HTMLElement>('.thumb-canvas-wrap');
+      if (!wrap) return;
+      let badge = wrap.querySelector<HTMLElement>('.thumb-badge');
+      if (count > 0) {
+        if (!badge) {
+          badge = document.createElement('span');
+          badge.className = 'thumb-badge';
+          wrap.appendChild(badge);
+        }
+        badge.textContent = String(count);
+      } else if (badge) {
+        badge.remove();
+      }
     });
   }
 }

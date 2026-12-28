@@ -36,17 +36,6 @@ export function buildCommands(actions: CommandActions): CommandItem[] {
       run: () => actions.openFilePicker(),
     },
     {
-      id: 'file.paste',
-      title: 'Paste Image or Text onto Page',
-      subtitle: 'Paste a screenshot, image, or text from your clipboard',
-      category: 'Edit',
-      keywords: ['paste', 'clipboard', 'image', 'screenshot', 'text'],
-      shortcut: '⌘V',
-      icon: 'clipboard-paste',
-      when: hasDoc,
-      run: () => actions.pasteFromClipboard(),
-    },
-    {
       id: 'file.sample',
       title: 'Open Sample Interactive Form',
       subtitle: 'Try form filling, signing, and annotations',
@@ -228,6 +217,17 @@ export function buildCommands(actions: CommandActions): CommandItem[] {
     },
 
     // Edit
+    {
+      id: 'edit.paste',
+      title: 'Paste Image or Text onto Page',
+      subtitle: 'Paste a screenshot, image, or text from your clipboard',
+      category: 'Edit',
+      keywords: ['paste', 'clipboard', 'image', 'screenshot', 'text'],
+      shortcut: '⌘V',
+      icon: 'clipboard-paste',
+      when: hasDoc,
+      run: () => actions.pasteFromClipboard(),
+    },
     {
       id: 'edit.undo',
       title: 'Undo',

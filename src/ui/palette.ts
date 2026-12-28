@@ -37,9 +37,13 @@ export class CommandPalette {
   private getCommands: () => CommandItem[];
   private filtered: CommandItem[] = [];
   private activeIndex = 0;
-  private isOpen = false;
+  private _isOpen = false;
   private hasHover = window.matchMedia('(hover: hover)').matches;
   private onViewportChange: () => void;
+
+  get isOpen(): boolean {
+    return this._isOpen;
+  }
 
   constructor(getCommands: () => CommandItem[]) {
     this.getCommands = getCommands;
@@ -149,11 +153,25 @@ export class CommandPalette {
     window.addEventListener(
       'keydown',
       (e) => {
-        if (!this.isOpen) return;
+        if (!this._isOpen) return;
         if (e.key === 'Escape') {
           e.preventDefault();
           e.stopPropagation();
           this.close();
+        } else if (document.activeElement !== this.input) {
+          if (e.key === 'ArrowDown' && this.filtered.length > 0) {
+            e.preventDefault();
+            this.activeIndex = (this.activeIndex + 1) % this.filtered.length;
+            this.syncActiveRow();
+          } else if (e.key === 'ArrowUp' && this.filtered.length > 0) {
+            e.preventDefault();
+            this.activeIndex = (this.activeIndex - 1 + this.filtered.length) % this.filtered.length;
+            this.syncActiveRow();
+          } else if (e.key === 'Enter') {
+            e.preventDefault();
+            const cmd = this.filtered[this.activeIndex];
+            if (cmd) this.execute(cmd);
+          }
         }
       },
       true
@@ -163,7 +181,7 @@ export class CommandPalette {
   }
 
   private syncVisualViewport(): void {
-    if (!this.isOpen) return;
+    if (!this._isOpen) return;
     const vv = window.visualViewport;
     if (!vv) return;
     this.backdrop.style.top = `${vv.offsetTop}px`;
@@ -178,7 +196,7 @@ export class CommandPalette {
   }
 
   open(): void {
-    this.isOpen = true;
+    this._isOpen = true;
     this.backdrop.hidden = false;
     this.input.value = '';
     this.activeIndex = 0;
@@ -192,8 +210,8 @@ export class CommandPalette {
   }
 
   close(): void {
-    if (!this.isOpen) return;
-    this.isOpen = false;
+    if (!this._isOpen) return;
+    this._isOpen = false;
     this.input.blur();
     this.backdrop.hidden = true;
     this.backdrop.style.top = '';

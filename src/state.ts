@@ -145,10 +145,11 @@ class AppStore {
     }
     this.doc.updatedAt = Date.now();
     this.scheduleSave();
+    this.emit('ui');
   }
 
   async openDocumentRecord(doc: DocRecord, saveImmediately = true): Promise<void> {
-    this.flushSave();
+    await this.flushSave();
     this.doc = doc;
     this.undoStack = [];
     this.redoStack = [];
