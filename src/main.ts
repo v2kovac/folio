@@ -757,6 +757,8 @@ const palette = new CommandPalette(() => buildCommands(commandActions), {
   onSearchInDoc: (query) => {
     if (store.doc) findBar.open(query);
   },
+  getPageCount: () => store.doc?.pages.length ?? 0,
+  onJumpToPage: (index) => viewer.scrollToPage(index),
 });
 
 // Wire header controls

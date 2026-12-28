@@ -85,17 +85,22 @@ export class DocumentViewer {
     this.bindStackInteractions();
     this.bindTouchZoom();
 
+    let lastScrollY = 0;
     this.el.addEventListener(
       'scroll',
       () => {
         if (this.scrollRaf === null) {
           this.scrollRaf = requestAnimationFrame(() => {
             this.scrollRaf = null;
+            const curY = this.el.scrollTop;
+            const velocity = Math.abs(curY - lastScrollY);
+            lastScrollY = curY;
             this.syncWindow();
             this.syncActivePageFromScroll();
-            // Render visible canvases DURING scrolling (leading throttle) without blocking on form detection
+            this.cancelOffscreenPendingRenders();
+            // Skip mid-flick renders while flying rapidly past dozens of pages; paint immediately once velocity slows
             const now = performance.now();
-            if (now - this.lastScrollRenderAt >= 80) {
+            if (velocity < 1400 && now - this.lastScrollRenderAt >= 80) {
               this.lastScrollRenderAt = now;
               this.renderVisiblePages(false);
             }
@@ -106,11 +111,27 @@ export class DocumentViewer {
           this.scrollRenderTimer = null;
           this.lastScrollRenderAt = performance.now();
           this.syncWindow();
+          this.cancelOffscreenPendingRenders();
           this.renderVisiblePages(true);
-        }, 120);
+        }, 100);
       },
       { passive: true }
     );
+  }
+
+  /** Cancel any queued pending renders that have already scrolled out of view so the current page renders first. */
+  private cancelOffscreenPendingRenders(): void {
+    for (const h of this.renderedHosts) {
+      if (h.pendingCanvas && !this.isNearViewport(h, 240)) {
+        cancelPageRender(h.pendingCanvas);
+        h.pendingCanvas.width = 0;
+        h.pendingCanvas.height = 0;
+        h.pendingCanvas.remove();
+        h.pendingCanvas = null;
+        h.pendingScale = 0;
+        if (!h.canvas) this.renderedHosts.delete(h);
+      }
+    }
   }
 
   /** Pause off-screen buffer rendering & form/text background work while user is actively typing in Find. */
@@ -660,6 +681,7 @@ export class DocumentViewer {
     const targetTop = Math.max(0, this.getPageTop(host.index) - 20);
     this.syncWindow(false, targetTop);
     this.el.scrollTop = targetTop;
+    this.cancelOffscreenPendingRenders();
     store.setCurrentPage(index);
     this.renderVisiblePages();
   }

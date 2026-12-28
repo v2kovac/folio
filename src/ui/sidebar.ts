@@ -3,19 +3,29 @@ import { hasSourceDoc } from '../storage';
 import { cancelPageRender, renderPageToCanvas } from '../pdf/renderer';
 import { iconSvg } from '../icons';
 
-const MAX_RENDERED_THUMBS = 36;
+// Fixed card layout: 152px canvas wrap + 5px gap + 15px label = 172px card + 12px gap = 184px slot
+const CARD_HEIGHT = 172;
+const CARD_GAP = 12;
+const SLOT_HEIGHT = CARD_HEIGHT + CARD_GAP;
+const BUFFER_CARDS = 4;
 
 export class PageSidebar {
   el: HTMLElement;
   private listEl: HTMLDivElement;
+  private windowEl: HTMLDivElement;
   private onJumpToPage: (index: number) => void;
   private onMergeClick: () => void;
   private dragFromIndex: number | null = null;
-  private thumbObserver: IntersectionObserver;
-  private renderedThumbCards = new Set<HTMLElement>();
+  private mountedCards = new Map<number, HTMLDivElement>();
+  private mountedStart = 0;
+  private mountedEnd = -1;
   private lastActiveIndex = -1;
-  private activeCardEl: HTMLElement | null = null;
-  private needsBuild = false;
+  private scrollRaf: number | null = null;
+  private renderTimer: number | null = null;
+  private renderToken = 0;
+  private thumbnailsEnabled = false;
+  private templateCard: HTMLDivElement | null = null;
+  private templateCanDelete = false;
 
   constructor(onJumpToPage: (index: number) => void, onMergeClick: () => void) {
     this.onJumpToPage = onJumpToPage;
@@ -28,7 +38,9 @@ export class PageSidebar {
         <span class="sidebar-title">Pages</span>
         <span class="sidebar-count" data-count></span>
       </div>
-      <div class="sidebar-list"></div>
+      <div class="sidebar-list">
+        <div class="sidebar-window"></div>
+      </div>
       <div class="sidebar-footer">
         <button type="button" class="btn-ghost btn-sm sidebar-merge-btn" data-merge>
           ${iconSvg('file-plus', 14)}
@@ -38,93 +50,239 @@ export class PageSidebar {
     `;
 
     this.listEl = this.el.querySelector('.sidebar-list')!;
+    this.windowEl = this.el.querySelector('.sidebar-window')!;
     this.el.querySelector('[data-merge]')!.addEventListener('click', () => this.onMergeClick());
     this.bindListEvents();
 
-    // Lazily create & render thumbnail canvases ONLY when visible, and evict distant ones to bound GPU RAM
-    this.thumbObserver = new IntersectionObserver(
-      (entries) => {
-        const doc = store.doc;
-        if (!doc) return;
-        for (const entry of entries) {
-          if (!entry.isIntersecting) continue;
-          const card = entry.target as HTMLElement;
-          if (card.dataset.rendered === '1') continue;
-          const idx = Number(card.dataset.index);
-          const page = doc.pages[idx];
-          if (!page) continue;
-          const wrap = card.querySelector<HTMLElement>('.thumb-canvas-wrap');
-          if (!hasSourceDoc(doc, page.docId) || !wrap) continue;
-
-          card.dataset.rendered = '1';
-          const canvas = document.createElement('canvas');
-          canvas.className = 'thumb-canvas is-pending';
-          this.renderedThumbCards.add(card);
-          void renderPageToCanvas(canvas, doc, page.docId, page.sourcePageIndex, page.rotation, 0.2, {
-            onAttach: () => {
-              if (card.dataset.rendered === '1' && card.isConnected) {
-                wrap.prepend(canvas);
-              }
-            },
-          })
-            .then((res) => {
-              if (card.dataset.rendered === '1' && card.isConnected && res.completed && canvas.width > 0) {
-                if (!canvas.isConnected) wrap.prepend(canvas);
-                canvas.classList.remove('is-pending');
-                card.classList.add('is-loaded');
-                this.evictOldThumbnails(idx);
-              } else {
-                canvas.width = 0;
-                canvas.height = 0;
-                canvas.remove();
-                card.dataset.rendered = '0';
-                this.renderedThumbCards.delete(card);
-              }
-            })
-            .catch(() => {
-              canvas.width = 0;
-              canvas.height = 0;
-              canvas.remove();
-              card.dataset.rendered = '0';
-              this.renderedThumbCards.delete(card);
-            });
+    this.listEl.addEventListener(
+      'scroll',
+      () => {
+        if (!store.sidebarOpen || !store.doc) return;
+        if (this.scrollRaf === null) {
+          this.scrollRaf = requestAnimationFrame(() => {
+            this.scrollRaf = null;
+            this.syncWindow(false);
+          });
         }
+        if (this.renderTimer !== null) window.clearTimeout(this.renderTimer);
+        this.renderTimer = window.setTimeout(() => {
+          this.renderTimer = null;
+          this.renderVisibleThumbnails();
+        }, 90);
       },
-      { root: this.listEl, rootMargin: '240px 0px' }
+      { passive: true }
     );
   }
 
-  private evictOldThumbnails(centerIdx: number): void {
-    if (this.renderedThumbCards.size <= MAX_RENDERED_THUMBS) return;
-    const byDist = Array.from(this.renderedThumbCards).sort(
-      (a, b) => Math.abs(Number(b.dataset.index) - centerIdx) - Math.abs(Number(a.dataset.index) - centerIdx)
-    );
-    while (this.renderedThumbCards.size > MAX_RENDERED_THUMBS && byDist.length > 0) {
-      const card = byDist.shift()!;
-      const c = card.querySelector<HTMLCanvasElement>('.thumb-canvas');
-      if (c) {
-        cancelPageRender(c);
-        c.width = 0;
-        c.height = 0;
-        c.remove();
-      }
-      card.dataset.rendered = '0';
-      card.classList.remove('is-loaded');
-      this.renderedThumbCards.delete(card);
+  private getTemplateCard(canDelete: boolean): HTMLDivElement {
+    if (this.templateCard && this.templateCanDelete === canDelete) {
+      return this.templateCard;
     }
+    this.templateCanDelete = canDelete;
+    const card = document.createElement('div');
+    card.className = 'thumb-card';
+    card.draggable = true;
+    const rotateSvg = iconSvg('rotate-cw', 12);
+    const deleteBtnHtml = canDelete
+      ? `<button type="button" class="thumb-action-btn is-danger" data-delete title="Delete page">${iconSvg('trash', 12)}</button>`
+      : '';
+    card.innerHTML = `
+      <div class="thumb-canvas-wrap">
+        <div class="thumb-actions">
+          <button type="button" class="thumb-action-btn" data-rotate title="Rotate 90° CW">${rotateSvg}</button>
+          ${deleteBtnHtml}
+        </div>
+      </div>
+      <div class="thumb-label"></div>
+    `;
+    this.templateCard = card;
+    return card;
   }
 
-  private clearRenderedThumbnails(): void {
-    for (const card of this.renderedThumbCards) {
-      const c = card.querySelector<HTMLCanvasElement>('.thumb-canvas');
-      if (c) {
-        cancelPageRender(c);
-        c.width = 0;
-        c.height = 0;
-        c.remove();
+  private releaseCard(card: HTMLDivElement): void {
+    const c = card.querySelector<HTMLCanvasElement>('.thumb-canvas');
+    if (c) {
+      cancelPageRender(c);
+      c.width = 0;
+      c.height = 0;
+      c.remove();
+    }
+    card.dataset.rendered = '0';
+    card.classList.remove('is-loaded');
+    card.remove();
+  }
+
+  private clearMounted(): void {
+    this.renderToken++;
+    if (this.renderTimer !== null) {
+      window.clearTimeout(this.renderTimer);
+      this.renderTimer = null;
+    }
+    for (const card of this.mountedCards.values()) {
+      this.releaseCard(card);
+    }
+    this.mountedCards.clear();
+    this.mountedStart = 0;
+    this.mountedEnd = -1;
+    this.windowEl.innerHTML = '';
+    this.windowEl.style.setProperty('--sb-top', '0px');
+    this.windowEl.style.setProperty('--sb-bottom', '0px');
+  }
+
+  private createCard(index: number): HTMLDivElement {
+    const doc = store.doc!;
+    const page = doc.pages[index];
+    const card = this.getTemplateCard(doc.pages.length > 1).cloneNode(true) as HTMLDivElement;
+    if (index === store.currentPageIndex) card.classList.add('is-active');
+    card.dataset.index = String(index);
+    card.dataset.pageId = page.id;
+    card.lastElementChild!.textContent = String(index + 1);
+    return card;
+  }
+
+  private updateSpacers(total: number): void {
+    if (total === 0 || this.mountedEnd < this.mountedStart) {
+      this.windowEl.style.setProperty('--sb-top', '0px');
+      this.windowEl.style.setProperty('--sb-bottom', '0px');
+      return;
+    }
+    const topPx = this.mountedStart * SLOT_HEIGHT;
+    const tailCount = Math.max(0, total - 1 - this.mountedEnd);
+    const botPx = tailCount * SLOT_HEIGHT;
+    this.windowEl.style.setProperty('--sb-top', `${topPx}px`);
+    this.windowEl.style.setProperty('--sb-bottom', `${botPx}px`);
+  }
+
+  /** Keep only ~12-18 visible thumbnail cards mounted so 4,000-page books use ~120 DOM nodes instead of 60,000. */
+  private syncWindow(force: boolean): void {
+    const doc = store.doc;
+    if (!doc || !store.sidebarOpen) {
+      if (this.mountedCards.size > 0) this.clearMounted();
+      return;
+    }
+    const total = doc.pages.length;
+    if (total === 0) {
+      this.clearMounted();
+      return;
+    }
+
+    const viewTop = this.listEl.scrollTop;
+    const viewH = Math.max(400, this.listEl.clientHeight);
+    const firstVis = Math.max(0, Math.floor(viewTop / SLOT_HEIGHT));
+    const lastVis = Math.min(total - 1, Math.ceil((viewTop + viewH) / SLOT_HEIGHT));
+    const nextStart = Math.max(0, firstVis - BUFFER_CARDS);
+    const nextEnd = Math.min(total - 1, lastVis + BUFFER_CARDS);
+
+    if (!force && nextStart === this.mountedStart && nextEnd === this.mountedEnd) {
+      this.updateSpacers(total);
+      return;
+    }
+
+    const prevStart = this.mountedStart;
+    const prevEnd = this.mountedEnd;
+    const overlap = !force && prevEnd >= prevStart && nextStart <= prevEnd && nextEnd >= prevStart;
+
+    if (!overlap) {
+      for (const card of this.mountedCards.values()) {
+        this.releaseCard(card);
+      }
+      this.mountedCards.clear();
+      const frag = document.createDocumentFragment();
+      for (let i = nextStart; i <= nextEnd; i++) {
+        const card = this.createCard(i);
+        this.mountedCards.set(i, card);
+        frag.appendChild(card);
+      }
+      this.windowEl.replaceChildren(frag);
+    } else {
+      for (let i = prevStart; i < nextStart; i++) {
+        const card = this.mountedCards.get(i);
+        if (card) {
+          this.releaseCard(card);
+          this.mountedCards.delete(i);
+        }
+      }
+      for (let i = nextEnd + 1; i <= prevEnd; i++) {
+        const card = this.mountedCards.get(i);
+        if (card) {
+          this.releaseCard(card);
+          this.mountedCards.delete(i);
+        }
+      }
+      if (nextStart < prevStart) {
+        const headFrag = document.createDocumentFragment();
+        for (let i = nextStart; i < prevStart; i++) {
+          const card = this.createCard(i);
+          this.mountedCards.set(i, card);
+          headFrag.appendChild(card);
+        }
+        this.windowEl.prepend(headFrag);
+      }
+      if (nextEnd > prevEnd) {
+        const tailFrag = document.createDocumentFragment();
+        for (let i = prevEnd + 1; i <= nextEnd; i++) {
+          const card = this.createCard(i);
+          this.mountedCards.set(i, card);
+          tailFrag.appendChild(card);
+        }
+        this.windowEl.append(tailFrag);
       }
     }
-    this.renderedThumbCards.clear();
+
+    this.mountedStart = nextStart;
+    this.mountedEnd = nextEnd;
+    this.updateSpacers(total);
+  }
+
+  private renderVisibleThumbnails(): void {
+    const doc = store.doc;
+    if (!doc || !store.sidebarOpen || !this.thumbnailsEnabled) return;
+    const token = this.renderToken;
+
+    const viewTop = this.listEl.scrollTop;
+    const viewH = Math.max(400, this.listEl.clientHeight);
+    const visStart = Math.max(this.mountedStart, Math.floor(viewTop / SLOT_HEIGHT) - 1);
+    const visEnd = Math.min(this.mountedEnd, Math.ceil((viewTop + viewH) / SLOT_HEIGHT) + 1);
+
+    // Render currently visible cards first, then 1-2 immediate buffer cards
+    for (let i = visStart; i <= visEnd; i++) {
+      const card = this.mountedCards.get(i);
+      if (!card || card.dataset.rendered === '1') continue;
+      const page = doc.pages[i];
+      if (!page || !hasSourceDoc(doc, page.docId)) continue;
+      const wrap = card.querySelector<HTMLElement>('.thumb-canvas-wrap');
+      if (!wrap) continue;
+
+      card.dataset.rendered = '1';
+      const canvas = document.createElement('canvas');
+      canvas.className = 'thumb-canvas is-pending';
+
+      void renderPageToCanvas(canvas, doc, page.docId, page.sourcePageIndex, page.rotation, 0.2, {
+        onAttach: () => {
+          if (token === this.renderToken && card.dataset.rendered === '1' && card.isConnected) {
+            wrap.prepend(canvas);
+          }
+        },
+      })
+        .then((res) => {
+          if (token === this.renderToken && card.dataset.rendered === '1' && card.isConnected && res.completed && canvas.width > 0) {
+            if (!canvas.isConnected) wrap.prepend(canvas);
+            canvas.classList.remove('is-pending');
+            card.classList.add('is-loaded');
+          } else {
+            canvas.width = 0;
+            canvas.height = 0;
+            canvas.remove();
+            if (card.isConnected) card.dataset.rendered = '0';
+          }
+        })
+        .catch(() => {
+          canvas.width = 0;
+          canvas.height = 0;
+          canvas.remove();
+          if (card.isConnected) card.dataset.rendered = '0';
+        });
+    }
   }
 
   private bindListEvents(): void {
@@ -198,117 +356,75 @@ export class PageSidebar {
 
   render(deferThumbnails = false): void {
     const doc = store.doc;
-    this.thumbObserver.disconnect();
-    this.clearRenderedThumbnails();
-    this.activeCardEl = null;
+    this.clearMounted();
+    this.thumbnailsEnabled = !deferThumbnails;
     this.el.classList.toggle('is-collapsed', !store.sidebarOpen || !doc);
-    if (!doc) {
-      this.needsBuild = false;
-      this.listEl.innerHTML = '';
-      return;
-    }
+    if (!doc) return;
 
     const countEl = this.el.querySelector<HTMLElement>('[data-count]')!;
     countEl.textContent = String(doc.pages.length);
 
-    // Don't block Page 1 paint by building thousands of sidebar DOM nodes upfront (built right after first paint)
-    if (!store.sidebarOpen || (deferThumbnails && doc.pages.length > 40)) {
-      this.needsBuild = true;
-      this.listEl.innerHTML = '';
-      return;
-    }
-    this.needsBuild = false;
-    this.buildCards(doc, deferThumbnails);
-  }
-
-  private buildCards(doc: NonNullable<typeof store.doc>, deferThumbnails: boolean): void {
-    this.listEl.innerHTML = '';
-    const frag = document.createDocumentFragment();
-    const templateCard = document.createElement('div');
-    templateCard.className = 'thumb-card';
-    templateCard.draggable = true;
-    const rotateSvg = iconSvg('rotate-cw', 12);
-    const deleteBtnHtml =
-      doc.pages.length > 1
-        ? `<button type="button" class="thumb-action-btn is-danger" data-delete title="Delete page">${iconSvg('trash', 12)}</button>`
-        : '';
-    templateCard.innerHTML = `
-      <div class="thumb-canvas-wrap">
-        <div class="thumb-actions">
-          <button type="button" class="thumb-action-btn" data-rotate title="Rotate 90° CW">${rotateSvg}</button>
-          ${deleteBtnHtml}
-        </div>
-      </div>
-      <div class="thumb-label"></div>
-    `;
-
-    doc.pages.forEach((page, index) => {
-      const card = templateCard.cloneNode(true) as HTMLDivElement;
-      if (index === store.currentPageIndex) {
-        card.classList.add('is-active');
-        this.activeCardEl = card;
-      }
-      card.dataset.index = String(index);
-      card.dataset.pageId = page.id;
-      card.lastElementChild!.textContent = String(index + 1);
-      frag.appendChild(card);
-    });
-
-    this.listEl.appendChild(frag);
+    if (!store.sidebarOpen) return;
+    this.scrollActiveIntoView(store.currentPageIndex, true);
+    this.syncWindow(true);
     if (!deferThumbnails) {
-      this.startThumbnails();
+      this.renderVisibleThumbnails();
     }
   }
 
   startThumbnails(): void {
+    this.thumbnailsEnabled = true;
     if (!store.doc || !store.sidebarOpen) return;
-    if (this.needsBuild) {
-      this.needsBuild = false;
-      this.buildCards(store.doc, false);
-      return;
+    if (this.mountedCards.size === 0) {
+      this.scrollActiveIntoView(store.currentPageIndex, true);
+      this.syncWindow(true);
     }
-    const children = this.listEl.children;
-    for (let i = 0; i < children.length; i++) {
-      const card = children[i] as HTMLElement;
-      if (card.dataset.rendered !== '1') {
-        this.thumbObserver.observe(card);
-      }
+    this.renderVisibleThumbnails();
+  }
+
+  private scrollActiveIntoView(index: number, centerIfOffscreen = false): void {
+    const top = index * SLOT_HEIGHT;
+    const bottom = top + CARD_HEIGHT;
+    const viewTop = this.listEl.scrollTop;
+    const viewH = Math.max(300, this.listEl.clientHeight);
+    if (top < viewTop + 8) {
+      this.listEl.scrollTop = Math.max(0, centerIfOffscreen ? top - viewH * 0.35 : top - 12);
+    } else if (bottom > viewTop + viewH - 8) {
+      this.listEl.scrollTop = Math.max(0, centerIfOffscreen ? top - viewH * 0.35 : bottom - viewH + 12);
     }
   }
 
   syncActive(): void {
     const doc = store.doc;
     const wasCollapsed = this.el.classList.contains('is-collapsed');
-    this.el.classList.toggle('is-collapsed', !store.sidebarOpen || !doc);
-    if (wasCollapsed && store.sidebarOpen && doc) {
-      if (this.needsBuild) {
-        this.needsBuild = false;
-        this.buildCards(doc, false);
-      } else {
-        this.startThumbnails();
-      }
-    }
-    const activeChanged = this.lastActiveIndex !== store.currentPageIndex;
-    this.lastActiveIndex = store.currentPageIndex;
-    if (!store.sidebarOpen || !doc) return;
+    const isCollapsed = !store.sidebarOpen || !doc;
+    this.el.classList.toggle('is-collapsed', isCollapsed);
 
-    // O(1) active card update instead of scanning thousands of sidebar cards on every scroll tick
-    const nextCard = this.listEl.children[store.currentPageIndex] as HTMLElement | undefined;
-    if (this.activeCardEl && this.activeCardEl !== nextCard) {
-      this.activeCardEl.classList.remove('is-active');
+    // Immediately cancel pending thumbnail renders & free DOM when sidebar closes!
+    if (isCollapsed) {
+      if (this.mountedCards.size > 0) this.clearMounted();
+      this.lastActiveIndex = store.currentPageIndex;
+      return;
     }
-    if (nextCard) {
-      nextCard.classList.add('is-active');
-      this.activeCardEl = nextCard;
-      if (activeChanged) {
-        const top = nextCard.offsetTop;
-        const bottom = top + nextCard.offsetHeight;
-        if (top < this.listEl.scrollTop + 8) {
-          this.listEl.scrollTop = Math.max(0, top - 12);
-        } else if (bottom > this.listEl.scrollTop + this.listEl.clientHeight - 8) {
-          this.listEl.scrollTop = bottom - this.listEl.clientHeight + 12;
-        }
-      }
+
+    if (wasCollapsed) {
+      this.thumbnailsEnabled = true;
+      this.scrollActiveIntoView(store.currentPageIndex, true);
+      this.syncWindow(true);
+      this.renderVisibleThumbnails();
     }
+
+    const activeChanged = this.lastActiveIndex !== store.currentPageIndex;
+    const prevIdx = this.lastActiveIndex;
+    this.lastActiveIndex = store.currentPageIndex;
+
+    if (prevIdx >= 0) {
+      this.mountedCards.get(prevIdx)?.classList.remove('is-active');
+    }
+    if (activeChanged) {
+      this.scrollActiveIntoView(store.currentPageIndex, false);
+      this.syncWindow(false);
+    }
+    this.mountedCards.get(store.currentPageIndex)?.classList.add('is-active');
   }
 }

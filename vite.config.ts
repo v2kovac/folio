@@ -21,15 +21,6 @@ function pdfiumWasmAsset(): Plugin {
           }
         }
       }
-      // Preload pdfium.wasm in index.html so browsers download it in parallel with index.js on frame 0
-      const indexHtmlPath = path.resolve(__dirname, 'dist/index.html');
-      if (fs.existsSync(indexHtmlPath)) {
-        const html = fs.readFileSync(indexHtmlPath, 'utf8');
-        const preloadTag = `    <link rel="preload" href="./pdfium.wasm" as="fetch" type="application/wasm" crossorigin />\n  </head>`;
-        if (!html.includes('pdfium.wasm')) {
-          fs.writeFileSync(indexHtmlPath, html.replace('  </head>', preloadTag));
-        }
-      }
     },
     configureServer(server) {
       server.middlewares.use('/pdfium.wasm', (_req, res, next) => {

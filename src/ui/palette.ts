@@ -37,6 +37,8 @@ export class CommandPalette {
   private getCommands: () => CommandItem[];
   private onSearchInDoc?: (query: string) => void;
   private canSearchInDoc?: () => boolean;
+  private onJumpToPage?: (index: number) => void;
+  private getPageCount?: () => number;
   private filtered: CommandItem[] = [];
   private activeIndex = 0;
   private _isOpen = false;
@@ -49,11 +51,18 @@ export class CommandPalette {
 
   constructor(
     getCommands: () => CommandItem[],
-    options?: { onSearchInDoc?: (query: string) => void; canSearchInDoc?: () => boolean }
+    options?: {
+      onSearchInDoc?: (query: string) => void;
+      canSearchInDoc?: () => boolean;
+      onJumpToPage?: (index: number) => void;
+      getPageCount?: () => number;
+    }
   ) {
     this.getCommands = getCommands;
     this.onSearchInDoc = options?.onSearchInDoc;
     this.canSearchInDoc = options?.canSearchInDoc;
+    this.onJumpToPage = options?.onJumpToPage;
+    this.getPageCount = options?.getPageCount;
 
     this.backdrop = document.createElement('div');
     this.backdrop.className = 'modal-backdrop palette-backdrop';
@@ -275,6 +284,27 @@ export class CommandPalette {
         };
         if (bestScore < 260) this.filtered.unshift(findCmd);
         else this.filtered.push(findCmd);
+      }
+
+      // When a PDF is open and the user types a page number (e.g. "200" or "page 200"), always put "Go to Page N" at #1
+      const totalPages = this.getPageCount?.() ?? 0;
+      if (this.onJumpToPage && totalPages > 1) {
+        const m = query.match(/^(?:(?:go\s+to\s+)?(?:page|pg|p)\.?\s*)?(\d+)$/i);
+        if (m) {
+          const pageNum = parseInt(m[1], 10);
+          if (pageNum >= 1 && pageNum <= totalPages) {
+            const jump = this.onJumpToPage;
+            this.filtered.unshift({
+              id: 'dynamic.goto-page',
+              title: `Go to Page ${pageNum}`,
+              subtitle: `Jump directly to page ${pageNum} of ${totalPages}`,
+              category: 'Pages',
+              keywords: [],
+              icon: 'file-text',
+              run: () => jump(pageNum - 1),
+            });
+          }
+        }
       }
     }
 

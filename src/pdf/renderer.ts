@@ -348,6 +348,7 @@ export function renderTextLayer(
 
     const ctx = getMeasureCtx();
     const frag = document.createDocumentFragment();
+    let lastFont = '';
     for (const sp of res.spans) {
       const el = document.createElement('span');
       el.textContent = sp.str;
@@ -362,19 +363,31 @@ export function renderTextLayer(
       el.style.left = `${sp.x.toFixed(2)}px`;
       el.style.top = `${sp.y.toFixed(2)}px`;
       el.style.fontSize = `${fontPx.toFixed(2)}px`;
-      el.style.lineHeight = `${Math.max(fontPx, sp.h).toFixed(2)}px`;
+      el.style.lineHeight = `${Math.max(fontPx * 0.9, sp.h).toFixed(2)}px`;
       el.style.fontFamily = fontFamily;
       if (sp.isBold) el.style.fontWeight = fontWeight;
 
-      if (ctx && sp.w > 2) {
-        ctx.font = `${fontWeight} ${fontPx.toFixed(2)}px ${fontFamily}`;
+      let sx = 1;
+      if (ctx && sp.w > 1.5) {
+        const cssFont = `${fontWeight} ${fontPx.toFixed(2)}px ${fontFamily}`;
+        if (cssFont !== lastFont) {
+          ctx.font = cssFont;
+          lastFont = cssFont;
+        }
         const measured = ctx.measureText(sp.str).width;
-        if (measured > 1) {
-          const sx = Math.max(0.45, Math.min(2.2, sp.w / measured));
-          el.style.transform = `scaleX(${sx.toFixed(4)})`;
+        if (measured > 0.8) {
+          sx = Math.max(0.45, Math.min(2.2, sp.w / measured));
         }
       }
+      if (sp.angle !== 0) {
+        el.style.transform = `rotate(${sp.angle}deg) scaleX(${sx.toFixed(4)})`;
+      } else if (Math.abs(sx - 1) > 0.005) {
+        el.style.transform = `scaleX(${sx.toFixed(4)})`;
+      }
       frag.appendChild(el);
+      if (sp.sep) {
+        frag.appendChild(document.createTextNode(sp.sep));
+      }
     }
 
     if (cancelled) return;

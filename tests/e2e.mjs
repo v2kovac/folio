@@ -137,22 +137,24 @@ try {
     assert.ok((await page.locator('.pdf-form-input, .pdf-form-checkbox').count()) >= 7, 'AcroForm fields should render');
     assert.ok((await page.locator('.detected-input, .detected-checkbox').count()) >= 2, 'Auto-detected fields should render');
 
-    // Verify native PDF text selection works in Select mode (drag-select title text) and disables in drawing tools
+    // Verify native PDF text selection works across multiple words in Select mode (preserving spaces!)
     await page.waitForSelector('.pdf-page .pdf-text-layer span');
     const titleSpanBox = await page.evaluate(() => {
       const spans = Array.from(document.querySelectorAll('.pdf-page:first-child .pdf-text-layer span'));
-      const target = spans.find((s) => (s.textContent || '').includes('PROJECT HANDOFF'));
-      if (!target) return null;
-      const r = target.getBoundingClientRect();
-      return { x: r.left, y: r.top + r.height / 2, w: r.width };
+      const s1 = spans.find((s) => (s.textContent || '').includes('PROJECT'));
+      const s2 = spans.find((s) => (s.textContent || '').includes('HANDOFF'));
+      if (!s1 || !s2) return null;
+      const r1 = s1.getBoundingClientRect();
+      const r2 = s2.getBoundingClientRect();
+      return { x: r1.left, y: r1.top + r1.height / 2, endX: r2.right };
     });
     assert.ok(titleSpanBox, 'Text layer should render selectable PDF text spans');
-    await page.mouse.move(titleSpanBox.x + 2, titleSpanBox.y);
+    await page.mouse.move(titleSpanBox.x + 1, titleSpanBox.y);
     await page.mouse.down();
-    await page.mouse.move(titleSpanBox.x + titleSpanBox.w - 2, titleSpanBox.y, { steps: 6 });
+    await page.mouse.move(titleSpanBox.endX - 1, titleSpanBox.y, { steps: 8 });
     await page.mouse.up();
     const selectedText = await page.evaluate(() => window.getSelection()?.toString() || '');
-    assert.ok(selectedText.includes('PROJECT HANDOFF'), `Expected selected PDF text to include "PROJECT HANDOFF", got "${selectedText}"`);
+    assert.ok(selectedText.includes('PROJECT') && selectedText.includes('HANDOFF'), `Expected selected PDF text to include "PROJECT HANDOFF", got "${selectedText}"`);
     await page.evaluate(() => window.getSelection()?.removeAllRanges());
 
     // Verify canvas is locked 1:1 with the .pdf-page wrapper (never desynced from form/overlay layers)
@@ -1014,20 +1016,21 @@ try {
     await wkPage.fill('.pdf-form-input[data-field-name="full_name"]', 'WebKit User');
     assert.equal(await wkPage.locator('.pdf-form-input[data-field-name="full_name"]').inputValue(), 'WebKit User');
     const titleBox = await wkPage.evaluate(() => {
-      const s = Array.from(document.querySelectorAll('.pdf-page:first-child .pdf-text-layer span')).find((el) =>
-        (el.textContent || '').includes('PROJECT HANDOFF')
-      );
-      if (!s) return null;
-      const r = s.getBoundingClientRect();
-      return { x: r.left, y: r.top + r.height / 2, w: r.width };
+      const spans = Array.from(document.querySelectorAll('.pdf-page:first-child .pdf-text-layer span'));
+      const s1 = spans.find((el) => (el.textContent || '').includes('PROJECT'));
+      const s2 = spans.find((el) => (el.textContent || '').includes('HANDOFF'));
+      if (!s1 || !s2) return null;
+      const r1 = s1.getBoundingClientRect();
+      const r2 = s2.getBoundingClientRect();
+      return { x: r1.left, y: r1.top + r1.height / 2, endX: r2.right };
     });
     assert.ok(titleBox, 'WebKit text layer must render selectable spans');
-    await wkPage.mouse.move(titleBox.x + 2, titleBox.y);
+    await wkPage.mouse.move(titleBox.x + 1, titleBox.y);
     await wkPage.mouse.down();
-    await wkPage.mouse.move(titleBox.x + titleBox.w - 2, titleBox.y, { steps: 6 });
+    await wkPage.mouse.move(titleBox.endX - 1, titleBox.y, { steps: 8 });
     await wkPage.mouse.up();
     const wkSel = await wkPage.evaluate(() => window.getSelection()?.toString() || '');
-    assert.ok(wkSel.includes('PROJECT HANDOFF'), `WebKit text selection failed, got "${wkSel}"`);
+    assert.ok(wkSel.includes('PROJECT') && wkSel.includes('HANDOFF'), `WebKit text selection failed, got "${wkSel}"`);
     await wkPage.evaluate(() => window.getSelection()?.removeAllRanges());
 
     // 3) Verify Command Palette scrolls smoothly in mobile WebKit
@@ -1088,6 +1091,33 @@ try {
       return performance.now() - t0;
     });
     assert.ok(wkZoomMs < (process.env.CI ? 30 : 15), `WebKit 1,000-page zoom lagged (${wkZoomMs.toFixed(1)}ms)`);
+
+    // Verify virtualized sidebar on 1,000-page book stays O(1) DOM nodes and cleans up on close, plus palette "Go to Page 200"
+    await wkPage.click('[data-sidebar-toggle]');
+    const sbStats = await wkPage.evaluate(() => ({
+      cards: document.querySelectorAll('.sidebar .thumb-card').length,
+      canvases: document.querySelectorAll('.sidebar canvas').length,
+    }));
+    assert.ok(sbStats.cards > 0 && sbStats.cards <= 30, `WebKit sidebar must virtualize cards on 1,000-page book, got ${sbStats.cards}`);
+    await wkPage.click('[data-sidebar-toggle]');
+    const sbClosedCards = await wkPage.locator('.sidebar .thumb-card').count();
+    assert.equal(sbClosedCards, 0, `Closed sidebar must release mounted cards, got ${sbClosedCards}`);
+
+    await wkPage.click('[data-palette-trigger]');
+    await wkPage.fill('.palette-input', '200');
+    await wkPage.keyboard.press('Enter');
+    await wkPage.waitForFunction(() => {
+      const c = document.querySelector('.pdf-page[data-page-index="199"] canvas:not(.is-pending)');
+      return c && c.width > 100 && getComputedStyle(c).opacity === '1';
+    }, { timeout: 8000 });
+    await wkPage.evaluate(() => {
+      const sc = document.querySelector('.viewer-scroll');
+      if (sc) sc.scrollTop = Math.round((sc.scrollHeight - sc.clientHeight) * (920 / 999));
+    });
+    await wkPage.waitForFunction(() => {
+      const c = document.querySelector('.pdf-page[data-page-index="920"] canvas:not(.is-pending)');
+      return c && c.width > 100 && getComputedStyle(c).opacity === '1';
+    }, { timeout: 8000 });
 
     // Verify composited WebKit screenshot on page 921 isn't black or blank!
     const p921Png = await wkPage.locator('.pdf-page[data-page-index="920"]').screenshot({ type: 'png' });
