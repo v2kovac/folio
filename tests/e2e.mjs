@@ -338,14 +338,25 @@ try {
     assert.ok(opened[1].startsWith('https://github.com/v2kovac/folio/issues/new?body='));
   });
 
-  await step('Back to Recent Documents, full page reload, verify IndexedDB persistence', async () => {
+  await step('Back to Recent Documents, full page reload, verify live thumbnail & IndexedDB persistence', async () => {
     await runCommand('Back to Recent', 'Back to Recent Documents');
     await page.waitForSelector('.recent-card');
     assert.ok((await page.locator('.recent-name').first().innerText()).includes('Signed Contract'));
+    const editedThumb = await page.locator('.recent-thumb img').first().getAttribute('src');
+    assert.ok(editedThumb && editedThumb.startsWith('data:image/jpeg'), 'Edited doc should have a live thumbnail');
+
+    // Open a fresh unedited sample and confirm its thumbnail differs from the edited doc's thumbnail
+    await runCommand('sample', 'Open Sample Interactive Form');
+    await page.waitForSelector('.pdf-page');
+    await runCommand('Back to Recent', 'Back to Recent Documents');
+    await page.waitForSelector('.recent-card');
+    const thumbs = await page.locator('.recent-thumb img').evaluateAll((imgs) => imgs.map((i) => i.src));
+    assert.equal(thumbs.length, 2);
+    assert.notEqual(thumbs[0], thumbs[1], 'Edited document thumbnail must reflect live page 1 edits, not the blank upload');
 
     await page.reload({ waitUntil: 'networkidle' });
     await page.waitForSelector('.recent-card');
-    await page.locator('.recent-card').first().click();
+    await page.locator('.recent-card', { hasText: 'Signed Contract' }).first().click();
     await page.waitForSelector('.pdf-form-input[data-field-name="full_name"]');
     assert.equal(await page.locator('.pdf-form-input[data-field-name="full_name"]').inputValue(), 'Jane Doe');
     assert.ok((await page.locator('.pdf-page').first().locator('.overlay-item').count()) >= 5);

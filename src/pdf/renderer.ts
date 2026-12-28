@@ -1,8 +1,9 @@
 import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import type { PDFDocumentProxy, RenderTask } from 'pdfjs-dist/types/src/display/api';
-import type { DetectedField, FormFieldInfo, Rotation } from '../types';
+import type { DetectedField, DocRecord, FormFieldInfo, Rotation } from '../types';
 import { detectFillableFields } from './detector';
+import { exportDocument } from './exporter';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
@@ -223,4 +224,45 @@ export async function generateThumbnail(
     annotationMode: pdfjsLib.AnnotationMode.ENABLE,
   }).promise;
   return canvas.toDataURL('image/jpeg', 0.82);
+}
+
+export async function generateLiveThumbnail(doc: DocRecord): Promise<string> {
+  const firstPage = doc.pages[0];
+  if (!firstPage) return '';
+
+  const hasFirstPageEdits =
+    firstPage.rotation !== 0 ||
+    Object.keys(doc.formValues).length > 0 ||
+    doc.overlays.some((o) => o.pageId === firstPage.id);
+
+  if (!hasFirstPageEdits) {
+    const buf = doc.sourceDocs[firstPage.docId];
+    if (!buf) return '';
+    return generateThumbnail(firstPage.docId, buf, firstPage.sourcePageIndex, firstPage.rotation);
+  }
+
+  // Export just the current first page (flattened) so the thumbnail matches real output 1:1
+  const singlePageDoc: DocRecord = { ...doc, pages: [firstPage] };
+  const bytes = await exportDocument(singlePageDoc, { flatten: true });
+  const pdf = await pdfjsLib.getDocument({ data: new Uint8Array(bytes) }).promise;
+  try {
+    const page = await pdf.getPage(1);
+    const baseVp = page.getViewport({ scale: 1 });
+    const scale = 280 / baseVp.width;
+    const vp = page.getViewport({ scale });
+
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.floor(vp.width));
+    canvas.height = Math.max(1, Math.floor(vp.height));
+    const ctx = canvas.getContext('2d', { alpha: false });
+    if (!ctx) return '';
+
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    await page.render({ canvas, canvasContext: ctx, viewport: vp }).promise;
+    return canvas.toDataURL('image/jpeg', 0.82);
+  } finally {
+    await pdf.destroy().catch(() => {});
+  }
 }

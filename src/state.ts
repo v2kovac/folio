@@ -18,6 +18,7 @@ import {
   saveDocument,
   saveSignature,
 } from './storage';
+import { generateLiveThumbnail } from './pdf/renderer';
 
 export type ChangeKind = 'all' | 'ui' | 'doc' | 'overlays' | 'forms' | 'pages' | 'recent' | 'save';
 
@@ -503,8 +504,11 @@ class AppStore {
 
   private async persistNow(): Promise<void> {
     if (!this.doc) return;
+    const targetDoc = this.doc;
     try {
-      await saveDocument(this.doc);
+      const thumb = await generateLiveThumbnail(targetDoc).catch(() => targetDoc.thumbnailDataUrl);
+      if (thumb) targetDoc.thumbnailDataUrl = thumb;
+      await saveDocument(targetDoc);
       this.saveStatus = 'saved';
       this.recentDocs = await listDocuments();
       this.emit('save');
