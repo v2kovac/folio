@@ -198,6 +198,54 @@ export async function renderPageToCanvas(
   }
 }
 
+export function renderTextLayer(
+  container: HTMLElement,
+  docId: string,
+  buffer: ArrayBuffer,
+  pageIndex: number,
+  extraRotation: Rotation
+): { promise: Promise<void>; cancel: () => void } {
+  let cancelled = false;
+  let activeLayer: pdfjsLib.TextLayer | null = null;
+
+  const promise = (async () => {
+    const pdf = await loadPdfProxy(docId, buffer);
+    if (cancelled) return;
+    const page = await pdf.getPage(pageIndex + 1);
+    if (cancelled) return;
+
+    const totalRotation = (page.rotate + extraRotation) % 360;
+    const viewport = page.getViewport({ scale: 1, rotation: totalRotation });
+    container.innerHTML = '';
+    container.style.setProperty('--total-scale-factor', '1');
+
+    const textLayer = new pdfjsLib.TextLayer({
+      textContentSource: page.streamTextContent(),
+      container,
+      viewport,
+    });
+    activeLayer = textLayer;
+    await textLayer.render();
+  })().catch((err: unknown) => {
+    if (cancelled) return;
+    if (err && typeof err === 'object' && 'name' in err && err.name === 'AbortException') return;
+    throw err;
+  });
+
+  return {
+    promise,
+    cancel: () => {
+      cancelled = true;
+      try {
+        activeLayer?.cancel();
+      } catch {
+        // ignore cancellation error
+      }
+      activeLayer = null;
+    },
+  };
+}
+
 export async function extractFormFields(
   docId: string,
   buffer: ArrayBuffer,

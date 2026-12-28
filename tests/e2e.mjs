@@ -136,6 +136,24 @@ try {
     assert.ok((await page.locator('.pdf-form-input, .pdf-form-checkbox').count()) >= 7, 'AcroForm fields should render');
     assert.ok((await page.locator('.detected-input, .detected-checkbox').count()) >= 2, 'Auto-detected fields should render');
 
+    // Verify native PDF text selection works in Select mode (drag-select title text) and disables in drawing tools
+    await page.waitForSelector('.pdf-page .pdf-text-layer span');
+    const titleSpanBox = await page.evaluate(() => {
+      const spans = Array.from(document.querySelectorAll('.pdf-page:first-child .pdf-text-layer span'));
+      const target = spans.find((s) => (s.textContent || '').includes('PROJECT HANDOFF'));
+      if (!target) return null;
+      const r = target.getBoundingClientRect();
+      return { x: r.left, y: r.top + r.height / 2, w: r.width };
+    });
+    assert.ok(titleSpanBox, 'Text layer should render selectable PDF text spans');
+    await page.mouse.move(titleSpanBox.x + 2, titleSpanBox.y);
+    await page.mouse.down();
+    await page.mouse.move(titleSpanBox.x + titleSpanBox.w - 2, titleSpanBox.y, { steps: 6 });
+    await page.mouse.up();
+    const selectedText = await page.evaluate(() => window.getSelection()?.toString() || '');
+    assert.ok(selectedText.includes('PROJECT HANDOFF'), `Expected selected PDF text to include "PROJECT HANDOFF", got "${selectedText}"`);
+    await page.evaluate(() => window.getSelection()?.removeAllRanges());
+
     // Verify canvas is locked 1:1 with the .pdf-page wrapper (never desynced from form/overlay layers)
     const alignment = await page.evaluate(() => {
       const p = document.querySelector('.pdf-page').getBoundingClientRect();
@@ -804,7 +822,7 @@ try {
     assert.ok(openMs < 2000, `1,000-page mobile open took ${openMs}ms (budget < 2000ms under 4x CPU)`);
 
     const openStats = await perfPage.evaluate(() => {
-      const canvases = Array.from(document.querySelectorAll('canvas'));
+      const canvases = Array.from(document.querySelectorAll('.pdf-page canvas, .thumb-card canvas'));
       return {
         pages: document.querySelectorAll('.pdf-page').length,
         canvases: canvases.length,
@@ -828,7 +846,7 @@ try {
         if (sc && p) sc.scrollTop = p.offsetTop;
       }, targetIdx);
       const midZero = await perfPage.evaluate(
-        () => Array.from(document.querySelectorAll('canvas')).filter((c) => c.width === 0 || c.height === 0).length
+        () => Array.from(document.querySelectorAll('.pdf-page canvas, .thumb-card canvas')).filter((c) => c.width === 0 || c.height === 0).length
       );
       assert.equal(midZero, 0, `Mid-scroll at page ${targetIdx + 1} must have 0 unrendered 0x0 canvases`);
       await perfPage.waitForFunction((idx) => {
@@ -837,14 +855,19 @@ try {
       }, targetIdx, { timeout: 6000 });
       const jumpMs = Date.now() - tJump;
       assert.ok(jumpMs < 1000, `Scroll jump to page ${targetIdx + 1} took ${jumpMs}ms (budget < 1000ms under 4x CPU)`);
-      const afterJump = await perfPage.evaluate(() => ({
-        canvases: document.querySelectorAll('canvas').length,
-        zeroCanvases: Array.from(document.querySelectorAll('canvas')).filter((c) => c.width === 0 || c.height === 0).length,
-        stages: document.querySelectorAll('.pdf-stage').length,
-      }));
+      const afterJump = await perfPage.evaluate(() => {
+        const canvases = Array.from(document.querySelectorAll('.pdf-page canvas, .thumb-card canvas'));
+        return {
+          canvases: canvases.length,
+          zeroCanvases: canvases.filter((c) => c.width === 0 || c.height === 0).length,
+          stages: document.querySelectorAll('.pdf-stage').length,
+          textPages: Array.from(document.querySelectorAll('.pdf-text-layer')).filter((el) => el.childElementCount > 0).length,
+        };
+      });
       assert.equal(afterJump.zeroCanvases, 0, 'Eviction must remove canvases rather than leaving 0x0 canvases');
       assert.ok(afterJump.canvases <= 20, `Canvas eviction failed — ${afterJump.canvases} canvases remain in DOM`);
       assert.ok(afterJump.stages <= 20, `Stage eviction failed — ${afterJump.stages} stages remain mounted`);
+      assert.ok(afterJump.textPages <= 20, `Text layer eviction failed — ${afterJump.textPages} pages still hold text spans`);
     }
 
     // 3) O(1) zoom latency (including forced style/layout) on 1,000 pages

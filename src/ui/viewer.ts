@@ -1,5 +1,5 @@
 import { store, uid } from '../state';
-import { cancelPageRender, extractDetectedFields, extractFormFields, getPageSize, renderPageToCanvas } from '../pdf/renderer';
+import { cancelPageRender, extractDetectedFields, extractFormFields, getPageSize, renderPageToCanvas, renderTextLayer } from '../pdf/renderer';
 import { resolvePageMatchRects, type SearchMatch } from '../pdf/search';
 import type { DetectedField, FormFieldInfo, OverlayItem, PageSpec, TextOverlay } from '../types';
 import { iconSvg } from '../icons';
@@ -15,6 +15,7 @@ interface PageHost {
   pendingCanvas: HTMLCanvasElement | null;
   pendingScale: number;
   stage: HTMLDivElement;
+  textLayer: HTMLDivElement;
   searchLayer: HTMLDivElement;
   formLayer: HTMLDivElement;
   detectedLayer: HTMLDivElement;
@@ -25,6 +26,8 @@ interface PageHost {
   baseHeight: number;
   sizeResolved: boolean;
   formLoaded: boolean;
+  textLoaded: boolean;
+  cancelTextLayer: (() => void) | null;
   detectedFields: DetectedField[];
   detectedOverlayIds: Set<string>;
   searchPaintSig: string;
@@ -169,12 +172,15 @@ export class DocumentViewer {
     }
 
     // Paint all currently visible canvases first with worker priority, then pre-render buffer canvases sequentially
-    // (skipping any buffer page that already scrolled away). Only run form/field detection when scrolling settles.
+    // (skipping any buffer page that already scrolled away). Only run text/form layers when scrolling settles.
     const visibleCanvasJobs = onScreen.map((h) => this.ensureCanvasRendered(h, true));
     void Promise.all(visibleCanvasJobs).then(async () => {
       if (loadForms) {
         for (const h of onScreen) {
-          if (this.isNearViewport(h, 120)) void this.ensureFormsLoaded(h);
+          if (this.isNearViewport(h, 120)) {
+            void this.ensureTextLayerLoaded(h);
+            void this.ensureFormsLoaded(h);
+          }
         }
       }
       for (const h of buffered) {
@@ -237,6 +243,14 @@ export class DocumentViewer {
       host.canvas = null;
     }
     host.renderedScale = 0;
+    if (host.cancelTextLayer) {
+      host.cancelTextLayer();
+      host.cancelTextLayer = null;
+    }
+    if (host.textLayer.childElementCount > 0) {
+      host.textLayer.innerHTML = '';
+    }
+    host.textLoaded = false;
   }
 
   private evictDistantCanvases(centerIndex: number): void {
@@ -252,6 +266,7 @@ export class DocumentViewer {
       this.renderedHosts.delete(host);
       // Unmount empty stage off-screen so thousands of pages hold zero GPU transform layers
       if (
+        host.textLayer.childElementCount === 0 &&
         host.overlayLayer.childElementCount === 0 &&
         host.formLayer.childElementCount === 0 &&
         host.detectedLayer.childElementCount === 0 &&
@@ -314,10 +329,11 @@ export class DocumentViewer {
           return;
         }
 
-        // Double-tap to toggle Fit Width <-> Zoomed In (only in select mode, not on inputs/buttons)
+        // Double-tap to toggle Fit Width <-> Zoomed In (only in select mode, not on inputs/buttons/active text selection)
         if (e.touches.length === 1 && store.tool === 'select') {
           const target = e.target as HTMLElement | null;
           if (target?.closest('input, textarea, select, button, .overlay-item')) return;
+          if (window.getSelection()?.toString()) return;
           const now = Date.now();
           const t = e.touches[0];
           if (now - lastTapTime < 300 && Math.hypot(t.clientX - lastTapX, t.clientY - lastTapY) < 28) {
@@ -561,6 +577,9 @@ export class DocumentViewer {
       stage.style.width = `${width}px`;
       stage.style.height = `${height}px`;
 
+      const textLayer = document.createElement('div');
+      textLayer.className = 'pdf-text-layer textLayer';
+
       const searchLayer = document.createElement('div');
       searchLayer.className = 'pdf-search-layer';
 
@@ -576,7 +595,7 @@ export class DocumentViewer {
       const draftLayer = document.createElement('div');
       draftLayer.className = 'pdf-draft-layer';
 
-      stage.append(searchLayer, formLayer, detectedLayer, overlayLayer, draftLayer);
+      stage.append(textLayer, searchLayer, formLayer, detectedLayer, overlayLayer, draftLayer);
       frag.appendChild(wrapper);
 
       const host: PageHost = {
@@ -587,6 +606,7 @@ export class DocumentViewer {
         pendingCanvas: null,
         pendingScale: 0,
         stage,
+        textLayer,
         searchLayer,
         formLayer,
         detectedLayer,
@@ -597,6 +617,8 @@ export class DocumentViewer {
         baseHeight: height,
         sizeResolved: resolved,
         formLoaded: false,
+        textLoaded: false,
+        cancelTextLayer: null,
         detectedFields: [],
         detectedOverlayIds: new Set(),
         searchPaintSig: '',
@@ -656,6 +678,7 @@ export class DocumentViewer {
     for (const vh of visibleHosts) {
       await this.ensureCanvasRendered(vh, true);
       if (token !== this.rebuildToken) return;
+      void this.ensureTextLayerLoaded(vh);
       void this.ensureFormsLoaded(vh);
     }
     for (const bh of bufferHosts) {
@@ -1020,6 +1043,36 @@ export class DocumentViewer {
         host.pendingCanvas = null;
         host.pendingScale = 0;
         if (!host.canvas) this.renderedHosts.delete(host);
+      }
+    }
+  }
+
+  private async ensureTextLayerLoaded(host: PageHost): Promise<void> {
+    const doc = store.doc;
+    if (!doc || host.textLoaded) return;
+    if (!this.isNearViewport(host, 200)) return;
+    const buf = doc.sourceDocs[host.pageSpec.docId];
+    if (!buf) return;
+
+    host.textLoaded = true;
+    this.mountStage(host);
+    const task = renderTextLayer(
+      host.textLayer,
+      host.pageSpec.docId,
+      buf,
+      host.pageSpec.sourcePageIndex,
+      host.pageSpec.rotation
+    );
+    host.cancelTextLayer = task.cancel;
+    try {
+      await task.promise;
+    } catch {
+      if (host.cancelTextLayer === task.cancel) {
+        host.textLoaded = false;
+      }
+    } finally {
+      if (host.cancelTextLayer === task.cancel) {
+        host.cancelTextLayer = null;
       }
     }
   }
