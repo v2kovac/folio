@@ -58,9 +58,16 @@ try {
     acceptDownloads: true,
   });
 
-  // Track window.open calls for About commands without opening external pages
+  // Track window.open calls for About commands & count Web Worker spawns (must stay <= 1 across opens/closes)
   await context.addInitScript(() => {
     window.__openedUrls = [];
+    window.__workerCount = 0;
+    const OrigWorker = window.Worker;
+    window.Worker = function (u, opts) {
+      window.__workerCount++;
+      return new OrigWorker(u, opts);
+    };
+    window.Worker.prototype = OrigWorker.prototype;
     window.open = (u) => {
       window.__openedUrls.push(String(u));
       return null;
@@ -652,6 +659,9 @@ try {
     assert.deepEqual(overflows, [], `Detected inputs overflowed their box at mobile zoom: ${JSON.stringify(overflows)}`);
     await mobCtx.close();
   });
+
+  const workerCount = await page.evaluate(() => window.__workerCount);
+  assert.ok(workerCount <= 1, `Expected at most 1 PDF Web Worker across doc opens/closes/thumbnails, got ${workerCount}`);
 
   assert.deepEqual(pageErrors, [], `Uncaught page errors: ${pageErrors.join('; ')}`);
   assert.deepEqual(consoleErrors, [], `Console errors: ${consoleErrors.join('; ')}`);

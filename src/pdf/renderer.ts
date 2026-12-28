@@ -3,23 +3,35 @@ import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import type { PDFDocumentProxy, RenderTask } from 'pdfjs-dist/types/src/display/api';
 import type { DetectedField, DocRecord, FormFieldInfo, Rotation } from '../types';
 import { detectFillableFields } from './detector';
-import { exportDocument } from './exporter';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
+
+let sharedWorker: pdfjsLib.PDFWorker | null = null;
+function getSharedWorker(): pdfjsLib.PDFWorker {
+  if (!sharedWorker || sharedWorker.destroyed) {
+    sharedWorker = new pdfjsLib.PDFWorker();
+  }
+  return sharedWorker;
+}
 
 let workerWarmed = false;
 export function prewarmPdfWorker(): void {
   if (workerWarmed || typeof window === 'undefined') return;
   workerWarmed = true;
-  // Fetch worker script into HTTP/SW cache during idle time so first PDF open is instant
+  // Boot one reusable PDF.js Web Worker right after first paint so PDF opens have zero worker-boot latency
   const warm = () => {
-    void fetch(pdfWorkerUrl, { credentials: 'same-origin' }).catch(() => {});
+    try {
+      void getSharedWorker().promise.catch(() => {});
+    } catch {
+      // ignore
+    }
   };
-  const ric = (window as unknown as { requestIdleCallback?: (cb: () => void) => void }).requestIdleCallback;
+  const ric = (window as unknown as { requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => void })
+    .requestIdleCallback;
   if (typeof ric === 'function') {
-    ric(warm);
+    ric(warm, { timeout: 250 });
   } else {
-    setTimeout(warm, 600);
+    setTimeout(warm, 80);
   }
 }
 
@@ -33,7 +45,7 @@ export function loadPdfProxy(docId: string, buffer: ArrayBuffer): Promise<PDFDoc
 
   // Always copy the buffer because pdf.js transfers/detaches ArrayBuffers to its worker
   const copy = new Uint8Array(buffer.slice(0));
-  const promise = pdfjsLib.getDocument({ data: copy }).promise;
+  const promise = pdfjsLib.getDocument({ data: copy, worker: getSharedWorker() }).promise;
   docCache.set(docId, promise);
   return promise;
 }
@@ -263,8 +275,9 @@ export async function generateLiveThumbnail(doc: DocRecord): Promise<string> {
 
   // Export just the current first page (flattened) so the thumbnail matches real output 1:1
   const singlePageDoc: DocRecord = { ...doc, pages: [firstPage] };
+  const { exportDocument } = await import('./exporter');
   const bytes = await exportDocument(singlePageDoc, { flatten: true });
-  const pdf = await pdfjsLib.getDocument({ data: new Uint8Array(bytes) }).promise;
+  const pdf = await pdfjsLib.getDocument({ data: new Uint8Array(bytes), worker: getSharedWorker() }).promise;
   try {
     const page = await pdf.getPage(1);
     const baseVp = page.getViewport({ scale: 1 });

@@ -2,9 +2,6 @@ import './styles.css';
 import { store, uid } from './state';
 import { getTheme, toggleTheme } from './storage';
 import { clearPdfProxyCache, loadPdfProxy, prewarmPdfWorker } from './pdf/renderer';
-import { PDFDocument } from 'pdf-lib';
-import { exportDocument } from './pdf/exporter';
-import { createSamplePdf } from './pdf/sample';
 import { buildCommands } from './commands';
 import { iconSvg } from './icons';
 import { CommandPalette } from './ui/palette';
@@ -264,6 +261,7 @@ async function mergePdfFile(file: File): Promise<void> {
 }
 
 async function openSamplePdf(): Promise<void> {
+  const { createSamplePdf } = await import('./pdf/sample');
   const buf = await createSamplePdf();
   await openPdfBuffer('Sample Sign-Off Form.pdf', buf);
 }
@@ -308,9 +306,9 @@ async function handleExport(flatten: boolean): Promise<void> {
     const suffix = flatten ? '-flattened' : '';
     const filename = `${doc.name || 'document'}${suffix}.pdf`;
 
-    const blobPromise = exportDocument(doc, { flatten }).then(
-      (bytes) => new Blob([bytes as BlobPart], { type: 'application/pdf' })
-    );
+    const blobPromise = import('./pdf/exporter')
+      .then(({ exportDocument }) => exportDocument(doc, { flatten }))
+      .then((bytes) => new Blob([bytes as BlobPart], { type: 'application/pdf' }));
 
     // Trigger clipboard write synchronously inside the click gesture alongside saving
     const clipboardPromise = tryCopyPdfToClipboard(blobPromise);
@@ -338,6 +336,7 @@ async function handleSharePdf(): Promise<void> {
   if (!doc || !navigator.share) return;
   try {
     showToast('Preparing PDF to share…');
+    const { exportDocument } = await import('./pdf/exporter');
     const bytes = await exportDocument(doc, { flatten: false });
     const filename = `${doc.name || 'document'}.pdf`;
     const file = new File([bytes as BlobPart], filename, { type: 'application/pdf' });
@@ -364,6 +363,7 @@ async function handleCopyPageImage(): Promise<void> {
   }
   try {
     const pngPromise = (async () => {
+      const { exportDocument } = await import('./pdf/exporter');
       const bytes = await exportDocument(doc, { flatten: true });
       const tmpId = uid('copy');
       const buf = new Uint8Array(bytes).buffer;
@@ -406,6 +406,7 @@ async function createPdfFromImageBlob(blob: Blob): Promise<void> {
     const pngBlob = await new Promise<Blob>((resolve, reject) =>
       canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('PNG encode failed'))), 'image/png')
     );
+    const { PDFDocument } = await import('pdf-lib');
     const pdfDoc = await PDFDocument.create();
     const embedded = await pdfDoc.embedPng(await pngBlob.arrayBuffer());
     const maxW = 612;
@@ -924,18 +925,22 @@ store.subscribe((kind) => {
       }
     }
     syncShell();
-    sidebar.render();
+    sidebar.render(true);
     void viewer.rebuildPages({ fitInitialZoom: true }).then(() => {
       if (store.doc) {
         lastZoom = store.zoom;
         syncShell();
+        sidebar.startThumbnails();
+        store.flushInitialSave();
       }
     });
     homeView.render();
   } else if (kind === 'pages') {
     syncShell();
-    sidebar.render();
-    void viewer.rebuildPages({ preservePage: true });
+    sidebar.render(true);
+    void viewer.rebuildPages({ preservePage: true }).then(() => {
+      if (store.doc) sidebar.startThumbnails();
+    });
   } else if (kind === 'forms') {
     viewer.syncFormValues();
     syncShell();
@@ -1053,8 +1058,9 @@ window.addEventListener('popstate', () => {
   })();
 });
 
-// Boot (load requested ?doc=<id> immediately in parallel with init so reloads never wait on Recent listing)
+// Boot (prewarm PDF worker + load requested ?doc=<id> immediately in parallel with init)
 void (async () => {
+  prewarmPdfWorker();
   const initialDocId = getDocIdFromUrl();
   const initPromise = store.init();
   if (initialDocId) {
@@ -1067,5 +1073,4 @@ void (async () => {
   await initPromise;
   syncShell();
   homeView.render();
-  prewarmPdfWorker();
 })();

@@ -1,9 +1,11 @@
-const CACHE_NAME = 'folio-v41';
+const CACHE_NAME = 'folio-v42';
+const NAV_CACHE_KEY = './index.html';
+const NAV_TIMEOUT_MS = 700;
 
 self.addEventListener('install', (event) => {
   self.skipWaiting();
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(['./', './index.html', './icon.svg', './manifest.webmanifest']).catch(() => {}))
+    caches.open(CACHE_NAME).then((cache) => cache.addAll(['./', NAV_CACHE_KEY, './icon.svg', './manifest.webmanifest']).catch(() => {}))
   );
 });
 
@@ -21,23 +23,71 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
 
-  // Network-first for HTML/navigation so fresh GitHub Pages deploys show up immediately
+  // Network-first with short timeout fallback to cached index.html (normalized so /?doc=<id> hits cache too)
   if (req.mode === 'navigate' || req.destination === 'document') {
     event.respondWith(
-      fetch(req)
-        .then((res) => {
+      caches.open(CACHE_NAME).then(async (cache) => {
+        const cached = await cache.match(NAV_CACHE_KEY);
+        const network = fetch(req).then((res) => {
           if (res && res.status === 200) {
-            const copy = res.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put(req, copy));
+            cache.put(NAV_CACHE_KEY, res.clone());
           }
           return res;
-        })
-        .catch(() => caches.match(req).then((c) => c || caches.match('./index.html')))
+        });
+
+        if (!cached) {
+          return network;
+        }
+
+        // If network is fast, serve fresh HTML; if network stalls (>700ms) or fails, return cached shell immediately
+        return new Promise((resolve) => {
+          let settled = false;
+          const timer = setTimeout(() => {
+            if (!settled) {
+              settled = true;
+              resolve(cached);
+            }
+          }, NAV_TIMEOUT_MS);
+
+          network
+            .then((res) => {
+              if (!settled) {
+                settled = true;
+                clearTimeout(timer);
+                resolve(res);
+              }
+            })
+            .catch(() => {
+              if (!settled) {
+                settled = true;
+                clearTimeout(timer);
+                resolve(cached);
+              }
+            });
+        });
+      })
     );
     return;
   }
 
-  // Cache-first for hashed static assets
+  // Immutable Vite hashed assets: pure cache-first (never re-download already-cached bundles/workers)
+  if (url.pathname.includes('/assets/')) {
+    event.respondWith(
+      caches.match(req).then((cached) => {
+        if (cached) return cached;
+        return fetch(req).then((res) => {
+          if (res && res.status === 200 && res.type === 'basic') {
+            const copy = res.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(req, copy));
+          }
+          return res;
+        });
+      })
+    );
+    return;
+  }
+
+  // Other unhashed static files (icons, manifest): cache-first with background refresh
   event.respondWith(
     caches.match(req).then((cached) => {
       const network = fetch(req)

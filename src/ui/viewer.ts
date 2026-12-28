@@ -279,6 +279,9 @@ export class DocumentViewer {
     this.hosts.clear();
     this.stack.innerHTML = '';
 
+    let primaryHost: PageHost | null = null;
+    const neighborHosts: PageHost[] = [];
+
     for (let i = 0; i < sizes.length; i++) {
       const { spec, width, height } = sizes[i];
 
@@ -337,8 +340,10 @@ export class DocumentViewer {
       this.bindPageInteractions(host);
       this.renderPageOverlays(host);
 
-      if (Math.abs(i - targetPageIndex) <= 1) {
-        void this.ensureRendered(host);
+      if (i === targetPageIndex) {
+        primaryHost = host;
+      } else if (Math.abs(i - targetPageIndex) === 1) {
+        neighborHosts.push(host);
       }
     }
 
@@ -352,6 +357,16 @@ export class DocumentViewer {
     }
 
     this.syncCursorClass();
+
+    // Paint the visible target page first with exclusive access to the PDF worker before neighbor pages or thumbnails
+    if (primaryHost) {
+      await this.ensureCanvasRendered(primaryHost, true);
+      if (token !== this.rebuildToken) return;
+      void this.ensureFormsLoaded(primaryHost);
+    }
+    for (const nh of neighborHosts) {
+      void this.ensureRendered(nh);
+    }
   }
 
   syncFormValues(): void {
@@ -453,7 +468,7 @@ export class DocumentViewer {
     }
   }
 
-  private async ensureRendered(host: PageHost, force = false): Promise<void> {
+  private async ensureCanvasRendered(host: PageHost, force = false): Promise<void> {
     const doc = store.doc;
     if (!doc) return;
     const buf = doc.sourceDocs[host.pageSpec.docId];
@@ -471,29 +486,39 @@ export class DocumentViewer {
         store.zoom
       ).catch(() => {});
     }
+  }
 
-    if (!host.formLoaded) {
-      host.formLoaded = true;
-      const fields = await extractFormFields(
-        host.pageSpec.docId,
-        buf,
-        host.pageSpec.sourcePageIndex,
-        host.pageSpec.rotation
-      ).catch(() => [] as FormFieldInfo[]);
-      this.renderFormFields(host, fields);
+  private async ensureFormsLoaded(host: PageHost): Promise<void> {
+    const doc = store.doc;
+    if (!doc || host.formLoaded) return;
+    const buf = doc.sourceDocs[host.pageSpec.docId];
+    if (!buf) return;
 
-      const detected = await extractDetectedFields(
-        host.pageSpec.docId,
-        buf,
-        host.pageSpec.sourcePageIndex,
-        host.pageSpec.rotation,
-        fields
-      ).catch(() => [] as DetectedField[]);
-      host.detectedFields = detected;
-      host.detectedOverlayIds = new Set(detected.map((d) => `${host.pageSpec.id}__${d.id}`));
-      this.renderDetectedFields(host);
-      this.renderPageOverlays(host);
-    }
+    host.formLoaded = true;
+    const fields = await extractFormFields(
+      host.pageSpec.docId,
+      buf,
+      host.pageSpec.sourcePageIndex,
+      host.pageSpec.rotation
+    ).catch(() => [] as FormFieldInfo[]);
+    this.renderFormFields(host, fields);
+
+    const detected = await extractDetectedFields(
+      host.pageSpec.docId,
+      buf,
+      host.pageSpec.sourcePageIndex,
+      host.pageSpec.rotation,
+      fields
+    ).catch(() => [] as DetectedField[]);
+    host.detectedFields = detected;
+    host.detectedOverlayIds = new Set(detected.map((d) => `${host.pageSpec.id}__${d.id}`));
+    this.renderDetectedFields(host);
+    this.renderPageOverlays(host);
+  }
+
+  private async ensureRendered(host: PageHost, force = false): Promise<void> {
+    await this.ensureCanvasRendered(host, force);
+    await this.ensureFormsLoaded(host);
   }
 
   private syncDetectedValues(host: PageHost): void {

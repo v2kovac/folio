@@ -68,6 +68,7 @@ class AppStore {
   private saveTimer: number | null = null;
   private inFlightSave: Promise<void> | null = null;
   private thumbDirty = false;
+  private pendingInitialSave = false;
 
   subscribe(fn: Listener): () => void {
     this.listeners.add(fn);
@@ -186,11 +187,15 @@ class AppStore {
     this.currentPageIndex = 0;
     this.tool = 'select';
     this.thumbDirty = !doc.thumbnailDataUrl;
+    this.pendingInitialSave = saveImmediately;
     this.saveStatus = saveImmediately ? 'saving' : 'saved';
     this.emit('doc');
-    if (saveImmediately) {
-      void this.persistNow(true);
-    }
+  }
+
+  flushInitialSave(): void {
+    if (!this.pendingInitialSave || !this.doc) return;
+    this.pendingInitialSave = false;
+    void this.persistNow(true);
   }
 
   async openRecentById(id: string): Promise<boolean> {
@@ -538,6 +543,15 @@ class AppStore {
   }
 
   async flushSave(includeThumbnail = false): Promise<void> {
+    if (this.pendingInitialSave && this.doc) {
+      this.pendingInitialSave = false;
+      if (this.saveTimer !== null) {
+        window.clearTimeout(this.saveTimer);
+        this.saveTimer = null;
+      }
+      await this.persistNow(true);
+      return;
+    }
     if (this.saveTimer !== null) {
       window.clearTimeout(this.saveTimer);
       this.saveTimer = null;

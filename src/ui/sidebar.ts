@@ -63,7 +63,7 @@ export class PageSidebar {
     );
   }
 
-  render(): void {
+  render(deferThumbnails = false): void {
     const doc = store.doc;
     this.thumbObserver.disconnect();
     this.el.classList.toggle('is-collapsed', !store.sidebarOpen || !doc);
@@ -145,7 +145,18 @@ export class PageSidebar {
       });
 
       this.listEl.appendChild(card);
-      this.thumbObserver.observe(card);
+      if (!deferThumbnails) {
+        this.thumbObserver.observe(card);
+      }
+    });
+  }
+
+  startThumbnails(): void {
+    if (!store.doc) return;
+    this.listEl.querySelectorAll<HTMLElement>('.thumb-card').forEach((card) => {
+      if (card.dataset.rendered !== '1') {
+        this.thumbObserver.observe(card);
+      }
     });
   }
 
