@@ -204,7 +204,8 @@ export class DocumentViewer {
     store.setCurrentPage(index);
   }
 
-  async rebuildPages(preservePage = false): Promise<void> {
+  async rebuildPages(options: { preservePage?: boolean; fitInitialZoom?: boolean } = {}): Promise<void> {
+    const { preservePage = false, fitInitialZoom = false } = options;
     const token = ++this.rebuildToken;
     const targetPageIndex = store.currentPageIndex;
 
@@ -227,6 +228,14 @@ export class DocumentViewer {
     }
 
     if (token !== this.rebuildToken) return;
+
+    // Set initial fit-width zoom BEFORE creating wrappers & starting canvas renders (no double-render race!)
+    if (fitInitialZoom && sizes.length > 0) {
+      const gutter = window.innerWidth <= 768 ? 20 : 72;
+      const avail = Math.max(240, this.el.clientWidth - gutter);
+      const fit = Math.max(0.25, Math.min(1.25, avail / sizes[0].width));
+      store.zoom = Math.round(fit * 100) / 100;
+    }
 
     this.suppressObserverUntil = Date.now() + 250;
     this.observer.disconnect();
@@ -316,8 +325,6 @@ export class DocumentViewer {
     for (const host of this.hosts.values()) {
       host.wrapper.style.width = `${host.baseWidth * zoom}px`;
       host.wrapper.style.height = `${host.baseHeight * zoom}px`;
-      host.canvas.style.width = `${host.baseWidth * zoom}px`;
-      host.canvas.style.height = `${host.baseHeight * zoom}px`;
       this.syncFormScales(host);
       this.syncDetectedScales(host);
       this.renderPageOverlays(host);

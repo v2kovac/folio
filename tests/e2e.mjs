@@ -128,6 +128,14 @@ try {
     assert.equal(await page.locator('.thumb-card').count(), 2);
     assert.ok((await page.locator('.pdf-form-input, .pdf-form-checkbox').count()) >= 7, 'AcroForm fields should render');
     assert.ok((await page.locator('.detected-input, .detected-checkbox').count()) >= 2, 'Auto-detected fields should render');
+
+    // Verify canvas is locked 1:1 with the .pdf-page wrapper (never desynced from form/overlay layers)
+    const alignment = await page.evaluate(() => {
+      const p = document.querySelector('.pdf-page').getBoundingClientRect();
+      const c = document.querySelector('.pdf-page canvas').getBoundingClientRect();
+      return { dw: Math.abs(p.width - c.width), dh: Math.abs(p.height - c.height) };
+    });
+    assert.ok(alignment.dw <= 1 && alignment.dh <= 1, `Canvas must match page wrapper 1:1, got diff ${JSON.stringify(alignment)}`);
   });
 
   await step('Fill AcroForm fields & auto-detected flat field on page 2', async () => {

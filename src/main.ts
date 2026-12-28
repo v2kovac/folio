@@ -842,12 +842,9 @@ store.subscribe((kind) => {
     if (!store.doc) clearPdfProxyCache();
     syncShell();
     sidebar.render();
-    void viewer.rebuildPages().then(() => {
+    void viewer.rebuildPages({ fitInitialZoom: true }).then(() => {
       if (store.doc) {
-        const fit = viewer.getFitWidthScale();
-        store.zoom = Math.round(Math.min(1.25, fit) * 100) / 100;
         lastZoom = store.zoom;
-        viewer.syncZoom();
         syncShell();
       }
     });
@@ -855,7 +852,7 @@ store.subscribe((kind) => {
   } else if (kind === 'pages') {
     syncShell();
     sidebar.render();
-    void viewer.rebuildPages(true);
+    void viewer.rebuildPages({ preservePage: true });
   } else if (kind === 'forms') {
     viewer.syncFormValues();
     syncShell();

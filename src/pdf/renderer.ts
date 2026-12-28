@@ -9,6 +9,7 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
 const docCache = new Map<string, Promise<PDFDocumentProxy>>();
 const activeRenders = new WeakMap<HTMLCanvasElement, RenderTask>();
+const renderTokens = new WeakMap<HTMLCanvasElement, number>();
 
 export function loadPdfProxy(docId: string, buffer: ArrayBuffer): Promise<PDFDocumentProxy> {
   const existing = docCache.get(docId);
@@ -55,6 +56,9 @@ export async function renderPageToCanvas(
   extraRotation: Rotation,
   cssScale: number
 ): Promise<{ width: number; height: number }> {
+  const token = (renderTokens.get(canvas) ?? 0) + 1;
+  renderTokens.set(canvas, token);
+
   const prevTask = activeRenders.get(canvas);
   if (prevTask) {
     try {
@@ -65,17 +69,17 @@ export async function renderPageToCanvas(
   }
 
   const pdf = await loadPdfProxy(docId, buffer);
+  if (renderTokens.get(canvas) !== token) return { width: 0, height: 0 };
   const page = await pdf.getPage(pageIndex + 1);
-  const totalRotation = (page.rotate + extraRotation) % 360;
+  if (renderTokens.get(canvas) !== token) return { width: 0, height: 0 };
 
+  const totalRotation = (page.rotate + extraRotation) % 360;
   const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
   const cssViewport = page.getViewport({ scale: cssScale, rotation: totalRotation });
   const renderViewport = page.getViewport({ scale: cssScale * dpr, rotation: totalRotation });
 
   canvas.width = Math.max(1, Math.floor(renderViewport.width));
   canvas.height = Math.max(1, Math.floor(renderViewport.height));
-  canvas.style.width = `${cssViewport.width}px`;
-  canvas.style.height = `${cssViewport.height}px`;
 
   const ctx = canvas.getContext('2d', { alpha: false });
   if (!ctx) {
@@ -89,7 +93,7 @@ export async function renderPageToCanvas(
     canvas,
     canvasContext: ctx,
     viewport: renderViewport,
-    annotationMode: pdfjsLib.AnnotationMode.ENABLE,
+    annotationMode: pdfjsLib.AnnotationMode.DISABLE,
   });
   activeRenders.set(canvas, task);
 
