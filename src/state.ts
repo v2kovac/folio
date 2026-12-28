@@ -58,6 +58,7 @@ class AppStore {
   private redoStack: DocEdits[] = [];
   private listeners = new Set<Listener>();
   private saveTimer: number | null = null;
+  private inFlightSave: Promise<void> | null = null;
 
   subscribe(fn: Listener): () => void {
     this.listeners.add(fn);
@@ -499,23 +500,36 @@ class AppStore {
       window.clearTimeout(this.saveTimer);
       this.saveTimer = null;
       await this.persistNow();
+    } else if (this.inFlightSave) {
+      await this.inFlightSave;
     }
   }
 
-  private async persistNow(): Promise<void> {
-    if (!this.doc) return;
+  private persistNow(): Promise<void> {
+    if (!this.doc) return Promise.resolve();
     const targetDoc = this.doc;
-    try {
-      const thumb = await generateLiveThumbnail(targetDoc).catch(() => targetDoc.thumbnailDataUrl);
-      if (thumb) targetDoc.thumbnailDataUrl = thumb;
-      await saveDocument(targetDoc);
-      this.saveStatus = 'saved';
-      this.recentDocs = await listDocuments();
-      this.emit('save');
-      this.emit('recent');
-    } catch (err) {
-      console.error('Failed to save document:', err);
-    }
+    const prev = this.inFlightSave ?? Promise.resolve();
+    const run = prev
+      .catch(() => {})
+      .then(async () => {
+        try {
+          const thumb = await generateLiveThumbnail(targetDoc).catch(() => targetDoc.thumbnailDataUrl);
+          if (thumb) targetDoc.thumbnailDataUrl = thumb;
+          await saveDocument(targetDoc);
+          this.saveStatus = 'saved';
+          this.recentDocs = await listDocuments();
+          this.emit('save');
+          this.emit('recent');
+        } catch (err) {
+          console.error('Failed to save document:', err);
+        } finally {
+          if (this.inFlightSave === run) {
+            this.inFlightSave = null;
+          }
+        }
+      });
+    this.inFlightSave = run;
+    return run;
   }
 }
 
