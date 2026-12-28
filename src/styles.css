@@ -626,6 +626,8 @@ button:focus:not(:focus-visible) {
 
 .thumb-canvas-wrap {
   position: relative;
+  width: 118px;
+  aspect-ratio: 612 / 792;
   border-radius: 6px;
   overflow: hidden;
   background: #ffffff;
@@ -640,15 +642,8 @@ button:focus:not(:focus-visible) {
 
 .thumb-canvas {
   display: block;
-  width: 112px;
-  min-height: 145px;
-  max-width: 126px;
-  height: auto !important;
-}
-
-.thumb-card.is-loaded .thumb-canvas {
-  width: auto;
-  min-height: 0;
+  width: 100%;
+  height: 100%;
 }
 
 .thumb-actions {

@@ -316,13 +316,23 @@ try {
   });
 
   await step('View commands (Zoom In/Out, Actual Size, Fit Width, Sidebar, Detected Fields, Theme)', async () => {
+    // Jump to Page 2 and confirm zooming in/out keeps Page 2 active (never jumps back to Page 1!)
+    await page.locator('.thumb-card').nth(1).click();
+    await page.waitForTimeout(150);
+    assert.equal(await page.locator('.thumb-card').nth(1).evaluate((el) => el.classList.contains('is-active')), true, 'Clicking Page 2 thumbnail must jump instantly to Page 2');
+
     await runCommand('Actual Size', 'Actual Size (100%)');
     assert.equal(await page.locator('[data-zoom-fit]').innerText(), '100%');
     await runCommand('Zoom In', 'Zoom In');
     assert.equal(await page.locator('[data-zoom-fit]').innerText(), '115%');
+    await page.waitForTimeout(150);
+    assert.equal(await page.locator('.thumb-card').nth(1).evaluate((el) => el.classList.contains('is-active')), true, 'Zooming In on Page 2 must stay on Page 2');
     await runCommand('Zoom Out', 'Zoom Out');
     assert.equal(await page.locator('[data-zoom-fit]').innerText(), '100%');
+    await page.waitForTimeout(150);
+    assert.equal(await page.locator('.thumb-card').nth(1).evaluate((el) => el.classList.contains('is-active')), true, 'Zooming Out on Page 2 must stay on Page 2');
     await runCommand('Fit Page to Width', 'Fit Page to Width');
+    await page.locator('.thumb-card').first().click();
 
     await runCommand('Toggle Page Sidebar', 'Toggle Page Sidebar');
     assert.equal(await page.locator('.sidebar').isVisible(), false);

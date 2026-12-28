@@ -48,11 +48,17 @@ export class PageSidebar {
           if (!page) continue;
           const buf = doc.sourceDocs[page.docId];
           const canvas = card.querySelector<HTMLCanvasElement>('.thumb-canvas');
+          const wrap = card.querySelector<HTMLElement>('.thumb-canvas-wrap');
           if (buf && canvas) {
             card.dataset.rendered = '1';
             this.thumbObserver.unobserve(card);
             void renderPageToCanvas(canvas, page.docId, buf, page.sourcePageIndex, page.rotation, 0.2)
-              .then(() => card.classList.add('is-loaded'))
+              .then(({ width, height }) => {
+                if (wrap && width > 0 && height > 0) {
+                  wrap.style.aspectRatio = `${width} / ${height}`;
+                }
+                card.classList.add('is-loaded');
+              })
               .catch(() => {
                 card.dataset.rendered = '0';
               });
@@ -84,7 +90,7 @@ export class PageSidebar {
       card.dataset.pageId = page.id;
 
       card.innerHTML = `
-        <div class="thumb-canvas-wrap">
+        <div class="thumb-canvas-wrap"${page.rotation === 90 || page.rotation === 270 ? ' style="aspect-ratio: 792 / 612"' : ''}>
           <canvas class="thumb-canvas" width="1" height="1"></canvas>
           <div class="thumb-actions">
             <button type="button" class="thumb-action-btn" data-rotate title="Rotate 90° CW">${iconSvg('rotate-cw', 12)}</button>
@@ -159,7 +165,14 @@ export class PageSidebar {
       const active = idx === store.currentPageIndex;
       card.classList.toggle('is-active', active);
       if (active && activeChanged && store.sidebarOpen) {
-        card.scrollIntoView({ block: 'nearest' });
+        // Scroll ONLY the sidebar list container directly (never ancestor containers) if card is out of view
+        const top = card.offsetTop;
+        const bottom = top + card.offsetHeight;
+        if (top < this.listEl.scrollTop + 8) {
+          this.listEl.scrollTop = Math.max(0, top - 12);
+        } else if (bottom > this.listEl.scrollTop + this.listEl.clientHeight - 8) {
+          this.listEl.scrollTop = bottom - this.listEl.clientHeight + 12;
+        }
       }
     });
   }

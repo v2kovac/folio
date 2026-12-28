@@ -33,6 +33,9 @@ export class DocumentViewer {
   private rebuildToken = 0;
   private suppressObserverUntil = 0;
   private resyncTimer: number | null = null;
+  private scrollRenderTimer: number | null = null;
+  private lastScrollTs = 0;
+  private pendingZoomAnchor: { clientX: number; clientY: number } | null = null;
 
   constructor(onNeedSignature: () => void) {
     this.onNeedSignature = onNeedSignature;
@@ -51,16 +54,32 @@ export class DocumentViewer {
 
     this.bindTouchZoom();
 
+    this.el.addEventListener(
+      'scroll',
+      () => {
+        this.lastScrollTs = Date.now();
+        if (this.scrollRenderTimer !== null) window.clearTimeout(this.scrollRenderTimer);
+        this.scrollRenderTimer = window.setTimeout(() => {
+          this.scrollRenderTimer = null;
+          this.renderVisiblePages();
+        }, 65);
+      },
+      { passive: true }
+    );
+
     this.observer = new IntersectionObserver(
       (entries) => {
+        const fastScrolling = Date.now() - this.lastScrollTs < 80;
         for (const entry of entries) {
           const pageId = (entry.target as HTMLElement).dataset.pageId;
           if (!pageId) continue;
           const host = this.hosts.get(pageId);
           if (!host) continue;
           if (entry.isIntersecting) {
-            void this.ensureRendered(host);
             this.visiblePixels.set(pageId, entry.intersectionRect.height);
+            if (!fastScrolling) {
+              void this.ensureRendered(host);
+            }
           } else {
             this.visiblePixels.set(pageId, 0);
           }
@@ -73,6 +92,20 @@ export class DocumentViewer {
       },
       { root: this.el, rootMargin: '200px 0px', threshold: [0, 0.1, 0.25, 0.5, 0.75, 1] }
     );
+  }
+
+  private isNearViewport(host: PageHost, margin = 300): boolean {
+    const viewRect = this.el.getBoundingClientRect();
+    const r = host.wrapper.getBoundingClientRect();
+    return r.bottom >= viewRect.top - margin && r.top <= viewRect.bottom + margin;
+  }
+
+  private renderVisiblePages(): void {
+    for (const host of this.hosts.values()) {
+      if (this.isNearViewport(host, 250)) {
+        void this.ensureRendered(host);
+      }
+    }
   }
 
   private scheduleVisiblePageSync(): void {
@@ -222,27 +255,20 @@ export class DocumentViewer {
   }
 
   zoomAroundPoint(nextZoom: number, clientX: number, clientY: number): void {
-    const prevZoom = store.zoom;
-    if (Math.abs(nextZoom - prevZoom) < 0.005) return;
-    const rect = this.el.getBoundingClientRect();
-    const contentX = this.el.scrollLeft + (clientX - rect.left);
-    const contentY = this.el.scrollTop + (clientY - rect.top);
-    const ratio = nextZoom / prevZoom;
+    if (Math.abs(nextZoom - store.zoom) < 0.005) return;
+    this.pendingZoomAnchor = { clientX, clientY };
     store.setZoom(nextZoom);
-    requestAnimationFrame(() => {
-      this.el.scrollLeft = Math.max(0, contentX * ratio - (clientX - rect.left));
-      this.el.scrollTop = Math.max(0, contentY * ratio - (clientY - rect.top));
-    });
   }
 
-  scrollToPage(index: number, instant = false): void {
+  scrollToPage(index: number): void {
     const page = store.doc?.pages[index];
     if (!page) return;
     const host = this.hosts.get(page.id);
     if (!host) return;
-    this.suppressObserverUntil = Date.now() + (instant ? 150 : 500);
-    host.wrapper.scrollIntoView({ behavior: instant ? 'auto' : 'smooth', block: 'start' });
+    this.suppressObserverUntil = Date.now() + 120;
+    this.el.scrollTop = Math.max(0, host.wrapper.offsetTop - 20);
     store.setCurrentPage(index);
+    void this.ensureRendered(host);
   }
 
   async rebuildPages(options: { preservePage?: boolean; fitInitialZoom?: boolean } = {}): Promise<void> {
@@ -396,6 +422,43 @@ export class DocumentViewer {
 
   syncZoom(): void {
     const zoom = store.zoom;
+    const viewRect = this.el.getBoundingClientRect();
+    const anchor = this.pendingZoomAnchor;
+    this.pendingZoomAnchor = null;
+
+    // Anchor zoom around the pinch/tap point or viewport center so zooming NEVER jumps you to another page
+    const anchorClientX = anchor ? anchor.clientX : viewRect.left + viewRect.width / 2;
+    const anchorClientY = anchor ? anchor.clientY : viewRect.top + viewRect.height / 2;
+    const offsetXInView = anchorClientX - viewRect.left;
+    const offsetYInView = anchorClientY - viewRect.top;
+    const docAnchorX = this.el.scrollLeft + offsetXInView;
+    const docAnchorY = this.el.scrollTop + offsetYInView;
+
+    let anchorHost: PageHost | undefined;
+    let bestDist = Infinity;
+    for (const host of this.hosts.values()) {
+      const top = host.wrapper.offsetTop;
+      const bottom = top + host.wrapper.offsetHeight;
+      if (docAnchorY >= top && docAnchorY <= bottom) {
+        anchorHost = host;
+        break;
+      }
+      const dist = Math.min(Math.abs(docAnchorY - top), Math.abs(docAnchorY - bottom));
+      if (dist < bestDist) {
+        bestDist = dist;
+        anchorHost = host;
+      }
+    }
+
+    const relY = anchorHost
+      ? (docAnchorY - anchorHost.wrapper.offsetTop) / Math.max(1, anchorHost.wrapper.offsetHeight)
+      : 0;
+    const relX = anchorHost
+      ? (docAnchorX - anchorHost.wrapper.offsetLeft) / Math.max(1, anchorHost.wrapper.offsetWidth)
+      : 0.5;
+
+    this.suppressObserverUntil = Date.now() + 120;
+
     for (const host of this.hosts.values()) {
       host.wrapper.style.width = `${host.baseWidth * zoom}px`;
       host.wrapper.style.height = `${host.baseHeight * zoom}px`;
@@ -404,11 +467,20 @@ export class DocumentViewer {
       this.renderPageOverlays(host);
     }
 
+    if (anchorHost) {
+      const targetTop = anchorHost.wrapper.offsetTop + relY * anchorHost.wrapper.offsetHeight - offsetYInView;
+      this.el.scrollTop = Math.max(0, targetTop);
+      if (this.el.scrollWidth > this.el.clientWidth + 2) {
+        const targetLeft = anchorHost.wrapper.offsetLeft + relX * anchorHost.wrapper.offsetWidth - offsetXInView;
+        this.el.scrollLeft = Math.max(0, targetLeft);
+      } else {
+        this.el.scrollLeft = 0;
+      }
+    }
+
     // Re-render visible canvases crisply at new zoom
-    const viewRect = this.el.getBoundingClientRect();
     for (const host of this.hosts.values()) {
-      const r = host.wrapper.getBoundingClientRect();
-      if (r.bottom >= viewRect.top - 400 && r.top <= viewRect.bottom + 400) {
+      if (this.isNearViewport(host, 400)) {
         void this.ensureRendered(host, true);
       } else {
         host.renderedScale = 0;
@@ -442,6 +514,10 @@ export class DocumentViewer {
         host.pageSpec.sourcePageIndex,
         host.pageSpec.rotation
       ).catch(() => null);
+      if (!this.isNearViewport(host, 450)) {
+        host.sizeResolved = false;
+        return;
+      }
       if (size && (Math.abs(size.width - host.baseWidth) > 0.5 || Math.abs(size.height - host.baseHeight) > 0.5)) {
         host.baseWidth = size.width;
         host.baseHeight = size.height;
@@ -451,6 +527,7 @@ export class DocumentViewer {
     }
 
     if (force || Math.abs(host.renderedScale - store.zoom) > 0.005) {
+      if (!force && !this.isNearViewport(host, 450)) return;
       host.renderedScale = store.zoom;
       await renderPageToCanvas(
         host.canvas,
