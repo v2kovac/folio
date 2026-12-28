@@ -47,6 +47,7 @@ export async function createSamplePdf(): Promise<ArrayBuffer> {
       backgroundColor: rgb(0.98, 0.98, 0.99),
       borderWidth: 1,
     });
+    tf.setFontSize(11);
   };
 
   addLabeledField('FULL NAME', 'full_name', 54, 584, 240, 26, '');
@@ -56,7 +57,6 @@ export async function createSamplePdf(): Promise<ArrayBuffer> {
   page1.drawText('ROLE', { x: 314, y: 563, size: 9, font: bold, color: muted });
   const roleDropdown = form.createDropdown('role');
   roleDropdown.addOptions(['Engineer', 'Designer', 'Founder', 'Reviewer', 'Other']);
-  roleDropdown.select('Engineer');
   roleDropdown.addToPage(page1, {
     x: 314,
     y: 532,
@@ -66,6 +66,8 @@ export async function createSamplePdf(): Promise<ArrayBuffer> {
     backgroundColor: rgb(0.98, 0.98, 0.99),
     borderWidth: 1,
   });
+  roleDropdown.select('Engineer');
+  roleDropdown.setFontSize(11);
 
   // Section 2: Checklist
   page1.drawText('2. Verification Checklist', { x: 54, y: 486, size: 12, font: bold, color: ink });
@@ -79,7 +81,6 @@ export async function createSamplePdf(): Promise<ArrayBuffer> {
   checks.forEach(([name, label, checked], i) => {
     const cy = 454 - i * 28;
     const cb = form.createCheckBox(name);
-    if (checked) cb.check();
     cb.addToPage(page1, {
       x: 54,
       y: cy,
@@ -88,6 +89,7 @@ export async function createSamplePdf(): Promise<ArrayBuffer> {
       borderColor: line,
       borderWidth: 1,
     });
+    if (checked) cb.check();
     page1.drawText(label, { x: 78, y: cy + 3, size: 10.5, font, color: ink });
   });
 
@@ -104,6 +106,7 @@ export async function createSamplePdf(): Promise<ArrayBuffer> {
     backgroundColor: rgb(0.98, 0.98, 0.99),
     borderWidth: 1,
   });
+  notes.setFontSize(10.5);
 
   // Section 4: Signature block
   page1.drawText('4. Signature & Date', { x: 54, y: 222, size: 12, font: bold, color: ink });

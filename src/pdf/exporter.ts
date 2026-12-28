@@ -83,12 +83,22 @@ async function applyFormValuesToPdf(
       const field = form.getFieldMaybe(fieldName);
       if (!field) continue;
       if (field instanceof PDFTextField && typeof val === 'string') {
+        const da = field.acroField.getDefaultAppearance() ?? '';
+        if (da && /\b0\s+Tf\b/.test(da)) {
+          try { field.setFontSize(field.isMultiline() ? 10.5 : 11); } catch {}
+        }
         field.setText(val);
       } else if (field instanceof PDFCheckBox && typeof val === 'boolean') {
         if (val) field.check();
         else field.uncheck();
       } else if (field instanceof PDFDropdown && typeof val === 'string') {
-        if (val) field.select(val);
+        if (val) {
+          const da = field.acroField.getDefaultAppearance() ?? '';
+          if (da && /\b0\s+Tf\b/.test(da)) {
+            try { field.setFontSize(11); } catch {}
+          }
+          field.select(val);
+        }
       } else if (field instanceof PDFRadioGroup && typeof val === 'string') {
         if (val) field.select(val);
       } else if (field instanceof PDFOptionList && typeof val === 'string') {

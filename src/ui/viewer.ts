@@ -397,14 +397,13 @@ export class DocumentViewer {
   }
 
   private syncFormScales(host: PageHost): void {
-    const pageH = host.baseHeight * store.zoom;
+    const scaleRatio = (host.baseHeight / 792) * store.zoom;
     host.formLayer.querySelectorAll<HTMLElement>('[data-form-height]').forEach((el) => {
       const normH = Number(el.dataset.formHeight) || 0.03;
       const isMulti = el.dataset.formMulti === '1';
-      const pxH = normH * pageH;
-      const fontSize = isMulti
-        ? Math.max(8, Math.min(13.5, 10.5 * (host.baseHeight / 792) * store.zoom))
-        : Math.max(7.5, Math.min(13.5, pxH * 0.56));
+      const pxH = normH * host.baseHeight * store.zoom;
+      const targetPt = isMulti ? 10.5 : 11;
+      const fontSize = Math.max(7.5, Math.min(pxH * 0.62, targetPt * scaleRatio));
       el.style.fontSize = `${fontSize.toFixed(1)}px`;
     });
   }

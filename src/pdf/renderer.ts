@@ -208,7 +208,7 @@ export async function generateThumbnail(
   const page = await pdf.getPage(pageIndex + 1);
   const totalRotation = (page.rotate + extraRotation) % 360;
   const baseVp = page.getViewport({ scale: 1, rotation: totalRotation });
-  const targetWidth = 280;
+  const targetWidth = 420;
   const scale = targetWidth / baseVp.width;
   const vp = page.getViewport({ scale, rotation: totalRotation });
 
@@ -252,7 +252,7 @@ export async function generateLiveThumbnail(doc: DocRecord): Promise<string> {
   try {
     const page = await pdf.getPage(1);
     const baseVp = page.getViewport({ scale: 1 });
-    const scale = 280 / baseVp.width;
+    const scale = 420 / baseVp.width;
     const vp = page.getViewport({ scale });
 
     const canvas = document.createElement('canvas');
