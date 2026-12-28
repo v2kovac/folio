@@ -1131,8 +1131,8 @@ export class DocumentViewer {
     if (store.doc !== doc) return;
     this.renderFormFields(host, fields);
 
-    // Skip expensive vector/text form detection if the user already scrolled away from this page
-    if (!this.isNearViewport(host, 200)) {
+    // Skip expensive vector/text form detection if the user already scrolled away or is typing in Find
+    if (!this.isNearViewport(host, 200) || this.isBackgroundPaused()) {
       host.formLoaded = false;
       return;
     }

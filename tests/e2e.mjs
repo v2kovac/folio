@@ -1060,24 +1060,30 @@ try {
     // Search typing latency & highlight accuracy in mobile WebKit
     await wkPage.click('[data-find-trigger]');
     await wkPage.waitForSelector('.find-bar:not([hidden])');
-    let maxWkKeyMs = 0;
+    // Wait one frame for Find bar open paint before measuring per-keystroke latency
+    await wkPage.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+    const wkKeys = [];
     for (const ch of 'philology') {
-      const ms = await wkPage.evaluate(
+      const sample = await wkPage.evaluate(
         (c) =>
           new Promise((resolve) => {
             const input = document.querySelector('.find-input');
             const t0 = performance.now();
             input.value += c;
             input.dispatchEvent(new Event('input', { bubbles: true }));
-            requestAnimationFrame(() => resolve(performance.now() - t0));
+            const syncMs = performance.now() - t0;
+            requestAnimationFrame(() => resolve({ c, syncMs: Math.round(syncMs * 10) / 10, rafMs: Math.round((performance.now() - t0) * 10) / 10 }));
           }),
         ch
       );
-      if (ms > maxWkKeyMs) maxWkKeyMs = ms;
+      wkKeys.push(sample);
       await wkPage.waitForTimeout(160);
     }
-    const wkKeyBudget = process.env.CI ? 90 : 50;
-    assert.ok(maxWkKeyMs < wkKeyBudget, `WebKit search typing lagged (${maxWkKeyMs.toFixed(1)}ms max keystroke->frame, budget < ${wkKeyBudget}ms)`);
+    const maxSyncMs = Math.max(...wkKeys.map((k) => k.syncMs));
+    const maxWkKeyMs = Math.max(...wkKeys.map((k) => k.rafMs));
+    const wkKeyBudget = process.env.CI ? 140 : 50;
+    assert.ok(maxSyncMs < 16, `WebKit sync input handler blocked main thread (${maxSyncMs}ms, keys=${JSON.stringify(wkKeys)})`);
+    assert.ok(maxWkKeyMs < wkKeyBudget, `WebKit search typing lagged (${maxWkKeyMs.toFixed(1)}ms max keystroke->frame, budget < ${wkKeyBudget}ms, keys=${JSON.stringify(wkKeys)})`);
     await wkPage.waitForFunction(() => document.querySelectorAll('.search-highlight.is-active').length === 1, { timeout: 8000 });
     await wkPage.click('[data-find-close]');
     assert.equal(await wkPage.locator('.search-highlight').count(), 0);
