@@ -393,7 +393,8 @@ class AppStore {
     const page = this.doc.pages[pageIndex];
     if (!page) return;
     this.pushUndoSnapshot();
-    page.rotation = (((page.rotation + delta) % 360) + 360) % 360 as Rotation;
+    const nextRot = (((page.rotation + delta) % 360) + 360) % 360 as Rotation;
+    this.doc.pages[pageIndex] = { ...page, rotation: nextRot };
 
     // Transform overlays on this page so they stay pinned to the rotated spots without squishing upright text/signatures
     for (const ov of this.doc.overlays) {

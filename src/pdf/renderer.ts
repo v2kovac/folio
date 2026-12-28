@@ -1,4 +1,4 @@
-import type { DocRecord, FormFieldInfo, Rotation } from '../types';
+import type { DocRecord, FormFieldInfo, PdfLinkInfo, Rotation } from '../types';
 import { registerWorkerOpfsWriter } from '../storage';
 import type { DetectionResult } from './detector';
 import type { SearchBatchMatch, SearchBatchPage, SearchRect, TextLayerLine } from './pdfiumWorker';
@@ -440,6 +440,20 @@ export async function extractFormFields(
   await loadPdfDocument(doc, srcId);
   return callWorker<FormFieldInfo[]>(
     'extractFormFields',
+    { docId: srcId, pageIndex, extraRotation },
+    { priority: false }
+  );
+}
+
+export async function extractLinks(
+  doc: DocRecord,
+  srcId: string,
+  pageIndex: number,
+  extraRotation: Rotation
+): Promise<PdfLinkInfo[]> {
+  await loadPdfDocument(doc, srcId);
+  return callWorker<PdfLinkInfo[]>(
+    'extractLinks',
     { docId: srcId, pageIndex, extraRotation },
     { priority: false }
   );

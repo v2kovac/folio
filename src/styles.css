@@ -900,6 +900,7 @@ button:focus:not(:focus-visible) {
 }
 
 .viewer-scroll:not([data-tool='select']) .pdf-text-layer,
+.viewer-scroll:not([data-tool='select']) .pdf-link-layer,
 .viewer-scroll:not([data-tool='select']) .pdf-form-layer,
 .viewer-scroll:not([data-tool='select']) .pdf-detected-layer {
   pointer-events: none;
@@ -972,6 +973,7 @@ button:focus:not(:focus-visible) {
 }
 
 .pdf-text-layer,
+.pdf-link-layer,
 .pdf-search-layer,
 .pdf-form-layer,
 .pdf-detected-layer,
@@ -1015,6 +1017,28 @@ button:focus:not(:focus-visible) {
 
 .pdf-text-layer.textLayer ::selection {
   background: rgba(79, 70, 229, 0.28);
+}
+
+.pdf-link-layer {
+  pointer-events: none;
+}
+
+.pdf-link-hotspot {
+  position: absolute;
+  display: block;
+  padding: 0;
+  margin: 0;
+  border: none;
+  background: transparent;
+  border-radius: 2px;
+  cursor: pointer;
+  pointer-events: auto;
+  -webkit-tap-highlight-color: rgba(79, 70, 229, 0.18);
+  transition: background 0.12s;
+}
+
+.pdf-link-hotspot:hover {
+  background: rgba(79, 70, 229, 0.12);
 }
 
 .pdf-search-layer {

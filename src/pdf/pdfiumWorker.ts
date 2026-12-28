@@ -1,5 +1,5 @@
 import { init, type WrappedPdfiumModule } from '@embedpdf/pdfium';
-import type { FormFieldInfo, Rotation } from '../types';
+import type { FormFieldInfo, PdfLinkInfo, Rotation } from '../types';
 import { detectFillableFields, type Box, type DetectionResult, type HSegment, type TextRun } from './detector';
 
 interface SyncAccessHandleLike {
@@ -641,6 +641,129 @@ function handleExtractFormFields(
     }
 
     return fields;
+  } finally {
+    m.FPDF_ClosePage(page);
+  }
+}
+
+const SAFE_LINK_URI = /^(https?:\/\/|mailto:)/i;
+
+function handleExtractLinks(
+  m: WrappedPdfiumModule,
+  docId: string,
+  pageIndex: number,
+  extraRotation: Rotation
+): PdfLinkInfo[] {
+  const entry = docs.get(docId);
+  if (!entry) return [];
+
+  const page = m.FPDF_LoadPage(entry.docPtr, pageIndex);
+  if (!page) return [];
+
+  try {
+    const { pageW, pageH, fpdfRot } = getVisualPageSize(m, page, extraRotation);
+    const aff = buildPageToVisualMatrix(m, page, pageW, pageH, fpdfRot);
+    const links: PdfLinkInfo[] = [];
+
+    new DataView(heapU8(m).buffer).setInt32(scratchI32A, 0, true);
+    while (m.FPDFLink_Enumerate(page, scratchI32A, scratchI32B)) {
+      const dv = new DataView(heapU8(m).buffer);
+      const link = dv.getUint32(scratchI32B, true);
+      if (!link || !m.FPDFLink_GetAnnotRect(link, scratchF32Rect)) continue;
+
+      const left = dv.getFloat32(scratchF32Rect, true);
+      const top = dv.getFloat32(scratchF32Rect + 4, true);
+      const right = dv.getFloat32(scratchF32Rect + 8, true);
+      const bottom = dv.getFloat32(scratchF32Rect + 12, true);
+      const box = mapRectAffine(aff, left, top, right, bottom);
+      if (box.w < 2 || box.h < 2) continue;
+
+      let destPtr = 0;
+      let destPageIndex: number | undefined;
+      let destY: number | undefined;
+      let url: string | undefined;
+
+      const directDest = m.FPDFLink_GetDest(entry.docPtr, link);
+      if (directDest) {
+        const idx = m.FPDFDest_GetDestPageIndex(entry.docPtr, directDest);
+        if (idx >= 0) {
+          destPtr = directDest;
+          destPageIndex = idx;
+        }
+      }
+
+      if (destPageIndex === undefined) {
+        const action = m.FPDFLink_GetAction(link);
+        if (action) {
+          const actType = m.FPDFAction_GetType(action);
+          if (actType === 1) {
+            // PDFACTION_GOTO
+            const actDest = m.FPDFAction_GetDest(entry.docPtr, action);
+            if (actDest) {
+              const idx = m.FPDFDest_GetDestPageIndex(entry.docPtr, actDest);
+              if (idx >= 0) {
+                destPtr = actDest;
+                destPageIndex = idx;
+              }
+            }
+          } else if (actType === 3) {
+            // PDFACTION_URI
+            const len = m.FPDFAction_GetURIPath(entry.docPtr, action, 0, 0);
+            if (len > 1 && len < 4096) {
+              const uBuf = malloc(m, len);
+              try {
+                m.FPDFAction_GetURIPath(entry.docPtr, action, uBuf, len);
+                const raw = utf8Decoder.decode(heapU8(m).subarray(uBuf, uBuf + len - 1)).trim();
+                if (SAFE_LINK_URI.test(raw)) url = raw;
+              } finally {
+                free(m, uBuf);
+              }
+            }
+          }
+        }
+      }
+
+      if (destPtr && destPageIndex !== undefined) {
+        if (
+          m.FPDFDest_GetLocationInPage(
+            destPtr,
+            scratchF64Rect,
+            scratchF64Rect + 4,
+            scratchF64Rect + 8,
+            scratchF64Rect + 12,
+            scratchF64Rect + 16,
+            scratchF64Rect + 20
+          )
+        ) {
+          const dv2 = new DataView(heapU8(m).buffer);
+          if (dv2.getInt32(scratchF64Rect + 4, true)) {
+            const yPt = dv2.getFloat32(scratchF64Rect + 16, true);
+            const sizeOk = m.FPDF_GetPageSizeByIndexF(entry.docPtr, destPageIndex, scratchF32Mat);
+            const destH = sizeOk ? dv2.getFloat32(scratchF32Mat + 4, true) : 0;
+            if (destH > 1) {
+              const normY = 1 - yPt / destH;
+              if (Number.isFinite(normY) && normY > 0.02 && normY < 0.98) {
+                destY = normY;
+              }
+            }
+          }
+        }
+      }
+
+      if (destPageIndex !== undefined || url) {
+        links.push({
+          x: Math.max(0, box.x / pageW),
+          y: Math.max(0, box.y / pageH),
+          w: Math.min(1, box.w / pageW),
+          h: Math.min(1, box.h / pageH),
+          destPageIndex,
+          destY,
+          url,
+        });
+      }
+    }
+
+    return links;
   } finally {
     m.FPDF_ClosePage(page);
   }
@@ -1441,6 +1564,14 @@ self.onmessage = async (event: MessageEvent) => {
       self.postMessage({ id, ok: true, result: res }, { transfer });
     } else if (type === 'extractFormFields') {
       const res = handleExtractFormFields(
+        m,
+        payload.docId as string,
+        payload.pageIndex as number,
+        payload.extraRotation as Rotation
+      );
+      self.postMessage({ id, ok: true, result: res });
+    } else if (type === 'extractLinks') {
+      const res = handleExtractLinks(
         m,
         payload.docId as string,
         payload.pageIndex as number,

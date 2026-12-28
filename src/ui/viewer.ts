@@ -1,8 +1,8 @@
 import { store, uid } from '../state';
 import { hasSourceDoc } from '../storage';
-import { cancelPageRender, extractDetectedFields, extractFormFields, getPageSize, renderPageToCanvas, renderTextLayer } from '../pdf/renderer';
+import { cancelPageRender, extractDetectedFields, extractFormFields, extractLinks, getPageSize, renderPageToCanvas, renderTextLayer } from '../pdf/renderer';
 import { resolvePageMatchRects, type SearchMatch } from '../pdf/search';
-import type { DetectedField, FormFieldInfo, OverlayItem, PageSpec, TextOverlay } from '../types';
+import type { DetectedField, FormFieldInfo, OverlayItem, PageSpec, PdfLinkInfo, TextOverlay } from '../types';
 import { iconSvg } from '../icons';
 
 const TEXT_COLORS = ['#111827', '#1d4ed8', '#dc2626', '#15803d'];
@@ -17,6 +17,7 @@ interface PageHost {
   pendingScale: number;
   stage: HTMLDivElement;
   textLayer: HTMLDivElement;
+  linkLayer: HTMLDivElement;
   searchLayer: HTMLDivElement;
   formLayer: HTMLDivElement;
   detectedLayer: HTMLDivElement;
@@ -27,6 +28,7 @@ interface PageHost {
   baseHeight: number;
   sizeResolved: boolean;
   formLoaded: boolean;
+  linksLoaded: boolean;
   textLoaded: boolean;
   cancelTextLayer: (() => void) | null;
   detectedFields: DetectedField[];
@@ -251,7 +253,7 @@ export class DocumentViewer {
             this.releaseHostCanvases(h);
             this.renderedHosts.delete(h);
           }
-          if (h?.stage.parentNode === h?.wrapper && h.overlayLayer.childElementCount === 0 && h.formLayer.childElementCount === 0 && h.detectedLayer.childElementCount === 0 && h.searchLayer.childElementCount === 0) {
+          if (h?.stage.parentNode === h?.wrapper && h.overlayLayer.childElementCount === 0 && h.formLayer.childElementCount === 0 && h.detectedLayer.childElementCount === 0 && h.searchLayer.childElementCount === 0 && h.linkLayer.childElementCount === 0) {
             h.stage.remove();
             this.mountedStages.delete(h);
           }
@@ -386,6 +388,7 @@ export class DocumentViewer {
           if (this.isBackgroundPaused()) break;
           if (this.isNearViewport(h, 120)) {
             void this.ensureTextLayerLoaded(h);
+            void this.ensureLinksLoaded(h);
             void this.ensureFormsLoaded(h);
           }
         }
@@ -458,6 +461,10 @@ export class DocumentViewer {
       host.textLayer.innerHTML = '';
     }
     host.textLoaded = false;
+    if (host.linkLayer.childElementCount > 0) {
+      host.linkLayer.innerHTML = '';
+    }
+    host.linksLoaded = false;
   }
 
   private evictDistantCanvases(centerIndex: number): void {
@@ -473,6 +480,7 @@ export class DocumentViewer {
       // Unmount empty stage off-screen so thousands of pages hold zero GPU transform layers
       if (
         host.textLayer.childElementCount === 0 &&
+        host.linkLayer.childElementCount === 0 &&
         host.overlayLayer.childElementCount === 0 &&
         host.formLayer.childElementCount === 0 &&
         host.detectedLayer.childElementCount === 0 &&
@@ -565,10 +573,10 @@ export class DocumentViewer {
           return;
         }
 
-        // Double-tap to toggle Fit Width <-> Zoomed In (only in select mode, not on inputs/buttons/active text selection)
+        // Double-tap to toggle Fit Width <-> Zoomed In (only in select mode, not on inputs/buttons/links/active text selection)
         if (e.touches.length === 1 && store.tool === 'select') {
           const target = e.target as HTMLElement | null;
-          if (target?.closest('input, textarea, select, button, .overlay-item')) return;
+          if (target?.closest('input, textarea, select, button, a, .overlay-item')) return;
           if (window.getSelection()?.toString()) return;
           const now = Date.now();
           const t = e.touches[0];
@@ -704,12 +712,16 @@ export class DocumentViewer {
     store.setZoom(clamped);
   }
 
-  scrollToPage(index: number): void {
+  scrollToPage(index: number, destYNorm?: number): void {
     const page = store.doc?.pages[index];
     if (!page) return;
     const host = this.hosts.get(page.id);
     if (!host) return;
-    const targetTop = Math.max(0, this.getPageTop(host.index) - 20);
+    const yOffset =
+      destYNorm !== undefined && destYNorm > 0 && page.rotation === 0
+        ? destYNorm * this.getPageHeight(host.index)
+        : 0;
+    const targetTop = Math.max(0, this.getPageTop(host.index) + yOffset - 20);
     this.syncWindow(false, targetTop);
     this.el.scrollTop = targetTop;
     this.cancelOffscreenPendingRenders();
@@ -851,7 +863,7 @@ export class DocumentViewer {
         (!resolved || (Math.abs(reusable.baseWidth - width) < 0.5 && Math.abs(reusable.baseHeight - height) < 0.5))
       ) {
         reusable.index = i;
-        reusable.pageSpec = spec;
+        reusable.pageSpec = { ...spec };
         reusable.wrapper.dataset.pageIndex = String(i);
         if (resolved) reusable.sizeResolved = true;
         this.hosts.set(spec.id, reusable);
@@ -888,6 +900,9 @@ export class DocumentViewer {
       const textLayer = document.createElement('div');
       textLayer.className = 'pdf-text-layer textLayer';
 
+      const linkLayer = document.createElement('div');
+      linkLayer.className = 'pdf-link-layer';
+
       const searchLayer = document.createElement('div');
       searchLayer.className = 'pdf-search-layer';
 
@@ -903,17 +918,18 @@ export class DocumentViewer {
       const draftLayer = document.createElement('div');
       draftLayer.className = 'pdf-draft-layer';
 
-      stage.append(textLayer, searchLayer, formLayer, detectedLayer, overlayLayer, draftLayer);
+      stage.append(textLayer, linkLayer, searchLayer, formLayer, detectedLayer, overlayLayer, draftLayer);
 
       const host: PageHost = {
         index: i,
-        pageSpec: spec,
+        pageSpec: { ...spec },
         wrapper,
         canvas: null,
         pendingCanvas: null,
         pendingScale: 0,
         stage,
         textLayer,
+        linkLayer,
         searchLayer,
         formLayer,
         detectedLayer,
@@ -924,6 +940,7 @@ export class DocumentViewer {
         baseHeight: height,
         sizeResolved: resolved,
         formLoaded: false,
+        linksLoaded: false,
         textLoaded: false,
         cancelTextLayer: null,
         detectedFields: [],
@@ -938,9 +955,9 @@ export class DocumentViewer {
       }
     }
 
-    // Release canvases of any removed/replaced hosts
+    // Release canvases of any removed or replaced (e.g. rotated) hosts
     for (const old of prevHosts.values()) {
-      if (!this.hosts.has(old.pageSpec.id)) {
+      if (this.hosts.get(old.pageSpec.id) !== old) {
         this.releaseHostCanvases(old);
       }
     }
@@ -1002,10 +1019,11 @@ export class DocumentViewer {
       revealOnce();
     }
 
-    // PRIORITY 1: Interactive layers (text selection + forms) ONLY after every visible pixel is painted
+    // PRIORITY 1: Interactive layers (text selection + links + forms) ONLY after every visible pixel is painted
     for (const vh of visibleHosts) {
       if (token !== this.rebuildToken) return;
       void this.ensureTextLayerLoaded(vh);
+      void this.ensureLinksLoaded(vh);
       void this.ensureFormsLoaded(vh);
     }
 
@@ -1443,6 +1461,23 @@ export class DocumentViewer {
     }
   }
 
+  private async ensureLinksLoaded(host: PageHost): Promise<void> {
+    const doc = store.doc;
+    if (!doc || host.linksLoaded) return;
+    if (!this.isNearViewport(host, 200)) return;
+    if (!hasSourceDoc(doc, host.pageSpec.docId)) return;
+
+    host.linksLoaded = true;
+    const links = await extractLinks(
+      doc,
+      host.pageSpec.docId,
+      host.pageSpec.sourcePageIndex,
+      host.pageSpec.rotation
+    ).catch(() => [] as PdfLinkInfo[]);
+    if (store.doc !== doc || !host.linksLoaded) return;
+    this.renderLinks(host, links);
+  }
+
   private async ensureFormsLoaded(host: PageHost): Promise<void> {
     const doc = store.doc;
     if (!doc || host.formLoaded) return;
@@ -1613,6 +1648,58 @@ export class DocumentViewer {
 
       host.detectedLayer.appendChild(wrap);
     }
+  }
+
+  private renderLinks(host: PageHost, links: PdfLinkInfo[]): void {
+    host.linkLayer.innerHTML = '';
+    const doc = store.doc;
+    if (!doc || links.length === 0) return;
+    this.mountStage(host);
+
+    const frag = document.createDocumentFragment();
+    for (const link of links) {
+      if (link.destPageIndex !== undefined) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'pdf-link-hotspot';
+        btn.style.left = `${link.x * 100}%`;
+        btn.style.top = `${link.y * 100}%`;
+        btn.style.width = `${link.w * 100}%`;
+        btn.style.height = `${link.h * 100}%`;
+        const targetPageIdx = doc.pages.findIndex(
+          (p) => p.docId === host.pageSpec.docId && p.sourcePageIndex === link.destPageIndex
+        );
+        if (targetPageIdx < 0) continue;
+        btn.title = `Go to page ${targetPageIdx + 1}`;
+        btn.setAttribute('aria-label', `Go to page ${targetPageIdx + 1}`);
+        btn.dataset.destPageIndex = String(targetPageIdx);
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          const curDoc = store.doc;
+          if (!curDoc) return;
+          const idx = curDoc.pages.findIndex(
+            (p) => p.docId === host.pageSpec.docId && p.sourcePageIndex === link.destPageIndex
+          );
+          if (idx >= 0) this.scrollToPage(idx, link.destY);
+        });
+        frag.appendChild(btn);
+      } else if (link.url) {
+        const a = document.createElement('a');
+        a.className = 'pdf-link-hotspot';
+        a.href = link.url;
+        a.target = '_blank';
+        a.rel = 'noopener noreferrer';
+        a.title = link.url;
+        a.setAttribute('aria-label', link.url);
+        a.style.left = `${link.x * 100}%`;
+        a.style.top = `${link.y * 100}%`;
+        a.style.width = `${link.w * 100}%`;
+        a.style.height = `${link.h * 100}%`;
+        a.addEventListener('click', (e) => e.stopPropagation());
+        frag.appendChild(a);
+      }
+    }
+    host.linkLayer.appendChild(frag);
   }
 
   private renderFormFields(host: PageHost, fields: FormFieldInfo[]): void {

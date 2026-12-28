@@ -168,6 +168,7 @@ sidebarBackdrop.addEventListener('click', () => {
   if (store.sidebarOpen) store.toggleSidebar();
 });
 let searchAbort: AbortController | null = null;
+let searchRefreshTimer: number | null = null;
 let searchMatches: SearchMatch[] = [];
 let activeSearchIndex = -1;
 let searchCapped = false;
@@ -1157,9 +1158,23 @@ store.subscribe((kind) => {
   } else if (kind === 'forms') {
     viewer.syncFormValues();
     syncShell();
+    if (findBar.isOpen && findBar.query.trim()) {
+      if (searchRefreshTimer !== null) window.clearTimeout(searchRefreshTimer);
+      searchRefreshTimer = window.setTimeout(() => {
+        searchRefreshTimer = null;
+        if (store.doc && findBar.isOpen && findBar.query.trim()) void runDocumentSearch(findBar.query);
+      }, 250);
+    }
   } else if (kind === 'overlays') {
     viewer.renderAllOverlays();
     syncShell();
+    if (findBar.isOpen && findBar.query.trim()) {
+      if (searchRefreshTimer !== null) window.clearTimeout(searchRefreshTimer);
+      searchRefreshTimer = window.setTimeout(() => {
+        searchRefreshTimer = null;
+        if (store.doc && findBar.isOpen && findBar.query.trim()) void runDocumentSearch(findBar.query);
+      }, 250);
+    }
   } else if (kind === 'recent') {
     homeView.render();
   } else if (kind === 'save') {

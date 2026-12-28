@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { spawn } from 'node:child_process';
 import { chromium, webkit } from 'playwright-core';
-import { PDFDocument, StandardFonts } from 'pdf-lib';
+import { PDFDocument, PDFName, PDFString, StandardFonts } from 'pdf-lib';
 
 const PORT = 4179;
 const URL = `http://127.0.0.1:${PORT}/`;
@@ -375,6 +375,35 @@ try {
     assert.equal(await p1.locator('.overlay-item').count(), beforeTotal + 1);
     await runCommand('Redo', 'Redo');
     assert.equal(await p1.locator('.overlay-item').count(), beforeTotal);
+
+    // Verify Find searches BOTH user-added Text overlays ("Approved Note") AND filled AcroForm fields ("Jane Doe"),
+    // AND updates live when an edited overlay is removed via Undo while Find is still open!
+    await page.click('[data-find-trigger]');
+    await page.fill('.find-input', 'Approved Note');
+    await page.waitForSelector('.search-highlight.is-active', { timeout: 5000 });
+    assert.equal((await page.locator('.find-count').innerText()).trim(), '1 / 1', 'Find must match user-added Text overlays');
+    await page.fill('.find-input', 'Jane Doe');
+    await page.waitForSelector('.search-highlight.is-active', { timeout: 5000 });
+    assert.equal((await page.locator('.find-count').innerText()).trim(), '1 / 1', 'Find must match filled AcroForm text inputs');
+    await page.click('[data-find-close]');
+
+    // Live Find refresh: place a temporary Text overlay, find it, Undo while Find stays open -> drops to 0 highlights live
+    await page.keyboard.press('t');
+    await page.mouse.click(box.x + box.width * 0.45, box.y + box.height * 0.62);
+    await page.waitForSelector('.overlay-text-edit');
+    await page.keyboard.type('LiveFindToken');
+    await page.keyboard.press('Escape');
+    await page.click('[data-find-trigger]');
+    await page.fill('.find-input', 'LiveFindToken');
+    await page.waitForSelector('.search-highlight.is-active', { timeout: 5000 });
+    assert.equal((await page.locator('.find-count').innerText()).trim(), '1 / 1');
+    await page.click('[data-undo]');
+    await page.waitForFunction(() => {
+      const txt = document.querySelector('.find-count')?.textContent || '';
+      return txt.includes('No matches') || txt.includes('0 / 0');
+    }, { timeout: 5000 });
+    assert.equal(await page.locator('.search-highlight').count(), 0, 'Undoing a matched text overlay must clear highlights live');
+    await page.click('[data-find-close]');
   });
 
   await step('Rotate CW, rapid double-rotate, and Rotate CCW (no duplicate pages, correct aspect ratio)', async () => {
@@ -413,12 +442,26 @@ try {
     await page.waitForTimeout(250);
     assert.equal(await page.locator('.pdf-page').count(), 2, 'Rapid double-rotate must never duplicate pages');
 
-    // Rotate CCW back to 180, then CW x2 -> back to 0 (portrait)
+    // Rotate CCW back to 180, verify 180° actually flips canvas pixels (not stale PageHost reuse!)
     await runCommand('Rotate Page Counter-Clockwise', 'Rotate Page Counter-Clockwise');
     await page.waitForFunction(() => {
-      const r = document.querySelector('.pdf-page')?.getBoundingClientRect();
-      return r && r.height > r.width;
+      const p = document.querySelector('.pdf-page');
+      const r = p?.getBoundingClientRect();
+      const c = p?.querySelector('canvas.pdf-canvas:not(.is-pending)');
+      return r && r.height > r.width && c && c.height > c.width;
     });
+    const flippedInk = await page.evaluate(() => {
+      const c = document.querySelector('.pdf-page canvas.pdf-canvas:not(.is-pending)');
+      const ctx = c.getContext('2d');
+      const top = ctx.getImageData(0, 0, c.width, Math.floor(c.height * 0.25)).data;
+      const bot = ctx.getImageData(0, Math.floor(c.height * 0.75), c.width, Math.floor(c.height * 0.25)).data;
+      let tInk = 0, bInk = 0;
+      for (let i = 0; i < top.length; i += 16) if (top[i] < 180) tInk++;
+      for (let i = 0; i < bot.length; i += 16) if (bot[i] < 180) bInk++;
+      return { tInk, bInk };
+    });
+    assert.ok(flippedInk.bInk > flippedInk.tInk * 1.3, `180° rotation must move Page 1 header ink to bottom (${JSON.stringify(flippedInk)})`);
+
     // Bring back to upright 0°
     await runCommand('Rotate Page Clockwise', 'Rotate Page Clockwise');
     await runCommand('Rotate Page Clockwise', 'Rotate Page Clockwise');
@@ -427,6 +470,20 @@ try {
       return r && r.height > r.width;
     });
     assert.equal(await page.locator('.pdf-page').count(), 2);
+
+    // Rotate non-active Page 2 directly from sidebar while viewing Page 1 -> Page 2 must rotate in main viewer too!
+    await page.evaluate(() => document.querySelector('.thumb-card[data-index="1"] [data-rotate]')?.click());
+    await page.waitForFunction(() => {
+      const r2 = document.querySelector('.pdf-page[data-page-index="1"]')?.getBoundingClientRect();
+      return r2 && r2.width > r2.height;
+    }, { timeout: 5000 });
+    const p1StillPortrait = await page.locator('.pdf-page[data-page-index="0"]').boundingBox();
+    assert.ok(p1StillPortrait.height > p1StillPortrait.width, 'Rotating Page 2 must not affect Page 1');
+    await runCommand('Undo', 'Undo');
+    await page.waitForFunction(() => {
+      const r2 = document.querySelector('.pdf-page[data-page-index="1"]')?.getBoundingClientRect();
+      return r2 && r2.height > r2.width;
+    }, { timeout: 5000 });
   });
 
   await step('Page navigation, Duplicate Page, Delete Page, and Clear Page Edits', async () => {
@@ -806,6 +863,145 @@ try {
     await v2App.waitForSelector('.recent-card', { timeout: 5000 });
     assert.equal(await v2App.locator('.recent-name').first().textContent(), 'Existing V2 Doc');
     await v2Ctx.close();
+  });
+
+  await step('PDF link annotations (TOC GoTo, named dest Y-offset, external URI, unsafe scheme filter, rotated link)', async () => {
+    const linkPdf = await PDFDocument.create();
+    const font = await linkPdf.embedFont(StandardFonts.Helvetica);
+    const p1 = linkPdf.addPage([612, 792]);
+    const p2 = linkPdf.addPage([612, 792]);
+    const p3 = linkPdf.addPage([612, 792]);
+    p1.drawText('TABLE OF CONTENTS', { x: 72, y: 740, size: 16, font });
+    p1.drawText('Jump to Chapter 3 Top', { x: 72, y: 690, size: 12, font });
+    p1.drawText('Jump to Chapter 3 Middle', { x: 72, y: 650, size: 12, font });
+    p1.drawText('External Freud Reference', { x: 72, y: 610, size: 12, font });
+    p1.drawText('Selectable Plain Text Outside Links', { x: 72, y: 520, size: 12, font });
+    p2.drawText('CHAPTER 2', { x: 72, y: 740, size: 16, font });
+    p3.drawText('CHAPTER 3 TOP', { x: 72, y: 740, size: 16, font });
+    p3.drawText('CHAPTER 3 MIDDLE SECTION', { x: 72, y: 380, size: 16, font });
+
+    // Named destination pointing to Page 3 at y = 380 (middle of page)
+    const namedDestArr = linkPdf.context.obj([p3.ref, PDFName.of('XYZ'), 0, 380, 0]);
+    const destsTree = linkPdf.context.obj({ Names: [PDFString.of('chap3_mid'), namedDestArr] });
+    linkPdf.catalog.set(PDFName.of('Names'), linkPdf.context.obj({ Dests: destsTree }));
+
+    const aTop = linkPdf.context.register(
+      linkPdf.context.obj({
+        Type: 'Annot',
+        Subtype: 'Link',
+        Rect: [70, 685, 260, 708],
+        Dest: [p3.ref, PDFName.of('Fit')],
+      })
+    );
+    const aMid = linkPdf.context.register(
+      linkPdf.context.obj({
+        Type: 'Annot',
+        Subtype: 'Link',
+        Rect: [70, 645, 260, 668],
+        A: { Type: 'Action', S: 'GoTo', D: PDFString.of('chap3_mid') },
+      })
+    );
+    const aUri = linkPdf.context.register(
+      linkPdf.context.obj({
+        Type: 'Annot',
+        Subtype: 'Link',
+        Rect: [70, 605, 260, 628],
+        A: { Type: 'Action', S: 'URI', URI: PDFString.of('https://example.com/freud') },
+      })
+    );
+    const aBad = linkPdf.context.register(
+      linkPdf.context.obj({
+        Type: 'Annot',
+        Subtype: 'Link',
+        Rect: [70, 565, 260, 588],
+        A: { Type: 'Action', S: 'URI', URI: PDFString.of('javascript:alert(1)') },
+      })
+    );
+    p1.node.set(PDFName.of('Annots'), linkPdf.context.obj([aTop, aMid, aUri, aBad]));
+    const linkPdfBytes = Buffer.from(await linkPdf.save());
+
+    const linkCtx = await browser.newContext({ viewport: { width: 1280, height: 860 } });
+    const linkPage = await linkCtx.newPage();
+    linkPage.on('pageerror', (err) => pageErrors.push(`links: ${err.message}`));
+    await linkPage.goto(URL, { waitUntil: 'networkidle' });
+    await linkPage.setInputFiles('#file-open-input', {
+      name: 'freud-links.pdf',
+      mimeType: 'application/pdf',
+      buffer: linkPdfBytes,
+    });
+    await linkPage.waitForSelector('.pdf-page[data-page-index="0"] .pdf-link-hotspot', { timeout: 6000 });
+
+    const hotspots = await linkPage.evaluate(() =>
+      Array.from(document.querySelectorAll('.pdf-page[data-page-index="0"] .pdf-link-hotspot')).map((el) => ({
+        tag: el.tagName,
+        href: el.getAttribute('href'),
+        target: el.getAttribute('target'),
+        rel: el.getAttribute('rel'),
+        dest: el.getAttribute('data-dest-page-index'),
+        left: parseFloat(el.style.left),
+        top: parseFloat(el.style.top),
+      }))
+    );
+    assert.equal(hotspots.length, 3, `Expected 3 safe links (javascript: filtered out), got ${JSON.stringify(hotspots)}`);
+    const ext = hotspots.find((h) => h.tag === 'A');
+    assert.equal(ext?.href, 'https://example.com/freud');
+    assert.equal(ext?.target, '_blank');
+    assert.equal(ext?.rel, 'noopener noreferrer');
+    assert.equal(hotspots.filter((h) => h.tag === 'BUTTON' && h.dest === '2').length, 2, 'Both direct /Dest and named GoTo must target Page 3');
+
+    // Click direct /Dest link (index 0) -> jumps to Page 3 top
+    await linkPage.locator('.pdf-page[data-page-index="0"] button.pdf-link-hotspot').nth(0).click();
+    await linkPage.waitForFunction(() => {
+      const c = document.querySelector('.pdf-page[data-page-index="2"] canvas:not(.is-pending)');
+      return c && c.width > 100 && getComputedStyle(c).opacity === '1';
+    }, { timeout: 6000 });
+    const scrollTopP3Top = await linkPage.evaluate(() => document.querySelector('.viewer-scroll').scrollTop);
+
+    // Return to Page 1 & click named-dest middle link (index 1) -> scrolls deeper into Page 3!
+    await linkPage.locator('.thumb-card[data-index="0"]').click();
+    await linkPage.waitForSelector('.pdf-page[data-page-index="0"] button.pdf-link-hotspot');
+    await linkPage.locator('.pdf-page[data-page-index="0"] button.pdf-link-hotspot').nth(1).click();
+    await linkPage.waitForTimeout(150);
+    const scrollTopP3Mid = await linkPage.evaluate(() => document.querySelector('.viewer-scroll').scrollTop);
+    assert.ok(scrollTopP3Mid > scrollTopP3Top + 150, `Named dest Y-offset link should scroll deeper into Page 3 (${scrollTopP3Top} -> ${scrollTopP3Mid})`);
+
+    // Return to Page 1 -> verify text selection outside link rects still works cleanly
+    await linkPage.locator('.thumb-card[data-index="0"]').click();
+    await linkPage.waitForSelector('.pdf-page[data-page-index="0"] .pdf-text-layer span');
+    const plainBox = await linkPage.evaluate(() => {
+      const span = Array.from(document.querySelectorAll('.pdf-page[data-page-index="0"] .pdf-text-layer span')).find(
+        (s) => (s.textContent || '').includes('Selectable Plain Text')
+      );
+      if (!span) return null;
+      const r = span.getBoundingClientRect();
+      return { x1: r.left + 2, y: (r.top + r.bottom) / 2, x2: r.right - 2 };
+    });
+    assert.ok(plainBox);
+    await linkPage.mouse.move(plainBox.x1, plainBox.y);
+    await linkPage.mouse.down();
+    await linkPage.mouse.move(plainBox.x2, plainBox.y, { steps: 6 });
+    await linkPage.mouse.up();
+    const selPlain = await linkPage.evaluate(() => window.getSelection()?.toString() || '');
+    assert.ok(selPlain.includes('Selectable Plain Text'), `Link layer must not block text selection, got "${selPlain}"`);
+
+    // Rotate Page 1 90° CW -> verify link hotspot moves to rotated coordinates AND clicking it still jumps to Page 3!
+    const beforeLeft = hotspots[0].left;
+    await linkPage.keyboard.press('r');
+    await linkPage.waitForFunction(() => {
+      const r = document.querySelector('.pdf-page[data-page-index="0"]')?.getBoundingClientRect();
+      const btn = document.querySelector('.pdf-page[data-page-index="0"] button.pdf-link-hotspot');
+      return r && r.width > r.height && Boolean(btn);
+    }, { timeout: 5000 });
+    const rotLeft = await linkPage.evaluate(() =>
+      parseFloat(document.querySelector('.pdf-page[data-page-index="0"] button.pdf-link-hotspot').style.left)
+    );
+    assert.ok(rotLeft > beforeLeft + 50, `Rotating Page 1 90° CW must rotate link hotspot to right side (${beforeLeft}% -> ${rotLeft}%)`);
+    await linkPage.locator('.pdf-page[data-page-index="0"] button.pdf-link-hotspot').first().click();
+    await linkPage.waitForTimeout(150);
+    const activeAfterRotClick = await linkPage.locator('.thumb-card[data-index="2"]').evaluate((el) => el.classList.contains('is-active'));
+    assert.equal(activeAfterRotClick, true, 'Clicking a rotated internal link must still jump to Page 3');
+
+    await linkCtx.close();
   });
 
   await step('Mobile viewport (390x844, ~62% zoom): detected inputs stay inside bounds & never overflow underline', async () => {
@@ -1217,17 +1413,33 @@ try {
     assert.ok(sbStats.cards > 0 && sbStats.cards <= 30, `WebKit sidebar must virtualize cards on 1,000-page book, got ${sbStats.cards}`);
     assert.ok(sbStats.hasCard200 && sbStats.scrollTop > 10000, `Sidebar must open scrolled to active page 200, got ${JSON.stringify(sbStats)}`);
 
-    // Clicking Rotate on Page 200 in sidebar must NOT jump sidebar scroll back to Page 1!
+    // Clicking Rotate on Page 200 in sidebar must NOT jump sidebar scroll back to Page 1, AND must actually rotate Page 200 in the main viewer!
     const beforeRotateScroll = sbStats.scrollTop;
     await wkPage.evaluate(() => {
       document.querySelector('.sidebar .thumb-card[data-index="199"] [data-rotate]')?.click();
     });
-    await wkPage.waitForTimeout(150);
+    await wkPage.waitForFunction(() => {
+      const p = document.querySelector('.pdf-page[data-page-index="199"]');
+      if (!p) return false;
+      const r = p.getBoundingClientRect();
+      const c = p.querySelector('canvas:not(.is-pending)');
+      return r.width > r.height && c && c.width > c.height;
+    }, { timeout: 8000 });
     const afterRotateScroll = await wkPage.evaluate(() => document.querySelector('.sidebar-list')?.scrollTop ?? 0);
     assert.ok(
       Math.abs(afterRotateScroll - beforeRotateScroll) < 50,
       `Rotating page 200 must preserve sidebar scroll position (${beforeRotateScroll} -> ${afterRotateScroll})`
     );
+    // Also rotate a non-active page (Page 201) from sidebar and verify main viewer Page 201 rotates too (catches shared PageSpec mutation bug!)
+    await wkPage.evaluate(() => {
+      document.querySelector('.sidebar .thumb-card[data-index="200"] [data-rotate]')?.click();
+    });
+    await wkPage.waitForFunction(() => {
+      const p = document.querySelector('.pdf-page[data-page-index="200"]');
+      if (!p) return false;
+      const r = p.getBoundingClientRect();
+      return r.width > r.height;
+    }, { timeout: 8000 });
 
     await wkPage.click('[data-sidebar-toggle]');
     const sbClosedCards = await wkPage.locator('.sidebar .thumb-card').count();

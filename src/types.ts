@@ -101,6 +101,16 @@ export interface DetectedField {
   placeholder?: string;
 }
 
+export interface PdfLinkInfo {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  destPageIndex?: number;
+  destY?: number;
+  url?: string;
+}
+
 export interface DocEdits {
   pages: PageSpec[];
   formValues: Record<string, FormFieldValue>;
