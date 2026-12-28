@@ -20,6 +20,7 @@ export interface SearchMatch {
 
 interface TextSegment {
   str: string;
+  cssFont: string;
   x: number;
   y: number;
   w: number;
@@ -172,8 +173,26 @@ function getPageGeomIndex(
       fullText += str;
       const end = fullText.length;
 
+      // Build CSS font matching the PDF's actual loaded FontFace + serif/sans-serif/monospace family
+      const fontName = 'fontName' in rawItem ? String(rawItem.fontName || '') : '';
+      const style = fontName ? textContent.styles?.[fontName] : undefined;
+      let sysLoaded = '';
+      if (fontName && page.commonObjs.has(fontName)) {
+        try {
+          const fo = page.commonObjs.get(fontName) as { systemFontInfo?: { loadedName?: string } } | null;
+          if (fo?.systemFontInfo?.loadedName) sysLoaded = fo.systemFontInfo.loadedName;
+        } catch {
+          // ignore
+        }
+      }
+      const fontParts: string[] = [];
+      if (sysLoaded) fontParts.push(`"${sysLoaded}"`);
+      if (fontName) fontParts.push(`"${fontName}"`);
+      fontParts.push(style?.fontFamily || 'sans-serif');
+
       segments.push({
         str,
+        cssFont: `16px ${fontParts.join(', ')}`,
         x: Math.max(0, x / pageW),
         y: Math.max(0, y / pageH),
         w: Math.min(1, w / pageW),
@@ -201,15 +220,15 @@ function getPageGeomIndex(
 }
 
 let measureCtx: CanvasRenderingContext2D | null = null;
-function measureTextFraction(full: string, start: number, end: number): [number, number] {
+function measureTextFraction(full: string, start: number, end: number, cssFont: string): [number, number] {
   if (start <= 0 && end >= full.length) return [0, 1];
   if (typeof document !== 'undefined') {
     if (!measureCtx) {
       const c = document.createElement('canvas');
       measureCtx = c.getContext('2d');
-      if (measureCtx) measureCtx.font = '16px Helvetica, Arial, sans-serif';
     }
     if (measureCtx) {
+      measureCtx.font = cssFont;
       const total = measureCtx.measureText(full).width;
       if (total > 0) {
         const x0 = start > 0 ? measureCtx.measureText(full.slice(0, start)).width / total : 0;
@@ -230,7 +249,7 @@ function rectsForRange(segments: TextSegment[], matchStart: number, matchEnd: nu
     const segLen = Math.max(1, seg.end - seg.start);
     const localStart = Math.max(0, matchStart - seg.start);
     const localEnd = Math.min(segLen, matchEnd - seg.start);
-    const [startFrac, endFrac] = measureTextFraction(seg.str, localStart, localEnd);
+    const [startFrac, endFrac] = measureTextFraction(seg.str, localStart, localEnd, seg.cssFont);
     const rx = seg.x + seg.w * startFrac;
     const rw = Math.max(0.004, seg.w * (endFrac - startFrac));
 
