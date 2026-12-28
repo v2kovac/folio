@@ -1,14 +1,20 @@
-const CACHE_NAME = 'folio-v72';
+const CACHE_NAME = 'folio-v73';
 const ASSET_CACHE = 'folio-assets-v1';
 const NAV_CACHE_KEY = './index.html';
-const NAV_TIMEOUT_MS = 300;
+const NAV_TIMEOUT_MS = 1200;
 
 self.addEventListener('install', (event) => {
   self.skipWaiting();
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) =>
-      cache.addAll(['./', NAV_CACHE_KEY, './icon.svg', './manifest.webmanifest', './sample.pdf']).catch(() => {})
-    )
+    caches.open(CACHE_NAME).then(async (cache) => {
+      // Bypass browser HTTP cache (GitHub Pages max-age=600) so new SW always caches the genuinely fresh index.html
+      await Promise.allSettled([
+        fetch(new Request(NAV_CACHE_KEY, { cache: 'reload' })).then((res) => {
+          if (res && res.status === 200) return cache.put(NAV_CACHE_KEY, res);
+        }),
+        cache.addAll(['./icon.svg', './manifest.webmanifest', './sample.pdf']),
+      ]);
+    })
   );
 });
 
@@ -31,7 +37,8 @@ self.addEventListener('fetch', (event) => {
     event.respondWith(
       caches.open(CACHE_NAME).then(async (cache) => {
         const cached = await cache.match(NAV_CACHE_KEY);
-        const network = fetch(req).then((res) => {
+        // Revalidate against server ETag so browser HTTP cache never hands back a stale pre-deploy index.html on reload
+        const network = fetch(new Request(req.url, { cache: 'no-cache', credentials: 'same-origin' })).then((res) => {
           if (res && res.status === 200) {
             cache.put(NAV_CACHE_KEY, res.clone());
           }

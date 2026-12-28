@@ -310,9 +310,7 @@ function syncThemeIcon(): void {
 }
 syncThemeIcon();
 
-let openingDocument = false;
 async function openPdfBuffer(name: string, buffer: ArrayBuffer): Promise<void> {
-  openingDocument = true;
   try {
     const srcId = uid('src');
     const pdf = await loadPdfBuffer(srcId, buffer);
@@ -339,8 +337,6 @@ async function openPdfBuffer(name: string, buffer: ArrayBuffer): Promise<void> {
   } catch (err) {
     console.error(err);
     showToast('Could not open that PDF file');
-  } finally {
-    openingDocument = false;
   }
 }
 
@@ -381,15 +377,10 @@ async function openSamplePdf(): Promise<void> {
 }
 
 async function openRecent(id: string): Promise<void> {
-  openingDocument = true;
-  try {
-    const ok = await store.openRecentById(id);
-    if (!ok) {
-      syncShell();
-      showToast('Document not found');
-    }
-  } finally {
-    openingDocument = false;
+  const ok = await store.openRecentById(id);
+  if (!ok) {
+    syncShell();
+    showToast('Document not found');
   }
 }
 
@@ -1025,7 +1016,6 @@ function syncSaveBadge(): void {
 }
 
 let lastDetect = store.detectFields;
-let updatePending = false;
 let reloadingForUpdate = false;
 
 async function applyAppUpdate(): Promise<void> {
@@ -1071,10 +1061,6 @@ store.subscribe((kind) => {
     if (!store.doc) {
       awaitingFirstPaint = false;
       clearPdfProxyCache();
-      if (updatePending) {
-        void applyAppUpdate();
-        return;
-      }
     } else {
       // Hold Home cleanly until the real crisp PDFium page(s) finish painting (~30-60ms, zero blurry preview shift!)
       awaitingFirstPaint = true;
@@ -1221,13 +1207,8 @@ if ('serviceWorker' in navigator && import.meta.env.PROD) {
     if (!hadController || reloadingForUpdate) return;
     void isRunningLatestBuild().then((alreadyLatest) => {
       if (alreadyLatest || reloadingForUpdate) return;
-      updatePending = true;
-      if (!store.doc && !openingDocument) {
-        void applyAppUpdate();
-      } else {
-        void store.flushSave(false);
-        updateToastEl.hidden = false;
-      }
+      if (store.doc) void store.flushSave(false);
+      updateToastEl.hidden = false;
     });
   });
 
@@ -1278,9 +1259,7 @@ window.addEventListener('popstate', () => {
   void (async () => {
     try {
       if (targetId) {
-        openingDocument = true;
         const ok = await store.openRecentById(targetId);
-        openingDocument = false;
         if (!ok) {
           syncingFromPopstate = false;
           syncUrlWithDoc(null, true);
@@ -1289,7 +1268,6 @@ window.addEventListener('popstate', () => {
         await store.closeDocument();
       }
     } finally {
-      openingDocument = false;
       syncingFromPopstate = false;
     }
   })();
@@ -1318,10 +1296,7 @@ void (async () => {
   const initialDocId = getDocIdFromUrl();
   const initPromise = store.init();
   if (initialDocId) {
-    openingDocument = true;
-    const ok = await store.openRecentById(initialDocId).finally(() => {
-      openingDocument = false;
-    });
+    const ok = await store.openRecentById(initialDocId);
     if (!ok) syncUrlWithDoc(null, true);
   }
   await initPromise;
