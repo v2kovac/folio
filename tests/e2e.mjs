@@ -397,6 +397,16 @@ try {
     await page.waitForSelector('.pdf-form-input[data-field-name="full_name"]');
     assert.equal(await page.locator('.pdf-form-input[data-field-name="full_name"]').inputValue(), 'Jane Doe');
     assert.ok((await page.locator('.pdf-page').first().locator('.overlay-item').count()) >= 5);
+
+    // Open a second tab concurrently while the first tab holds folio-db open: recent docs & saving must never block
+    const tab2 = await context.newPage();
+    await tab2.goto(URL, { waitUntil: 'networkidle' });
+    await tab2.waitForSelector('.recent-card', { timeout: 5000 });
+    assert.ok((await tab2.locator('.recent-card').count()) >= 2, 'Second tab must read recent docs without blocking');
+    await tab2.click('[data-sample]');
+    await tab2.waitForSelector('.pdf-page');
+    await tab2.waitForFunction(() => document.querySelector('[data-save-badge]')?.textContent === 'Saved', { timeout: 5000 });
+    await tab2.close();
   });
 
   assert.deepEqual(pageErrors, [], `Uncaught page errors: ${pageErrors.join('; ')}`);
