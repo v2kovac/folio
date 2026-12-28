@@ -855,7 +855,10 @@ store.subscribe((kind) => {
   } else if (kind === 'pages') {
     syncShell();
     sidebar.render();
-    void viewer.rebuildPages();
+    void viewer.rebuildPages(true);
+  } else if (kind === 'forms') {
+    viewer.syncFormValues();
+    syncShell();
   } else if (kind === 'overlays') {
     viewer.renderAllOverlays();
     syncShell();

@@ -28,6 +28,8 @@ export class DocumentViewer {
   private hosts = new Map<string, PageHost>();
   private observer: IntersectionObserver;
   private onNeedSignature: () => void;
+  private rebuildToken = 0;
+  private suppressObserverUntil = 0;
 
   constructor(onNeedSignature: () => void) {
     this.onNeedSignature = onNeedSignature;
@@ -64,7 +66,7 @@ export class DocumentViewer {
             }
           }
         }
-        if (bestIdx >= 0) {
+        if (bestIdx >= 0 && Date.now() >= this.suppressObserverUntil) {
           store.setCurrentPage(bestIdx);
         }
       },
@@ -75,8 +77,9 @@ export class DocumentViewer {
   getFitWidthScale(): number {
     const doc = store.doc;
     if (!doc || doc.pages.length === 0) return 1;
-    const first = this.hosts.get(doc.pages[0].id);
-    const pageW = first?.baseWidth || 612;
+    const activePage = doc.pages[store.currentPageIndex] ?? doc.pages[0];
+    const host = this.hosts.get(activePage.id) ?? this.hosts.get(doc.pages[0].id);
+    const pageW = host?.baseWidth || 612;
     const gutter = window.innerWidth <= 768 ? 20 : 72;
     const avail = Math.max(240, this.el.clientWidth - gutter);
     return Math.max(0.25, Math.min(2.2, avail / pageW));
@@ -191,35 +194,53 @@ export class DocumentViewer {
     });
   }
 
-  scrollToPage(index: number): void {
+  scrollToPage(index: number, instant = false): void {
     const page = store.doc?.pages[index];
     if (!page) return;
     const host = this.hosts.get(page.id);
     if (!host) return;
-    host.wrapper.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    this.suppressObserverUntil = Date.now() + (instant ? 150 : 500);
+    host.wrapper.scrollIntoView({ behavior: instant ? 'auto' : 'smooth', block: 'start' });
     store.setCurrentPage(index);
   }
 
-  async rebuildPages(): Promise<void> {
+  async rebuildPages(preservePage = false): Promise<void> {
+    const token = ++this.rebuildToken;
+    const targetPageIndex = store.currentPageIndex;
+
+    const doc = store.doc;
+    if (!doc) {
+      this.observer.disconnect();
+      this.hosts.clear();
+      this.stack.innerHTML = '';
+      return;
+    }
+
+    // Resolve all page sizes BEFORE mutating DOM so rapid rotations/edits never interleave or duplicate pages
+    const sizes: Array<{ spec: PageSpec; width: number; height: number }> = [];
+    for (const spec of doc.pages) {
+      const buf = doc.sourceDocs[spec.docId];
+      if (!buf) continue;
+      const size = await getPageSize(spec.docId, buf, spec.sourcePageIndex, spec.rotation);
+      if (token !== this.rebuildToken) return;
+      sizes.push({ spec, width: size.width, height: size.height });
+    }
+
+    if (token !== this.rebuildToken) return;
+
+    this.suppressObserverUntil = Date.now() + 250;
     this.observer.disconnect();
     this.hosts.clear();
     this.stack.innerHTML = '';
 
-    const doc = store.doc;
-    if (!doc) return;
-
-    for (let i = 0; i < doc.pages.length; i++) {
-      const spec = doc.pages[i];
-      const buf = doc.sourceDocs[spec.docId];
-      if (!buf) continue;
-
-      const size = await getPageSize(spec.docId, buf, spec.sourcePageIndex, spec.rotation);
+    for (let i = 0; i < sizes.length; i++) {
+      const { spec, width, height } = sizes[i];
 
       const wrapper = document.createElement('div');
       wrapper.className = 'pdf-page';
       wrapper.dataset.pageId = spec.id;
-      wrapper.style.width = `${size.width * store.zoom}px`;
-      wrapper.style.height = `${size.height * store.zoom}px`;
+      wrapper.style.width = `${width * store.zoom}px`;
+      wrapper.style.height = `${height * store.zoom}px`;
 
       const canvas = document.createElement('canvas');
       canvas.className = 'pdf-canvas';
@@ -248,8 +269,8 @@ export class DocumentViewer {
         overlayLayer,
         draftLayer,
         renderedScale: 0,
-        baseWidth: size.width,
-        baseHeight: size.height,
+        baseWidth: width,
+        baseHeight: height,
         formLoaded: false,
         detectedFields: [],
         detectedOverlayIds: new Set(),
@@ -259,12 +280,35 @@ export class DocumentViewer {
       this.renderPageOverlays(host);
       this.observer.observe(wrapper);
 
-      if (i < 2) {
+      if (Math.abs(i - targetPageIndex) <= 1) {
         void this.ensureRendered(host);
       }
     }
 
+    if (preservePage && targetPageIndex > 0 && targetPageIndex < sizes.length) {
+      const targetHost = this.hosts.get(sizes[targetPageIndex].spec.id);
+      targetHost?.wrapper.scrollIntoView({ behavior: 'auto', block: 'start' });
+    }
+
     this.syncCursorClass();
+  }
+
+  syncFormValues(): void {
+    const doc = store.doc;
+    if (!doc) return;
+    for (const host of this.hosts.values()) {
+      host.formLayer.querySelectorAll<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>('[data-field-name]').forEach((el) => {
+        const name = el.dataset.fieldName!;
+        const val = doc.formValues[name];
+        if (el instanceof HTMLInputElement && el.type === 'checkbox') {
+          el.checked = val !== undefined ? Boolean(val) : el.dataset.defaultChecked === '1';
+        } else if (el instanceof HTMLInputElement && el.type === 'radio') {
+          el.checked = val !== undefined ? val === el.dataset.exportValue : el.dataset.defaultChecked === '1';
+        } else {
+          el.value = val !== undefined ? String(val) : (el.dataset.defaultValue ?? '');
+        }
+      });
+    }
   }
 
   syncZoom(): void {
@@ -502,6 +546,8 @@ export class DocumentViewer {
         const input = document.createElement('input');
         input.type = 'checkbox';
         input.className = 'pdf-form-checkbox';
+        input.dataset.fieldName = field.name;
+        input.dataset.defaultChecked = field.defaultValue ? '1' : '0';
         input.checked = Boolean(currentVal);
         input.title = field.name;
         input.addEventListener('change', () => {
@@ -513,6 +559,9 @@ export class DocumentViewer {
         input.type = 'radio';
         input.name = `pdf_radio_${field.name}`;
         input.className = 'pdf-form-radio';
+        input.dataset.fieldName = field.name;
+        input.dataset.exportValue = field.exportValue ?? '';
+        input.dataset.defaultChecked = field.defaultValue === field.exportValue ? '1' : '0';
         input.checked = currentVal === field.exportValue;
         input.addEventListener('change', () => {
           if (input.checked && field.exportValue) {
@@ -523,6 +572,8 @@ export class DocumentViewer {
       } else if (field.fieldType === 'Ch' && field.options && field.options.length > 0) {
         const select = document.createElement('select');
         select.className = 'pdf-form-input pdf-form-select';
+        select.dataset.fieldName = field.name;
+        select.dataset.defaultValue = String(field.defaultValue ?? '');
         select.dataset.formHeight = String(field.h);
         for (const opt of field.options) {
           const o = document.createElement('option');
@@ -538,6 +589,8 @@ export class DocumentViewer {
       } else if (field.multiLine) {
         const ta = document.createElement('textarea');
         ta.className = 'pdf-form-input pdf-form-textarea';
+        ta.dataset.fieldName = field.name;
+        ta.dataset.defaultValue = String(field.defaultValue ?? '');
         ta.dataset.formHeight = String(field.h);
         ta.dataset.formMulti = '1';
         ta.value = String(currentVal ?? '');
@@ -550,6 +603,8 @@ export class DocumentViewer {
         const input = document.createElement('input');
         input.type = 'text';
         input.className = 'pdf-form-input';
+        input.dataset.fieldName = field.name;
+        input.dataset.defaultValue = String(field.defaultValue ?? '');
         input.dataset.formHeight = String(field.h);
         input.value = String(currentVal ?? '');
         input.addEventListener('input', () => {
@@ -602,14 +657,12 @@ export class DocumentViewer {
         };
         store.addOverlay(item, true);
         store.setTool('select');
-        requestAnimationFrame(() => {
-          const el = host.overlayLayer.querySelector<HTMLElement>(`[data-overlay-id="${item.id}"] .overlay-text-edit`);
-          if (el) {
-            el.contentEditable = 'true';
-            el.classList.add('is-editing');
-            el.focus();
-          }
-        });
+        const el = host.overlayLayer.querySelector<HTMLElement>(`[data-overlay-id="${item.id}"] .overlay-text-edit`);
+        if (el) {
+          el.contentEditable = 'true';
+          el.classList.add('is-editing');
+          el.focus();
+        }
         return;
       }
 

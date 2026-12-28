@@ -19,7 +19,7 @@ import {
   saveSignature,
 } from './storage';
 
-export type ChangeKind = 'all' | 'ui' | 'doc' | 'overlays' | 'pages' | 'recent' | 'save';
+export type ChangeKind = 'all' | 'ui' | 'doc' | 'overlays' | 'forms' | 'pages' | 'recent' | 'save';
 
 type Listener = (kind: ChangeKind) => void;
 
@@ -216,6 +216,8 @@ class AppStore {
     if (!this.doc || this.undoStack.length === 0) return;
     this.redoStack.push(cloneEdits(this.doc));
     const prev = this.undoStack.pop()!;
+    const pagesChanged = !pagesEqual(this.doc.pages, prev.pages);
+    const formsChanged = !shallowEqual(this.doc.formValues, prev.formValues);
     this.doc.pages = prev.pages;
     this.doc.formValues = prev.formValues;
     this.doc.overlays = prev.overlays;
@@ -225,7 +227,8 @@ class AppStore {
     }
     this.currentPageIndex = Math.min(this.currentPageIndex, Math.max(0, this.doc.pages.length - 1));
     this.scheduleSave();
-    this.emit('pages');
+    if (pagesChanged) this.emit('pages');
+    else if (formsChanged) this.emit('forms');
     this.emit('overlays');
     this.emit('ui');
   }
@@ -234,13 +237,16 @@ class AppStore {
     if (!this.doc || this.redoStack.length === 0) return;
     this.undoStack.push(cloneEdits(this.doc));
     const next = this.redoStack.pop()!;
+    const pagesChanged = !pagesEqual(this.doc.pages, next.pages);
+    const formsChanged = !shallowEqual(this.doc.formValues, next.formValues);
     this.doc.pages = next.pages;
     this.doc.formValues = next.formValues;
     this.doc.overlays = next.overlays;
     this.doc.updatedAt = Date.now();
     this.currentPageIndex = Math.min(this.currentPageIndex, Math.max(0, this.doc.pages.length - 1));
     this.scheduleSave();
-    this.emit('pages');
+    if (pagesChanged) this.emit('pages');
+    else if (formsChanged) this.emit('forms');
     this.emit('overlays');
     this.emit('ui');
   }
@@ -339,10 +345,17 @@ class AppStore {
     this.pushUndoSnapshot();
     page.rotation = (((page.rotation + delta) % 360) + 360) % 360 as Rotation;
 
-    // Transform overlays on this page so they stay pinned to the same spots on the rotated page
+    // Transform overlays on this page so they stay pinned to the rotated spots without squishing upright text/signatures
     for (const ov of this.doc.overlays) {
       if (ov.pageId !== page.id) continue;
-      if (delta === 90) {
+      if (ov.type === 'text' || ov.type === 'signature' || ov.type === 'check') {
+        const cx = ov.x + ov.w / 2;
+        const cy = ov.y + ov.h / 2;
+        const ncx = delta === 90 ? 1 - cy : cy;
+        const ncy = delta === 90 ? cx : 1 - cx;
+        ov.x = Math.max(0, Math.min(1 - ov.w, ncx - ov.w / 2));
+        ov.y = Math.max(0, Math.min(1 - ov.h, ncy - ov.h / 2));
+      } else if (delta === 90) {
         const nx = 1 - (ov.y + ov.h);
         const ny = ov.x;
         const nw = ov.h;
@@ -503,3 +516,28 @@ class AppStore {
 }
 
 export const store = new AppStore();
+
+function pagesEqual(a: PageSpec[], b: PageSpec[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (
+      a[i].id !== b[i].id ||
+      a[i].docId !== b[i].docId ||
+      a[i].sourcePageIndex !== b[i].sourcePageIndex ||
+      a[i].rotation !== b[i].rotation
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function shallowEqual(a: Record<string, FormFieldValue>, b: Record<string, FormFieldValue>): boolean {
+  const ka = Object.keys(a);
+  const kb = Object.keys(b);
+  if (ka.length !== kb.length) return false;
+  for (const k of ka) {
+    if (a[k] !== b[k]) return false;
+  }
+  return true;
+}

@@ -1,0 +1,361 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { spawn } from 'node:child_process';
+import { chromium } from 'playwright-core';
+import { PDFDocument } from 'pdf-lib';
+
+const PORT = 4179;
+const URL = `http://127.0.0.1:${PORT}/`;
+
+function findChrome() {
+  const candidates = [
+    process.env.CHROME_PATH,
+    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    '/Applications/Chromium.app/Contents/MacOS/Chromium',
+    '/usr/bin/google-chrome',
+    '/usr/bin/chromium-browser',
+    '/usr/bin/chromium',
+  ].filter(Boolean);
+  for (const p of candidates) {
+    if (fs.existsSync(p)) return p;
+  }
+  throw new Error('No Chrome/Chromium executable found. Set CHROME_PATH.');
+}
+
+async function waitForServer(url, timeoutMs = 8000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const res = await fetch(url);
+      if (res.ok) return;
+    } catch {
+      // retry
+    }
+    await new Promise((r) => setTimeout(r, 120));
+  }
+  throw new Error(`Preview server did not start at ${url}`);
+}
+
+const server = spawn('npx', ['vite', 'preview', '--host', '127.0.0.1', '--port', String(PORT), '--strictPort'], {
+  stdio: 'ignore',
+});
+
+let browser;
+const startedAt = Date.now();
+const consoleErrors = [];
+const pageErrors = [];
+
+try {
+  await waitForServer(URL);
+  browser = await chromium.launch({
+    executablePath: findChrome(),
+    headless: true,
+    args: ['--no-sandbox', '--disable-gpu'],
+  });
+
+  const context = await browser.newContext({
+    viewport: { width: 1280, height: 860 },
+    acceptDownloads: true,
+  });
+
+  // Track window.open calls for About commands without opening external pages
+  await context.addInitScript(() => {
+    window.__openedUrls = [];
+    window.open = (u) => {
+      window.__openedUrls.push(String(u));
+      return null;
+    };
+  });
+
+  const page = await context.newPage();
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') consoleErrors.push(msg.text());
+  });
+  page.on('pageerror', (err) => pageErrors.push(err.message));
+
+  async function openPalette() {
+    await page.click('[data-palette-trigger]');
+    await page.waitForSelector('.palette-backdrop:not([hidden])');
+  }
+
+  async function runCommand(query, expectedTitle) {
+    await openPalette();
+    await page.fill('.palette-input', query);
+    const first = page.locator('.palette-item').first();
+    await first.waitFor({ state: 'visible' });
+    if (expectedTitle) {
+      const text = await first.locator('.palette-item-title').innerText();
+      assert.equal(text.trim(), expectedTitle, `Expected top command "${expectedTitle}", got "${text}" for query "${query}"`);
+    }
+    await page.keyboard.press('Enter');
+    await page.waitForSelector('.palette-backdrop[hidden]', { state: 'attached' });
+  }
+
+  async function step(name, fn) {
+    const t0 = Date.now();
+    await fn();
+    console.log(`  ✓ ${name} (${Date.now() - t0}ms)`);
+  }
+
+  console.log('Running Folio E2E tests against built dist/...');
+
+  await step('Load home screen & verify Esc closes palette even without input focus', async () => {
+    await page.goto(URL, { waitUntil: 'networkidle' });
+    await openPalette();
+    // Blur input intentionally, then press Escape
+    await page.evaluate(() => document.querySelector('.palette-input')?.blur());
+    await page.keyboard.press('Escape');
+    const isHidden = await page.locator('.palette-backdrop').isHidden();
+    assert.equal(isHidden, true, 'Escape should close palette even when input is blurred');
+  });
+
+  await step('Open Sample Interactive Form via palette & verify rendered canvases + fields', async () => {
+    await runCommand('sample', 'Open Sample Interactive Form');
+    await page.waitForSelector('.pdf-page');
+    await page.waitForSelector('.pdf-form-input');
+    // Wait until page 1 canvas actually painted non-empty content
+    await page.waitForFunction(() => {
+      const c = document.querySelector('.pdf-page canvas');
+      if (!c || c.width < 100 || c.height < 100) return false;
+      const d = c.getContext('2d').getImageData(0, 0, c.width, Math.min(200, c.height)).data;
+      let nonWhite = 0;
+      for (let i = 0; i < d.length; i += 16) {
+        if (d[i] < 245 || d[i + 1] < 245 || d[i + 2] < 245) nonWhite++;
+      }
+      return nonWhite > 50;
+    });
+    assert.equal(await page.locator('.pdf-page').count(), 2);
+    assert.equal(await page.locator('.thumb-card').count(), 2);
+    assert.ok((await page.locator('.pdf-form-input, .pdf-form-checkbox').count()) >= 7, 'AcroForm fields should render');
+    assert.ok((await page.locator('.detected-input, .detected-checkbox').count()) >= 2, 'Auto-detected fields should render');
+  });
+
+  await step('Fill AcroForm fields & auto-detected flat field on page 2', async () => {
+    await page.fill('.pdf-form-input[data-field-name="full_name"]', 'Jane Doe');
+    await page.selectOption('.pdf-form-select[data-field-name="role"]', 'Founder');
+    await page.locator('.pdf-form-checkbox[data-field-name="check_palette"]').check();
+
+    // Scroll to page 2 and type into an auto-detected blank line
+    const page2 = page.locator('.pdf-page').nth(1);
+    await page2.scrollIntoViewIfNeeded();
+    await page2.locator('.detected-input').first().waitFor({ state: 'visible' });
+    await page2.locator('.detected-input').first().fill('Vlad Kovac');
+    await page2.locator('.detected-checkbox').first().click();
+
+    // Return to top of page 1
+    await page.evaluate(() => {
+      const sc = document.querySelector('.viewer-scroll');
+      if (sc) sc.scrollTop = 0;
+    });
+    await page.waitForTimeout(100);
+  });
+
+  await step('Run all editing tools via palette (Text, Date, Check, Sign, Highlight, Whiteout, Draw)', async () => {
+    const p1 = page.locator('.pdf-page').first();
+    const box = await p1.boundingBox();
+    assert.ok(box);
+
+    // Text tool
+    await runCommand('Add Text', 'Add Text');
+    await page.mouse.click(box.x + box.width * 0.2, box.y + box.height * 0.14);
+    await page.keyboard.type('Approved Note');
+    await page.mouse.click(box.x + 10, box.y + 10);
+    assert.equal(await p1.locator('.overlay-item.is-text').count(), 1);
+
+    // Date tool
+    await runCommand('Stamp Today', 'Stamp Today’s Date');
+    await page.mouse.click(box.x + box.width * 0.65, box.y + 180);
+    assert.equal(await p1.locator('.overlay-item.is-text').count(), 2);
+
+    // Checkmark tool
+    await runCommand('Place Checkmark', 'Place Checkmark');
+    await page.mouse.click(box.x + box.width * 0.85, box.y + 120);
+    assert.equal(await p1.locator('.overlay-item.is-check').count(), 1);
+
+    // Sign tool -> modal -> Esc closes -> reopen via Manage -> Type signature -> place
+    await runCommand('Sign Document', 'Sign Document');
+    await page.waitForSelector('.sig-dialog');
+    await page.keyboard.press('Escape');
+    assert.equal(await page.locator('.sig-dialog').isVisible(), false, 'Escape should close signature modal');
+
+    await runCommand('Create or Switch Signature', 'Create or Switch Signature…');
+    await page.click('.sig-tab[data-tab="type"]');
+    await page.fill('.sig-type-input', 'Jane Doe');
+    await page.click('[data-apply]');
+    await page.mouse.click(box.x + box.width * 0.3, box.y + 240);
+    await p1.locator('.overlay-item.is-signature').waitFor({ state: 'visible' });
+
+    // Highlight drag
+    await runCommand('Highlight', 'Highlight');
+    await page.mouse.move(box.x + box.width * 0.12, box.y + 80);
+    await page.mouse.down();
+    await page.mouse.move(box.x + box.width * 0.45, box.y + 105);
+    await page.mouse.up();
+    assert.equal(await p1.locator('.overlay-item.is-highlight').count(), 1);
+
+    // Whiteout drag
+    await runCommand('Whiteout', 'Whiteout / Cover');
+    await page.mouse.move(box.x + box.width * 0.55, box.y + 80);
+    await page.mouse.down();
+    await page.mouse.move(box.x + box.width * 0.72, box.y + 105);
+    await page.mouse.up();
+    assert.equal(await p1.locator('.overlay-item.is-whiteout').count(), 1);
+
+    // Freehand Draw
+    await runCommand('Freehand Draw', 'Freehand Draw');
+    await page.mouse.move(box.x + box.width * 0.15, box.y + 320);
+    await page.mouse.down();
+    await page.mouse.move(box.x + box.width * 0.25, box.y + 340);
+    await page.mouse.move(box.x + box.width * 0.35, box.y + 315);
+    await page.mouse.up();
+    assert.equal(await p1.locator('.overlay-item.is-ink').count(), 1);
+
+    // Select, Duplicate, Delete, Undo, Redo
+    await runCommand('Select / Fill', 'Select / Fill Forms');
+    const beforeTotal = await p1.locator('.overlay-item').count();
+    await p1.locator('.overlay-item.is-check').first().click();
+    await runCommand('Duplicate Selected', 'Duplicate Selected Item');
+    assert.equal(await p1.locator('.overlay-item').count(), beforeTotal + 1);
+    await runCommand('Delete Selected', 'Delete Selected Item');
+    assert.equal(await p1.locator('.overlay-item').count(), beforeTotal);
+    await runCommand('Undo', 'Undo');
+    assert.equal(await p1.locator('.overlay-item').count(), beforeTotal + 1);
+    await runCommand('Redo', 'Redo');
+    assert.equal(await p1.locator('.overlay-item').count(), beforeTotal);
+  });
+
+  await step('Rotate CW, rapid double-rotate, and Rotate CCW (no duplicate pages, correct aspect ratio)', async () => {
+    const getP1Size = () => page.locator('.pdf-page').first().boundingBox();
+    const orig = await getP1Size();
+    assert.ok(orig.height > orig.width, 'Page 1 starts portrait');
+
+    await runCommand('Rotate Page Clockwise', 'Rotate Page Clockwise');
+    await page.waitForFunction(() => {
+      const r = document.querySelector('.pdf-page')?.getBoundingClientRect();
+      return r && r.width > r.height;
+    });
+    assert.equal(await page.locator('.pdf-page').count(), 2, 'Page count stays 2 after rotate CW');
+
+    // Rapid double rotate via keyboard shortcut R twice back-to-back to catch race conditions
+    await page.keyboard.press('r');
+    await page.keyboard.press('r');
+    await page.waitForTimeout(250);
+    assert.equal(await page.locator('.pdf-page').count(), 2, 'Rapid double-rotate must never duplicate pages');
+
+    // Rotate CCW back to 180, then CW x2 -> back to 0 (portrait)
+    await runCommand('Rotate Page Counter-Clockwise', 'Rotate Page Counter-Clockwise');
+    await page.waitForFunction(() => {
+      const r = document.querySelector('.pdf-page')?.getBoundingClientRect();
+      return r && r.height > r.width;
+    });
+    // Bring back to upright 0°
+    await runCommand('Rotate Page Clockwise', 'Rotate Page Clockwise');
+    await runCommand('Rotate Page Clockwise', 'Rotate Page Clockwise');
+    await page.waitForFunction(() => {
+      const r = document.querySelector('.pdf-page')?.getBoundingClientRect();
+      return r && r.height > r.width;
+    });
+    assert.equal(await page.locator('.pdf-page').count(), 2);
+  });
+
+  await step('Page navigation, Duplicate Page, Delete Page, and Clear Page Edits', async () => {
+    await runCommand('Next Page', 'Next Page');
+    await page.waitForTimeout(200);
+    await runCommand('Duplicate Current Page', 'Duplicate Current Page');
+    await page.waitForFunction(() => document.querySelectorAll('.pdf-page').length === 3);
+    assert.equal(await page.locator('.thumb-card').count(), 3);
+
+    await runCommand('Delete Current Page', 'Delete Current Page');
+    await page.waitForFunction(() => document.querySelectorAll('.pdf-page').length === 2);
+
+    await runCommand('Previous Page', 'Previous Page');
+    await page.waitForTimeout(200);
+    const p1CountBefore = await page.locator('.pdf-page').first().locator('.overlay-item').count();
+    assert.ok(p1CountBefore >= 5);
+    await runCommand('Clear Edits on Current Page', 'Clear Edits on Current Page');
+    assert.equal(await page.locator('.pdf-page').first().locator('.overlay-item').count(), 0);
+    await runCommand('Undo', 'Undo');
+    assert.equal(await page.locator('.pdf-page').first().locator('.overlay-item').count(), p1CountBefore);
+  });
+
+  await step('View commands (Zoom In/Out, Actual Size, Fit Width, Sidebar, Detected Fields, Theme)', async () => {
+    await runCommand('Actual Size', 'Actual Size (100%)');
+    assert.equal(await page.locator('[data-zoom-fit]').innerText(), '100%');
+    await runCommand('Zoom In', 'Zoom In');
+    assert.equal(await page.locator('[data-zoom-fit]').innerText(), '115%');
+    await runCommand('Zoom Out', 'Zoom Out');
+    assert.equal(await page.locator('[data-zoom-fit]').innerText(), '100%');
+    await runCommand('Fit Page to Width', 'Fit Page to Width');
+
+    await runCommand('Toggle Page Sidebar', 'Toggle Page Sidebar');
+    assert.equal(await page.locator('.sidebar').isVisible(), false);
+    await runCommand('Toggle Page Sidebar', 'Toggle Page Sidebar');
+    assert.equal(await page.locator('.sidebar').isVisible(), true);
+
+    await runCommand('Toggle Auto-Detected', 'Toggle Auto-Detected Text Fields');
+    assert.equal(await page.locator('.viewer-scroll').getAttribute('data-detect'), 'off');
+    await runCommand('Toggle Auto-Detected', 'Toggle Auto-Detected Text Fields');
+    assert.equal(await page.locator('.viewer-scroll').getAttribute('data-detect'), 'on');
+
+    const themeBefore = await page.evaluate(() => document.documentElement.dataset.theme);
+    await runCommand('Toggle Light / Dark', 'Toggle Light / Dark Mode');
+    const themeAfter = await page.evaluate(() => document.documentElement.dataset.theme);
+    assert.notEqual(themeBefore, themeAfter, 'Theme should flip');
+  });
+
+  await step('Rename Document, Export PDF & Flattened PDF, verify valid PDF bytes', async () => {
+    await runCommand('Rename Document', 'Rename Document');
+    const focused = await page.evaluate(() => document.activeElement?.classList.contains('doc-title-input'));
+    assert.equal(focused, true, 'Rename command should focus document title input');
+    await page.fill('.doc-title-input', 'Signed Contract');
+    await page.keyboard.press('Enter');
+
+    const [dl1] = await Promise.all([
+      page.waitForEvent('download'),
+      runCommand('Export PDF', 'Export PDF'),
+    ]);
+    assert.equal(dl1.suggestedFilename(), 'Signed Contract.pdf');
+    const p1Bytes = fs.readFileSync(await dl1.path());
+    const parsed1 = await PDFDocument.load(p1Bytes);
+    assert.equal(parsed1.getPageCount(), 2);
+    assert.equal(parsed1.getForm().getTextField('full_name').getText(), 'Jane Doe');
+
+    const [dl2] = await Promise.all([
+      page.waitForEvent('download'),
+      runCommand('Export Flattened', 'Export Flattened PDF'),
+    ]);
+    assert.equal(dl2.suggestedFilename(), 'Signed Contract-flattened.pdf');
+    const p2Bytes = fs.readFileSync(await dl2.path());
+    const parsed2 = await PDFDocument.load(p2Bytes);
+    assert.equal(parsed2.getPageCount(), 2);
+  });
+
+  await step('About commands (Star & Report Issue) open expected GitHub URLs', async () => {
+    await runCommand('Drop a Star', 'Drop a Star for the Dev');
+    await runCommand('Report an Issue', 'Report an Issue');
+    const opened = await page.evaluate(() => window.__openedUrls);
+    assert.equal(opened[0], 'https://github.com/v2kovac/folio');
+    assert.ok(opened[1].startsWith('https://github.com/v2kovac/folio/issues/new?body='));
+  });
+
+  await step('Back to Recent Documents, full page reload, verify IndexedDB persistence', async () => {
+    await runCommand('Back to Recent', 'Back to Recent Documents');
+    await page.waitForSelector('.recent-card');
+    assert.ok((await page.locator('.recent-name').first().innerText()).includes('Signed Contract'));
+
+    await page.reload({ waitUntil: 'networkidle' });
+    await page.waitForSelector('.recent-card');
+    await page.locator('.recent-card').first().click();
+    await page.waitForSelector('.pdf-form-input[data-field-name="full_name"]');
+    assert.equal(await page.locator('.pdf-form-input[data-field-name="full_name"]').inputValue(), 'Jane Doe');
+    assert.ok((await page.locator('.pdf-page').first().locator('.overlay-item').count()) >= 5);
+  });
+
+  assert.deepEqual(pageErrors, [], `Uncaught page errors: ${pageErrors.join('; ')}`);
+  assert.deepEqual(consoleErrors, [], `Console errors: ${consoleErrors.join('; ')}`);
+
+  console.log(`\nALL E2E CHECKS PASSED in ${((Date.now() - startedAt) / 1000).toFixed(1)}s`);
+} finally {
+  if (browser) await browser.close();
+  server.kill('SIGTERM');
+}

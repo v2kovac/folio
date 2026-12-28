@@ -6,9 +6,13 @@ function fuzzyScore(query: string, target: string): number {
   if (!q) return 1;
   const t = target.toLowerCase();
 
+  if (t === q) return 1000;
   const exactIdx = t.indexOf(q);
-  if (exactIdx === 0) return 100 - t.length * 0.05;
-  if (exactIdx > 0) return 80 - exactIdx * 0.5;
+  if (exactIdx === 0) return 600 - t.length * 0.1;
+  if (exactIdx > 0) {
+    const atWord = t[exactIdx - 1] === ' ' || t[exactIdx - 1] === '-';
+    return (atWord ? 400 : 300) - exactIdx * 0.5;
+  }
 
   let qi = 0;
   let score = 0;
@@ -17,13 +21,13 @@ function fuzzyScore(query: string, target: string): number {
     if (t[ti] === q[qi]) {
       qi++;
       consecutive++;
-      score += 8 + consecutive * 4;
-      if (ti === 0 || t[ti - 1] === ' ' || t[ti - 1] === '-') score += 6;
+      score += 4 + Math.min(consecutive * 2, 12);
+      if (ti === 0 || t[ti - 1] === ' ' || t[ti - 1] === '-') score += 4;
     } else {
       consecutive = 0;
     }
   }
-  return qi === q.length ? score : 0;
+  return qi === q.length ? Math.min(250, score) : 0;
 }
 
 export class CommandPalette {

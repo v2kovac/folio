@@ -417,9 +417,10 @@ export class SignatureModal {
     }
 
     if (!dataUrl) return;
-    await store.addSavedSignature(name, dataUrl);
+    store.activeSignatureDataUrl = dataUrl;
     const cb = this.onSelect;
     this.close();
     cb?.(dataUrl);
+    void store.addSavedSignature(name, dataUrl);
   }
 }

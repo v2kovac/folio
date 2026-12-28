@@ -1,5 +1,10 @@
 import {
+  PDFCheckBox,
   PDFDocument,
+  PDFDropdown,
+  PDFOptionList,
+  PDFRadioGroup,
+  PDFTextField,
   StandardFonts,
   degrees,
   rgb,
@@ -77,19 +82,17 @@ async function applyFormValuesToPdf(
     try {
       const field = form.getFieldMaybe(fieldName);
       if (!field) continue;
-      const ctor = field.constructor.name;
-      if (ctor === 'PDFTextField' && typeof val === 'string') {
-        form.getTextField(fieldName).setText(val);
-      } else if (ctor === 'PDFCheckBox' && typeof val === 'boolean') {
-        const cb = form.getCheckBox(fieldName);
-        if (val) cb.check();
-        else cb.uncheck();
-      } else if (ctor === 'PDFDropdown' && typeof val === 'string') {
-        if (val) form.getDropdown(fieldName).select(val);
-      } else if (ctor === 'PDFRadioGroup' && typeof val === 'string') {
-        if (val) form.getRadioGroup(fieldName).select(val);
-      } else if (ctor === 'PDFOptionList' && typeof val === 'string') {
-        if (val) form.getOptionList(fieldName).select(val);
+      if (field instanceof PDFTextField && typeof val === 'string') {
+        field.setText(val);
+      } else if (field instanceof PDFCheckBox && typeof val === 'boolean') {
+        if (val) field.check();
+        else field.uncheck();
+      } else if (field instanceof PDFDropdown && typeof val === 'string') {
+        if (val) field.select(val);
+      } else if (field instanceof PDFRadioGroup && typeof val === 'string') {
+        if (val) field.select(val);
+      } else if (field instanceof PDFOptionList && typeof val === 'string') {
+        if (val) field.select(val);
       }
     } catch {
       // Ignore fields that don't belong to this source doc or fail gracefully
@@ -146,17 +149,19 @@ export async function exportDocument(doc: DocRecord, options: { flatten?: boolea
     });
   } else {
     outDoc = await PDFDocument.create();
-    for (const spec of doc.pages) {
-      const src = loadedSources.get(spec.docId);
-      if (!src) continue;
-      // Flatten source forms before copying into a composite doc so filled values stay visible
-      if (!flatten && Object.keys(doc.formValues).length > 0) {
+    // Flatten source forms once per source doc before copying pages so filled values stay visible
+    if (!flatten && Object.keys(doc.formValues).length > 0) {
+      for (const src of loadedSources.values()) {
         try {
           src.getForm().flatten();
         } catch {
           // ignore
         }
       }
+    }
+    for (const spec of doc.pages) {
+      const src = loadedSources.get(spec.docId);
+      if (!src) continue;
       const [copied] = await outDoc.copyPages(src, [spec.sourcePageIndex]);
       if (spec.rotation !== 0) {
         const cur = copied.getRotation().angle;
