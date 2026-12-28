@@ -1226,18 +1226,34 @@ if (winWithQueue.launchQueue) {
 // Register service worker for offline PWA support & seamless updates across long-lived open tabs
 if ('serviceWorker' in navigator && import.meta.env.PROD) {
   const hadController = Boolean(navigator.serviceWorker.controller);
-  const bootedAt = Date.now();
+  const currentEntrySrc =
+    document.querySelector<HTMLScriptElement>('script[type="module"][src]')?.getAttribute('src') ?? '';
+
+  const isRunningLatestBuild = async (): Promise<boolean> => {
+    if (!currentEntrySrc) return false;
+    try {
+      const res = await fetch('./index.html', { cache: 'no-store' });
+      if (!res.ok) return false;
+      const html = await res.text();
+      const match = html.match(/<script[^>]+type="module"[^>]+src="([^"]+)"/i);
+      return Boolean(match && match[1] === currentEntrySrc);
+    } catch {
+      return false;
+    }
+  };
+
   navigator.serviceWorker.addEventListener('controllerchange', () => {
     if (!hadController || reloadingForUpdate) return;
-    // A freshly loaded tab already fetched the latest network-first index.html; ignore immediate SW claim on boot
-    if (Date.now() - bootedAt < 8000) return;
-    updatePending = true;
-    if (!store.doc && !openingDocument) {
-      void applyAppUpdate();
-    } else {
-      void store.flushSave(false);
-      updateToastEl.hidden = false;
-    }
+    void isRunningLatestBuild().then((alreadyLatest) => {
+      if (alreadyLatest || reloadingForUpdate) return;
+      updatePending = true;
+      if (!store.doc && !openingDocument) {
+        void applyAppUpdate();
+      } else {
+        void store.flushSave(false);
+        updateToastEl.hidden = false;
+      }
+    });
   });
 
   let swReg: ServiceWorkerRegistration | null = null;

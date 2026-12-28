@@ -1,4 +1,5 @@
-const CACHE_NAME = 'folio-v69';
+const CACHE_NAME = 'folio-v70';
+const ASSET_CACHE = 'folio-assets-v1';
 const NAV_CACHE_KEY = './index.html';
 const NAV_TIMEOUT_MS = 300;
 
@@ -6,7 +7,7 @@ self.addEventListener('install', (event) => {
   self.skipWaiting();
   event.waitUntil(
     caches.open(CACHE_NAME).then((cache) =>
-      cache.addAll(['./', NAV_CACHE_KEY, './icon.svg', './manifest.webmanifest', './sample.pdf', './pdfium.wasm']).catch(() => {})
+      cache.addAll(['./', NAV_CACHE_KEY, './icon.svg', './manifest.webmanifest', './sample.pdf']).catch(() => {})
     )
   );
 });
@@ -14,14 +15,14 @@ self.addEventListener('install', (event) => {
 self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches.keys().then((keys) =>
-      Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
+      Promise.all(keys.filter((k) => k !== CACHE_NAME && k !== ASSET_CACHE).map((k) => caches.delete(k)))
     ).then(() => self.clients.claim())
   );
 });
 
 self.addEventListener('fetch', (event) => {
   const req = event.request;
-  if (req.method !== 'GET') return;
+  if (req.method !== 'GET' || req.cache === 'no-store') return;
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
 
@@ -72,8 +73,26 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Immutable Vite hashed assets, PDFium WASM engine, and static sample PDF: pure cache-first
-  if (url.pathname.includes('/assets/') || url.pathname.endsWith('/pdfium.wasm') || url.pathname.endsWith('/sample.pdf')) {
+  // Immutable Vite content-hashed assets (including 4.6MB pdfium.wasm): persist across app updates in ASSET_CACHE
+  if (url.pathname.includes('/assets/')) {
+    event.respondWith(
+      caches.open(ASSET_CACHE).then((cache) =>
+        cache.match(req).then((cached) => {
+          if (cached) return cached;
+          return fetch(req).then((res) => {
+            if (res && res.status === 200 && res.type === 'basic') {
+              cache.put(req, res.clone());
+            }
+            return res;
+          });
+        })
+      )
+    );
+    return;
+  }
+
+  // Static sample PDF: pure cache-first in versioned shell cache
+  if (url.pathname.endsWith('/sample.pdf')) {
     event.respondWith(
       caches.match(req).then((cached) => {
         if (cached) return cached;
