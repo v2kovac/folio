@@ -11,6 +11,13 @@ let dbPromise: Promise<IDBDatabase> | null = null;
 let summaryDbPromise: Promise<IDBDatabase> | null = null;
 let summariesSynced = false;
 
+export class StorageBlockedError extends Error {
+  constructor() {
+    super('Another Folio tab is blocking browser storage. Close other Folio tabs and refresh.');
+    this.name = 'StorageBlockedError';
+  }
+}
+
 function toSummary(doc: DocRecord): DocSummary {
   return {
     id: doc.id,
@@ -26,7 +33,16 @@ function toSummary(doc: DocRecord): DocSummary {
 function openDb(): Promise<IDBDatabase> {
   if (dbPromise) return dbPromise;
   dbPromise = new Promise((resolve, reject) => {
-    // Omit version so existing v1 or v2 connections open immediately without ever triggering onblocked or VersionError
+    let settled = false;
+    const timer = window.setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        dbPromise = null;
+        reject(new StorageBlockedError());
+      }
+    }, 5000);
+
+    // Omit version so existing v1 or v2 connections open immediately without forcing an upgrade
     const req = indexedDB.open(DB_NAME);
     req.onupgradeneeded = () => {
       const db = req.result;
@@ -39,17 +55,35 @@ function openDb(): Promise<IDBDatabase> {
         store.createIndex('createdAt', 'createdAt', { unique: false });
       }
     };
+    req.onblocked = () => {
+      if (!settled) {
+        settled = true;
+        window.clearTimeout(timer);
+        dbPromise = null;
+        reject(new StorageBlockedError());
+      }
+    };
     req.onsuccess = () => {
       const db = req.result;
       db.onversionchange = () => {
         db.close();
         dbPromise = null;
       };
-      resolve(db);
+      if (!settled) {
+        settled = true;
+        window.clearTimeout(timer);
+        resolve(db);
+      } else {
+        db.close();
+      }
     };
     req.onerror = () => {
-      dbPromise = null;
-      reject(req.error);
+      if (!settled) {
+        settled = true;
+        window.clearTimeout(timer);
+        dbPromise = null;
+        reject(req.error);
+      }
     };
   });
   return dbPromise;
@@ -58,6 +92,15 @@ function openDb(): Promise<IDBDatabase> {
 function openSummaryDb(): Promise<IDBDatabase> {
   if (summaryDbPromise) return summaryDbPromise;
   summaryDbPromise = new Promise((resolve, reject) => {
+    let settled = false;
+    const timer = window.setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        summaryDbPromise = null;
+        reject(new StorageBlockedError());
+      }
+    }, 5000);
+
     const req = indexedDB.open(SUMMARY_DB_NAME, 1);
     req.onupgradeneeded = () => {
       const db = req.result;
@@ -66,17 +109,35 @@ function openSummaryDb(): Promise<IDBDatabase> {
         store.createIndex('updatedAt', 'updatedAt', { unique: false });
       }
     };
+    req.onblocked = () => {
+      if (!settled) {
+        settled = true;
+        window.clearTimeout(timer);
+        summaryDbPromise = null;
+        reject(new StorageBlockedError());
+      }
+    };
     req.onsuccess = () => {
       const db = req.result;
       db.onversionchange = () => {
         db.close();
         summaryDbPromise = null;
       };
-      resolve(db);
+      if (!settled) {
+        settled = true;
+        window.clearTimeout(timer);
+        resolve(db);
+      } else {
+        db.close();
+      }
     };
     req.onerror = () => {
-      summaryDbPromise = null;
-      reject(req.error);
+      if (!settled) {
+        settled = true;
+        window.clearTimeout(timer);
+        summaryDbPromise = null;
+        reject(req.error);
+      }
     };
   });
   return summaryDbPromise;
@@ -157,17 +218,19 @@ async function syncSummariesFromPrimary(): Promise<DocSummary[]> {
   const existing = await reqToPromise<DocSummary[]>(sumTx.objectStore(STORE_SUMMARIES).getAll());
   const byId = new Map(existing.map((s) => [s.id, s]));
 
-  // Remove stale summaries whose docs were deleted in another tab/version
   const staleIds = existing.filter((s) => !primaryKeys.has(s.id)).map((s) => s.id);
   const missingIds = Array.from(primaryKeys).filter((id) => !byId.has(id));
 
   if (staleIds.length > 0 || missingIds.length > 0) {
     const missingSummaries: DocSummary[] = [];
     if (missingIds.length > 0) {
+      // Queue ALL gets synchronously within one transaction so the transaction never auto-commits mid-loop
       const readTx = db.transaction(STORE_DOCS, 'readonly');
       const store = readTx.objectStore(STORE_DOCS);
-      for (const id of missingIds) {
-        const doc = await reqToPromise<DocRecord | undefined>(store.get(id));
+      const docs = await Promise.all(
+        missingIds.map((id) => reqToPromise<DocRecord | undefined>(store.get(id)))
+      );
+      for (const doc of docs) {
         if (doc) missingSummaries.push(toSummary(doc));
       }
     }
@@ -192,12 +255,19 @@ async function syncSummariesFromPrimary(): Promise<DocSummary[]> {
   return Array.from(byId.values()).sort((a, b) => b.updatedAt - a.updatedAt);
 }
 
+async function listDocumentsFromPrimary(): Promise<DocSummary[]> {
+  const db = await openDb();
+  const tx = db.transaction(STORE_DOCS, 'readonly');
+  const all = await reqToPromise<DocRecord[]>(tx.objectStore(STORE_DOCS).getAll());
+  return all.map(toSummary).sort((a, b) => b.updatedAt - a.updatedAt);
+}
+
 export async function listDocuments(): Promise<DocSummary[]> {
   if (!summariesSynced) {
     try {
       return await syncSummariesFromPrimary();
     } catch {
-      // Fallback to direct read if summary DB is unavailable
+      return await listDocumentsFromPrimary();
     }
   }
   try {
@@ -206,10 +276,7 @@ export async function listDocuments(): Promise<DocSummary[]> {
     const all = await reqToPromise<DocSummary[]>(tx.objectStore(STORE_SUMMARIES).getAll());
     return all.sort((a, b) => b.updatedAt - a.updatedAt);
   } catch {
-    const db = await openDb();
-    const tx = db.transaction(STORE_DOCS, 'readonly');
-    const all = await reqToPromise<DocRecord[]>(tx.objectStore(STORE_DOCS).getAll());
-    return all.map(toSummary).sort((a, b) => b.updatedAt - a.updatedAt);
+    return await listDocumentsFromPrimary();
   }
 }
 

@@ -52,7 +52,8 @@ class AppStore {
   zoom = 1;
   sidebarOpen = typeof window !== 'undefined' ? window.innerWidth >= 900 : true;
   detectFields = true;
-  saveStatus: 'saved' | 'saving' | 'idle' = 'idle';
+  saveStatus: 'saved' | 'saving' | 'error' | 'idle' = 'idle';
+  lastStorageError: string | null = null;
 
   private undoStack: DocEdits[] = [];
   private redoStack: DocEdits[] = [];
@@ -71,13 +72,20 @@ class AppStore {
   }
 
   async init(): Promise<void> {
-    const [docs, sigs] = await Promise.all([listDocuments(), listSignatures()]);
-    this.recentDocs = docs;
-    this.signatures = sigs;
-    if (sigs.length > 0) {
-      this.activeSignatureDataUrl = sigs[0].dataUrl;
+    try {
+      const [docs, sigs] = await Promise.all([listDocuments(), listSignatures()]);
+      this.recentDocs = docs;
+      this.signatures = sigs;
+      if (sigs.length > 0) {
+        this.activeSignatureDataUrl = sigs[0].dataUrl;
+      }
+      this.lastStorageError = null;
+      this.emit('recent');
+    } catch (err) {
+      console.error('Failed to load local storage:', err);
+      this.lastStorageError = err instanceof Error ? err.message : 'Could not open local storage';
+      this.emit('save');
     }
-    this.emit('recent');
   }
 
   get canUndo(): boolean {
@@ -545,11 +553,15 @@ class AppStore {
           }
           await saveDocument(targetDoc);
           this.saveStatus = 'saved';
+          this.lastStorageError = null;
           this.recentDocs = await listDocuments();
           this.emit('save');
           this.emit('recent');
         } catch (err) {
           console.error('Failed to save document:', err);
+          this.saveStatus = 'error';
+          this.lastStorageError = err instanceof Error ? err.message : 'Failed to save locally';
+          this.emit('save');
         } finally {
           if (this.inFlightSave === run) {
             this.inFlightSave = null;

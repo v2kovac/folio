@@ -825,8 +825,7 @@ function syncShell(): void {
   mobileZoomLabelEl.textContent = zoomText;
   undoBtn.disabled = !store.canUndo;
   redoBtn.disabled = !store.canRedo;
-  saveBadgeEl.textContent = store.saveStatus === 'saving' ? 'Saving…' : 'Saved';
-  saveBadgeEl.classList.toggle('is-saving', store.saveStatus === 'saving');
+  syncSaveBadge();
 
   toolDockEl.querySelectorAll<HTMLButtonElement>('.dock-btn').forEach((btn) => {
     btn.classList.toggle('is-active', btn.dataset.toolId === store.tool);
@@ -835,6 +834,13 @@ function syncShell(): void {
   viewer.syncCursorClass();
   sidebar.syncActive();
   sidebarBackdrop.hidden = !(store.doc && store.sidebarOpen && window.innerWidth <= 768);
+}
+
+function syncSaveBadge(): void {
+  saveBadgeEl.textContent =
+    store.saveStatus === 'saving' ? 'Saving…' : store.saveStatus === 'error' ? 'Save failed' : 'Saved';
+  saveBadgeEl.classList.toggle('is-saving', store.saveStatus === 'saving');
+  saveBadgeEl.title = store.lastStorageError ?? '';
 }
 
 let lastDetect = store.detectFields;
@@ -863,8 +869,10 @@ store.subscribe((kind) => {
   } else if (kind === 'recent') {
     homeView.render();
   } else if (kind === 'save') {
-    saveBadgeEl.textContent = store.saveStatus === 'saving' ? 'Saving…' : 'Saved';
-    saveBadgeEl.classList.toggle('is-saving', store.saveStatus === 'saving');
+    syncSaveBadge();
+    if (store.lastStorageError) {
+      showToast(store.lastStorageError);
+    }
   } else {
     if (store.zoom !== lastZoom) {
       lastZoom = store.zoom;
