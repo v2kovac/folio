@@ -12,6 +12,8 @@ interface PageHost {
   pageSpec: PageSpec;
   wrapper: HTMLDivElement;
   canvas: HTMLCanvasElement | null;
+  pendingCanvas: HTMLCanvasElement | null;
+  pendingScale: number;
   stage: HTMLDivElement;
   searchLayer: HTMLDivElement;
   formLayer: HTMLDivElement;
@@ -218,6 +220,25 @@ export class DocumentViewer {
     }
   }
 
+  private releaseHostCanvases(host: PageHost): void {
+    if (host.pendingCanvas) {
+      cancelPageRender(host.pendingCanvas);
+      host.pendingCanvas.width = 0;
+      host.pendingCanvas.height = 0;
+      host.pendingCanvas.remove();
+      host.pendingCanvas = null;
+      host.pendingScale = 0;
+    }
+    if (host.canvas) {
+      cancelPageRender(host.canvas);
+      host.canvas.width = 0;
+      host.canvas.height = 0;
+      host.canvas.remove();
+      host.canvas = null;
+    }
+    host.renderedScale = 0;
+  }
+
   private evictDistantCanvases(centerIndex: number): void {
     if (this.renderedHosts.size === 0) return;
     const centerHost = this.hostList[centerIndex];
@@ -227,14 +248,7 @@ export class DocumentViewer {
 
     for (const host of Array.from(this.renderedHosts)) {
       if (Math.abs(host.index - centerIndex) <= keepRadius) continue;
-      host.renderedScale = 0;
-      if (host.canvas) {
-        cancelPageRender(host.canvas);
-        host.canvas.width = 0;
-        host.canvas.height = 0;
-        host.canvas.remove();
-        host.canvas = null;
-      }
+      this.releaseHostCanvases(host);
       this.renderedHosts.delete(host);
       // Unmount empty stage off-screen so thousands of pages hold zero GPU transform layers
       if (
@@ -438,21 +452,15 @@ export class DocumentViewer {
     this.renderVisiblePages();
   }
 
-  async rebuildPages(options: { preservePage?: boolean; fitInitialZoom?: boolean } = {}): Promise<void> {
-    const { preservePage = false, fitInitialZoom = false } = options;
+  async rebuildPages(options: { preservePage?: boolean; fitInitialZoom?: boolean; onZoomReady?: () => void } = {}): Promise<void> {
+    const { preservePage = false, fitInitialZoom = false, onZoomReady } = options;
     const token = ++this.rebuildToken;
     const targetPageIndex = store.currentPageIndex;
 
     const doc = store.doc;
     if (!doc) {
       for (const h of this.renderedHosts) {
-        if (h.canvas) {
-          cancelPageRender(h.canvas);
-          h.canvas.width = 0;
-          h.canvas.height = 0;
-          h.canvas.remove();
-          h.canvas = null;
-        }
+        this.releaseHostCanvases(h);
       }
       this.renderedHosts.clear();
       this.mountedStages.clear();
@@ -502,6 +510,7 @@ export class DocumentViewer {
     // Set initial fit-width zoom BEFORE creating wrappers & starting canvas renders (no double-render race!)
     if (fitInitialZoom && sizes.length > 0) {
       store.zoom = Math.round(this.computeFitWidth(sizes[0].width, 1.25) * 100) / 100;
+      onZoomReady?.();
     }
     this.stack.style.setProperty('--viewer-zoom', String(store.zoom));
 
@@ -575,6 +584,8 @@ export class DocumentViewer {
         pageSpec: spec,
         wrapper,
         canvas: null,
+        pendingCanvas: null,
+        pendingScale: 0,
         stage,
         searchLayer,
         formLayer,
@@ -600,12 +611,8 @@ export class DocumentViewer {
 
     // Release canvases of any removed/replaced hosts
     for (const old of prevHosts.values()) {
-      if (!this.hosts.has(old.pageSpec.id) && old.canvas) {
-        cancelPageRender(old.canvas);
-        old.canvas.width = 0;
-        old.canvas.height = 0;
-        old.canvas.remove();
-        old.canvas = null;
+      if (!this.hosts.has(old.pageSpec.id)) {
+        this.releaseHostCanvases(old);
       }
     }
     this.renderedHosts = nextRendered;
@@ -649,8 +656,6 @@ export class DocumentViewer {
     for (const vh of visibleHosts) {
       await this.ensureCanvasRendered(vh, true);
       if (token !== this.rebuildToken) return;
-    }
-    for (const vh of visibleHosts) {
       void this.ensureFormsLoaded(vh);
     }
     for (const bh of bufferHosts) {
@@ -922,60 +927,99 @@ export class DocumentViewer {
     const buf = doc.sourceDocs[host.pageSpec.docId];
     if (!buf) return;
 
-    const needsSharpen = host.renderedScale === 0 || !host.canvas || store.zoom > host.renderedScale * 1.12;
-    if (needsSharpen) {
-      if (!force && !this.isNearViewport(host, this.getPreRenderMargin())) return;
-      const targetScale = store.zoom;
-      host.renderedScale = targetScale;
-      const canvas = host.canvas ?? document.createElement('canvas');
-      canvas.className = 'pdf-canvas';
-      host.canvas = canvas;
-      this.renderedHosts.add(host);
-      try {
-        const res = await renderPageToCanvas(
-          canvas,
-          host.pageSpec.docId,
-          buf,
-          host.pageSpec.sourcePageIndex,
-          host.pageSpec.rotation,
-          targetScale,
-          { priority: force }
-        );
-        // Refine page dimensions lazily if this page had an estimated size different from page 1
-        if (!host.sizeResolved && res.baseWidth > 0 && res.baseHeight > 0) {
-          host.sizeResolved = true;
-          if (Math.abs(host.baseWidth - res.baseWidth) > 0.5 || Math.abs(host.baseHeight - res.baseHeight) > 0.5) {
-            const oldBottom = host.wrapper.offsetTop + host.wrapper.offsetHeight;
-            const oldH = host.wrapper.offsetHeight;
-            host.baseWidth = res.baseWidth;
-            host.baseHeight = res.baseHeight;
-            host.wrapper.style.setProperty('--base-w', `${res.baseWidth}px`);
-            host.wrapper.style.setProperty('--base-h', `${res.baseHeight}px`);
-            host.stage.style.width = `${res.baseWidth}px`;
-            host.stage.style.height = `${res.baseHeight}px`;
-            if (oldBottom <= this.el.scrollTop) {
-              this.el.scrollTop += host.wrapper.offsetHeight - oldH;
+    const targetScale = store.zoom;
+    const effectiveScale = Math.max(host.renderedScale, host.pendingScale);
+    const needsSharpen = effectiveScale === 0 || (!host.canvas && !host.pendingCanvas) || targetScale > effectiveScale * 1.12;
+    if (!needsSharpen) return;
+    if (!force && !this.isNearViewport(host, this.getPreRenderMargin())) return;
+
+    // Cancel any stale lower-res pending render while keeping any existing painted canvas visible underneath
+    if (host.pendingCanvas) {
+      cancelPageRender(host.pendingCanvas);
+      host.pendingCanvas.width = 0;
+      host.pendingCanvas.height = 0;
+      host.pendingCanvas.remove();
+      host.pendingCanvas = null;
+      host.pendingScale = 0;
+    }
+
+    const nextCanvas = document.createElement('canvas');
+    nextCanvas.className = 'pdf-canvas is-pending';
+    host.pendingCanvas = nextCanvas;
+    host.pendingScale = targetScale;
+    this.renderedHosts.add(host);
+
+    try {
+      const res = await renderPageToCanvas(
+        nextCanvas,
+        host.pageSpec.docId,
+        buf,
+        host.pageSpec.sourcePageIndex,
+        host.pageSpec.rotation,
+        targetScale,
+        {
+          priority: force,
+          onAttach: () => {
+            if (host.pendingCanvas !== nextCanvas || !host.wrapper.isConnected) return;
+            // Attach to live DOM BEFORE PDF.js draws so WebKit paints immediately on reveal (zero detached-canvas stall)
+            if (host.canvas && host.canvas.parentNode === host.wrapper) {
+              host.canvas.after(nextCanvas);
+            } else {
+              host.wrapper.prepend(nextCanvas);
             }
+          },
+        }
+      );
+
+      // Refine page dimensions lazily if this page had an estimated size different from page 1
+      if (!host.sizeResolved && res.baseWidth > 0 && res.baseHeight > 0) {
+        host.sizeResolved = true;
+        if (Math.abs(host.baseWidth - res.baseWidth) > 0.5 || Math.abs(host.baseHeight - res.baseHeight) > 0.5) {
+          const oldBottom = host.wrapper.offsetTop + host.wrapper.offsetHeight;
+          const oldH = host.wrapper.offsetHeight;
+          host.baseWidth = res.baseWidth;
+          host.baseHeight = res.baseHeight;
+          host.wrapper.style.setProperty('--base-w', `${res.baseWidth}px`);
+          host.wrapper.style.setProperty('--base-h', `${res.baseHeight}px`);
+          host.stage.style.width = `${res.baseWidth}px`;
+          host.stage.style.height = `${res.baseHeight}px`;
+          if (oldBottom <= this.el.scrollTop) {
+            this.el.scrollTop += host.wrapper.offsetHeight - oldH;
           }
         }
-        // Only mount the canvas AFTER its double-buffered frame is 100% painted (never flashes black on iOS!)
-        if (host.canvas === canvas && host.renderedScale === targetScale && canvas.width > 0) {
-          if (!canvas.isConnected) host.wrapper.prepend(canvas);
-          this.mountStage(host);
-        } else if (host.canvas === canvas && canvas.width === 0 && !canvas.isConnected) {
-          // Render was cancelled before painting — reset cleanly so page can re-render if scrolled back into view
-          host.renderedScale = 0;
-          host.canvas = null;
-          this.renderedHosts.delete(host);
+      }
+
+      if (host.pendingCanvas === nextCanvas && res.completed && nextCanvas.width > 0) {
+        if (!nextCanvas.isConnected) host.wrapper.prepend(nextCanvas);
+        nextCanvas.classList.remove('is-pending');
+        const oldCanvas = host.canvas;
+        host.canvas = nextCanvas;
+        host.renderedScale = targetScale;
+        host.pendingCanvas = null;
+        host.pendingScale = 0;
+        if (oldCanvas && oldCanvas !== nextCanvas) {
+          cancelPageRender(oldCanvas);
+          oldCanvas.width = 0;
+          oldCanvas.height = 0;
+          oldCanvas.remove();
         }
-      } catch {
-        if (host.renderedScale === targetScale) {
-          host.renderedScale = 0;
-          if (host.canvas === canvas && !canvas.isConnected) {
-            host.canvas = null;
-            this.renderedHosts.delete(host);
-          }
-        }
+        this.mountStage(host);
+      } else if (host.pendingCanvas === nextCanvas) {
+        nextCanvas.width = 0;
+        nextCanvas.height = 0;
+        nextCanvas.remove();
+        host.pendingCanvas = null;
+        host.pendingScale = 0;
+        if (!host.canvas) this.renderedHosts.delete(host);
+      }
+    } catch {
+      if (host.pendingCanvas === nextCanvas) {
+        nextCanvas.width = 0;
+        nextCanvas.height = 0;
+        nextCanvas.remove();
+        host.pendingCanvas = null;
+        host.pendingScale = 0;
+        if (!host.canvas) this.renderedHosts.delete(host);
       }
     }
   }

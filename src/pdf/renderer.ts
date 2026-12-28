@@ -119,8 +119,8 @@ export async function renderPageToCanvas(
   pageIndex: number,
   extraRotation: Rotation,
   cssScale: number,
-  options: { priority?: boolean } = {}
-): Promise<{ width: number; height: number; baseWidth: number; baseHeight: number }> {
+  options: { priority?: boolean; onAttach?: () => void } = {}
+): Promise<{ width: number; height: number; baseWidth: number; baseHeight: number; completed: boolean }> {
   const token = (renderTokens.get(canvas) ?? 0) + 1;
   renderTokens.set(canvas, token);
 
@@ -137,9 +137,9 @@ export async function renderPageToCanvas(
   if (isPriority) activePriorityRenders++;
   try {
     const pdf = await loadPdfProxy(docId, buffer);
-    if (renderTokens.get(canvas) !== token) return { width: 0, height: 0, baseWidth: 0, baseHeight: 0 };
+    if (renderTokens.get(canvas) !== token) return { width: 0, height: 0, baseWidth: 0, baseHeight: 0, completed: false };
     const page = await pdf.getPage(pageIndex + 1);
-    if (renderTokens.get(canvas) !== token) return { width: 0, height: 0, baseWidth: 0, baseHeight: 0 };
+    if (renderTokens.get(canvas) !== token) return { width: 0, height: 0, baseWidth: 0, baseHeight: 0, completed: false };
 
     const totalRotation = (page.rotate + extraRotation) % 360;
     const baseVp = page.getViewport({ scale: 1, rotation: totalRotation });
@@ -155,21 +155,23 @@ export async function renderPageToCanvas(
     const targetW = Math.max(1, Math.floor(renderViewport.width));
     const targetH = Math.max(1, Math.floor(renderViewport.height));
 
-    // Double-buffer into an off-screen canvas so pages NEVER flash white/black or half-paint while rendering or zooming
-    const bufferCanvas = document.createElement('canvas');
-    bufferCanvas.width = targetW;
-    bufferCanvas.height = targetH;
-    const bufferCtx = bufferCanvas.getContext('2d', { alpha: false });
-    if (!bufferCtx) {
-      return { width: cssViewport.width, height: cssViewport.height, baseWidth: baseVp.width, baseHeight: baseVp.height };
+    // Size and attach canvas BEFORE rendering so WebKit's GPU process renders directly into the live layer
+    // (no extra bufferCanvas copy, no detached-canvas texture upload stall on iOS Safari)
+    canvas.width = targetW;
+    canvas.height = targetH;
+    options.onAttach?.();
+
+    const ctx = canvas.getContext('2d', { alpha: false });
+    if (!ctx) {
+      return { width: cssViewport.width, height: cssViewport.height, baseWidth: baseVp.width, baseHeight: baseVp.height, completed: false };
     }
 
-    bufferCtx.fillStyle = '#ffffff';
-    bufferCtx.fillRect(0, 0, targetW, targetH);
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, targetW, targetH);
 
     const task = page.render({
-      canvas: bufferCanvas,
-      canvasContext: bufferCtx,
+      canvas,
+      canvasContext: ctx,
       viewport: renderViewport,
       annotationMode: pdfjsLib.AnnotationMode.DISABLE,
     });
@@ -178,10 +180,8 @@ export async function renderPageToCanvas(
     try {
       await task.promise;
     } catch (err: unknown) {
-      bufferCanvas.width = 0;
-      bufferCanvas.height = 0;
       if (err && typeof err === 'object' && 'name' in err && err.name === 'RenderingCancelledException') {
-        return { width: 0, height: 0, baseWidth: baseVp.width, baseHeight: baseVp.height };
+        return { width: 0, height: 0, baseWidth: baseVp.width, baseHeight: baseVp.height, completed: false };
       }
       throw err;
     } finally {
@@ -189,22 +189,10 @@ export async function renderPageToCanvas(
     }
 
     if (renderTokens.get(canvas) !== token) {
-      bufferCanvas.width = 0;
-      bufferCanvas.height = 0;
-      return { width: 0, height: 0, baseWidth: baseVp.width, baseHeight: baseVp.height };
+      return { width: 0, height: 0, baseWidth: baseVp.width, baseHeight: baseVp.height, completed: false };
     }
 
-    // Atomic 1-frame swap onto the visible canvas, then immediately release the temporary backing store
-    canvas.width = targetW;
-    canvas.height = targetH;
-    const ctx = canvas.getContext('2d', { alpha: false });
-    if (ctx) {
-      ctx.drawImage(bufferCanvas, 0, 0);
-    }
-    bufferCanvas.width = 0;
-    bufferCanvas.height = 0;
-
-    return { width: cssViewport.width, height: cssViewport.height, baseWidth: baseVp.width, baseHeight: baseVp.height };
+    return { width: cssViewport.width, height: cssViewport.height, baseWidth: baseVp.width, baseHeight: baseVp.height, completed: true };
   } finally {
     if (isPriority) activePriorityRenders = Math.max(0, activePriorityRenders - 1);
   }

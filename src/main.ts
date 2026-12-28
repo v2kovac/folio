@@ -1065,7 +1065,7 @@ store.subscribe((kind) => {
     }
     syncShell();
     sidebar.render(true);
-    void viewer.rebuildPages({ fitInitialZoom: true }).then(() => {
+    void viewer.rebuildPages({ fitInitialZoom: true, onZoomReady: () => { lastZoom = store.zoom; } }).then(() => {
       if (store.doc) {
         lastZoom = store.zoom;
         syncShell();

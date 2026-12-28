@@ -120,10 +120,10 @@ try {
     await runCommand('sample', 'Open Sample Interactive Form');
     await page.waitForSelector('.pdf-page');
     await page.waitForSelector('.pdf-form-input');
-    // Wait until page 1 canvas actually painted non-empty content
+    // Wait until page 1 canvas actually painted non-empty visible content
     await page.waitForFunction(() => {
-      const c = document.querySelector('.pdf-page canvas');
-      if (!c || c.width < 100 || c.height < 100) return false;
+      const c = document.querySelector('.pdf-page canvas:not(.is-pending)');
+      if (!c || c.width < 100 || c.height < 100 || getComputedStyle(c).opacity !== '1') return false;
       const d = c.getContext('2d').getImageData(0, 0, c.width, Math.min(200, c.height)).data;
       let nonWhite = 0;
       for (let i = 0; i < d.length; i += 16) {
@@ -797,8 +797,8 @@ try {
       buffer: bookBytes,
     });
     await perfPage.waitForFunction(() => {
-      const c = document.querySelector('.pdf-page canvas');
-      return c && c.width > 100 && c.height > 100;
+      const c = document.querySelector('.pdf-page canvas:not(.is-pending)');
+      return c && c.width > 100 && c.height > 100 && getComputedStyle(c).opacity === '1';
     }, { timeout: 8000 });
     const openMs = Date.now() - tOpen;
     assert.ok(openMs < 2000, `1,000-page mobile open took ${openMs}ms (budget < 2000ms under 4x CPU)`);
@@ -832,8 +832,8 @@ try {
       );
       assert.equal(midZero, 0, `Mid-scroll at page ${targetIdx + 1} must have 0 unrendered 0x0 canvases`);
       await perfPage.waitForFunction((idx) => {
-        const c = document.querySelectorAll('.pdf-page')[idx]?.querySelector('canvas');
-        return c && c.width > 100 && c.height > 100;
+        const c = document.querySelectorAll('.pdf-page')[idx]?.querySelector('canvas:not(.is-pending)');
+        return c && c.width > 100 && c.height > 100 && getComputedStyle(c).opacity === '1';
       }, targetIdx, { timeout: 6000 });
       const jumpMs = Date.now() - tJump;
       assert.ok(jumpMs < 1000, `Scroll jump to page ${targetIdx + 1} took ${jumpMs}ms (budget < 1000ms under 4x CPU)`);

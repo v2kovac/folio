@@ -58,17 +58,33 @@ export class PageSidebar {
 
           card.dataset.rendered = '1';
           const canvas = document.createElement('canvas');
-          canvas.className = 'thumb-canvas';
+          canvas.className = 'thumb-canvas is-pending';
           this.renderedThumbCards.add(card);
-          void renderPageToCanvas(canvas, page.docId, buf, page.sourcePageIndex, page.rotation, 0.2)
-            .then(() => {
-              if (card.dataset.rendered === '1' && card.isConnected && canvas.width > 0) {
+          void renderPageToCanvas(canvas, page.docId, buf, page.sourcePageIndex, page.rotation, 0.2, {
+            onAttach: () => {
+              if (card.dataset.rendered === '1' && card.isConnected) {
                 wrap.prepend(canvas);
+              }
+            },
+          })
+            .then((res) => {
+              if (card.dataset.rendered === '1' && card.isConnected && res.completed && canvas.width > 0) {
+                if (!canvas.isConnected) wrap.prepend(canvas);
+                canvas.classList.remove('is-pending');
                 card.classList.add('is-loaded');
                 this.evictOldThumbnails(idx);
+              } else {
+                canvas.width = 0;
+                canvas.height = 0;
+                canvas.remove();
+                card.dataset.rendered = '0';
+                this.renderedThumbCards.delete(card);
               }
             })
             .catch(() => {
+              canvas.width = 0;
+              canvas.height = 0;
+              canvas.remove();
               card.dataset.rendered = '0';
               this.renderedThumbCards.delete(card);
             });
