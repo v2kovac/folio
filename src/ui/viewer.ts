@@ -68,6 +68,7 @@ export class DocumentViewer {
   private pageBadgeInput: HTMLInputElement;
   private pageBadgeTotalEl: HTMLSpanElement;
   private pageBadgeEditing = false;
+  private pageBadgeInitialValue = '';
   private pageBadgeTimer: number | null = null;
   private onNeedSignature: () => void;
   private rebuildToken = 0;
@@ -140,9 +141,14 @@ export class DocumentViewer {
       }
     });
     this.pageBadgeInput.addEventListener('blur', () => {
-      // Allow clicking the submit button before closing on blur
+      // Allow clicking the submit button before handling blur; if the user typed a new page number
+      // and tapped iOS's keyboard Done / checkmark (✓) button (which blurs without firing Enter), commit the jump!
       window.setTimeout(() => {
-        if (this.pageBadgeEditing && !this.pageBadgeForm.contains(document.activeElement)) {
+        if (!this.pageBadgeEditing || this.pageBadgeForm.contains(document.activeElement)) return;
+        const raw = this.pageBadgeInput.value.replace(/[^\d]/g, '');
+        if (raw && raw !== this.pageBadgeInitialValue) {
+          this.commitGoToPage();
+        } else {
           this.closeGoToPage();
         }
       }, 90);
@@ -233,7 +239,8 @@ export class DocumentViewer {
     this.pageBadgeBtn.hidden = true;
     this.pageBadgeForm.hidden = false;
     this.pageBadgeTotalEl.textContent = `of ${total}`;
-    this.pageBadgeInput.value = String(store.currentPageIndex + 1);
+    this.pageBadgeInitialValue = String(store.currentPageIndex + 1);
+    this.pageBadgeInput.value = this.pageBadgeInitialValue;
     this.pageBadgeInput.size = Math.max(2, String(total).length);
     this.pageBadgeEl.classList.add('is-visible', 'is-editing');
     this.pageBadgeInput.focus({ preventScroll: true });
@@ -283,8 +290,8 @@ export class DocumentViewer {
   private stashPreviewCache(host: PageHost, srcCanvas: HTMLCanvasElement): void {
     if (srcCanvas.width < 10 || srcCanvas.height < 10) return;
     const key = this.getPreviewCacheKey(host);
-    // Keep cached pages crisp (not blurry thumbnails) so scrolling up/down across recent pages is instant with zero fuzzy->sharp snap
-    const maxW = window.innerWidth <= 768 ? 780 : 1200;
+    // Keep cached pages crisp so scrolling up/down across recent pages is instant with zero fuzzy->sharp snap
+    const maxW = window.innerWidth <= 768 ? 520 : 1000;
     const w = Math.min(srcCanvas.width, maxW);
     const h = Math.max(1, Math.round(srcCanvas.height * (w / srcCanvas.width)));
     const existing = this.previewCache.get(key);
@@ -306,7 +313,7 @@ export class DocumentViewer {
     const scale = w / Math.max(1, host.baseWidth * dpr);
     this.previewCache.set(key, { canvas: thumb, scale });
 
-    const maxEntries = window.innerWidth <= 768 ? 14 : 28;
+    const maxEntries = window.innerWidth <= 768 ? 24 : 36;
     while (this.previewCache.size > maxEntries) {
       const oldestKey = this.previewCache.keys().next().value;
       if (oldestKey === undefined) break;
@@ -1796,7 +1803,7 @@ export class DocumentViewer {
           oldCanvas.height = 0;
           oldCanvas.remove();
         }
-        this.stashPreviewCache(host, nextCanvas);
+        if (force) this.stashPreviewCache(host, nextCanvas);
         this.mountStage(host);
       } else if (host.pendingCanvas === nextCanvas) {
         nextCanvas.width = 0;
