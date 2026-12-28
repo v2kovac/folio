@@ -915,17 +915,18 @@ button:focus:not(:focus-visible) {
 .viewer-stack {
   display: flex;
   flex-direction: column;
-  align-items: center;
+  align-items: stretch;
   padding: 28px 32px 96px;
-  width: max-content;
-  min-width: 100%;
+  width: 100%;
+  box-sizing: border-box;
 }
 
 .viewer-window {
   display: flex;
   flex-direction: column;
-  align-items: center;
+  align-items: flex-start;
   gap: 20px;
+  width: 100%;
   margin-top: var(--virt-top, 0px);
   margin-bottom: var(--virt-bottom, 0px);
 }
@@ -937,6 +938,7 @@ button:focus:not(:focus-visible) {
   border-radius: 3px;
   user-select: none;
   flex-shrink: 0;
+  margin-inline: auto;
 }
 
 .pdf-canvas {

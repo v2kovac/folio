@@ -976,6 +976,7 @@ export class DocumentViewer {
     this.mountedEnd = -1;
     this.syncWindow(true, initialScrollTop);
     this.el.scrollTop = initialScrollTop;
+    if (!preservePage) this.el.scrollLeft = 0;
 
     this.syncCursorClass();
     if (this.searchMatchesByPage.size > 0) {

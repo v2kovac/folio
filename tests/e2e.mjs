@@ -1447,6 +1447,36 @@ try {
     const sbClosedCards = await wkPage.locator('.sidebar .thumb-card').count();
     assert.equal(sbClosedCards, 0, `Closed sidebar must release mounted cards, got ${sbClosedCards}`);
 
+    // Mixed-orientation centering guard: with rotated landscape Page 200/201 mounted in the same window
+    // and wider than the 390px viewport (portrait fit zoom ~60%), neighboring portrait Page 199 MUST stay
+    // dead-center inside the 390px viewport (never shifted right / clipped by the wider sibling!).
+    await wkPage.click('[data-m-zoom-fit]');
+    await wkPage.click('[data-m-zoom-in]');
+    const mixedCenter = await wkPage.evaluate(() => {
+      const sc = document.querySelector('.viewer-scroll');
+      sc.scrollLeft = 0;
+      const p199 = document.querySelector('.pdf-page[data-page-index="198"]')?.getBoundingClientRect();
+      const p200 = document.querySelector('.pdf-page[data-page-index="199"]')?.getBoundingClientRect();
+      return p199 && p200
+        ? {
+            left: p199.left,
+            right: p199.right,
+            width: p199.width,
+            centerDelta: Math.abs((p199.left + p199.right) / 2 - sc.clientWidth / 2),
+            p200Width: p200.width,
+            vw: sc.clientWidth,
+          }
+        : null;
+    });
+    assert.ok(
+      mixedCenter &&
+        mixedCenter.p200Width > mixedCenter.vw &&
+        mixedCenter.left >= 0 &&
+        mixedCenter.left <= 24 &&
+        mixedCenter.right <= mixedCenter.vw + 2,
+      `Rotated landscape sibling shifted portrait page off-center: ${JSON.stringify(mixedCenter)}`
+    );
+
     await wkPage.evaluate(() => {
       const sc = document.querySelector('.viewer-scroll');
       if (sc) sc.scrollTop = Math.round((sc.scrollHeight - sc.clientHeight) * (920 / 999));
