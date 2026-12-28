@@ -233,6 +233,13 @@ function stepDocumentSearch(delta: 1 | -1): void {
 }
 
 const findBar = new FindBar({
+  onInputActivity: () => {
+    if (searchAbort) {
+      searchAbort.abort();
+      searchAbort = null;
+      searchInProgress = false;
+    }
+  },
   onQueryChange: (q) => void runDocumentSearch(q),
   onStep: (delta) => stepDocumentSearch(delta),
   onClose: () => {

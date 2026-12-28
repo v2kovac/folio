@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { spawn } from 'node:child_process';
 import { chromium } from 'playwright-core';
-import { PDFDocument } from 'pdf-lib';
+import { PDFDocument, StandardFonts } from 'pdf-lib';
 
 const PORT = 4179;
 const URL = `http://127.0.0.1:${PORT}/`;
@@ -751,6 +751,135 @@ try {
     });
     assert.deepEqual(overflows, [], `Detected inputs overflowed their box at mobile zoom: ${JSON.stringify(overflows)}`);
     await mobCtx.close();
+  });
+
+  await step('Performance regression suite: 1,000-page dense book on 4x-throttled mobile (open, scroll, zoom, search typing, zero black-flash)', async () => {
+    // Generate a 1,000-page dense serif PDF cleanly in ~100ms
+    const base = await PDFDocument.create();
+    const font = await base.embedFont(StandardFonts.TimesRoman);
+    const tplCount = 20;
+    for (let t = 0; t < tplCount; t++) {
+      const p = base.addPage([612, 792]);
+      p.drawText(`CHAPTER ${t + 1} — PERFORMANCE REGRESSION BOOK`, { x: 64, y: 730, size: 13, font });
+      for (let line = 0; line < 28; line++) {
+        const kw = t === 7 && line === 10 ? ' professor of philology and psychoanalysis ' : ' ';
+        p.drawText(`Line ${line + 1}: The interpretation of dreams${kw}shapes human memory and thought.`, {
+          x: 64,
+          y: 695 - line * 20,
+          size: 10.5,
+          font,
+        });
+      }
+    }
+    const src = await PDFDocument.load(await base.save());
+    const book = await PDFDocument.create();
+    const copied = await book.copyPages(src, Array.from({ length: 1000 }, (_, i) => i % tplCount));
+    for (const p of copied) book.addPage(p);
+    const bookBytes = Buffer.from(await book.save());
+
+    const perfCtx = await browser.newContext({
+      viewport: { width: 390, height: 844 },
+      deviceScaleFactor: 2,
+      hasTouch: true,
+      isMobile: true,
+    });
+    const perfPage = await perfCtx.newPage();
+    perfPage.on('pageerror', (err) => pageErrors.push(`perf: ${err.message}`));
+    const cdp = await perfCtx.newCDPSession(perfPage);
+    await cdp.send('Emulation.setCPUThrottlingRate', { rate: 4 });
+    await perfPage.goto(URL, { waitUntil: 'networkidle' });
+
+    // 1) Open 1,000-page book & check initial paint + bounded DOM/canvases (zero 0x0 canvases!)
+    const tOpen = Date.now();
+    await perfPage.setInputFiles('#file-open-input', {
+      name: 'perf-book-1000.pdf',
+      mimeType: 'application/pdf',
+      buffer: bookBytes,
+    });
+    await perfPage.waitForFunction(() => {
+      const c = document.querySelector('.pdf-page canvas');
+      return c && c.width > 100 && c.height > 100;
+    }, { timeout: 8000 });
+    const openMs = Date.now() - tOpen;
+    assert.ok(openMs < 2000, `1,000-page mobile open took ${openMs}ms (budget < 2000ms under 4x CPU)`);
+
+    const openStats = await perfPage.evaluate(() => {
+      const canvases = Array.from(document.querySelectorAll('canvas'));
+      return {
+        pages: document.querySelectorAll('.pdf-page').length,
+        canvases: canvases.length,
+        zeroCanvases: canvases.filter((c) => c.width === 0 || c.height === 0).length,
+        stages: document.querySelectorAll('.pdf-stage').length,
+        thumbs: document.querySelectorAll('.thumb-card').length,
+      };
+    });
+    assert.equal(openStats.pages, 1000);
+    assert.equal(openStats.zeroCanvases, 0, 'Must never leave 0x0 canvases in DOM (causes WebKit black flashes)');
+    assert.ok(openStats.canvases <= 20, `Canvas count must stay bounded, got ${openStats.canvases}`);
+    assert.ok(openStats.stages <= 20, `Mounted stage count must stay bounded, got ${openStats.stages}`);
+    assert.equal(openStats.thumbs, 0, 'Collapsed mobile sidebar must defer building 1,000 thumbnail cards');
+
+    // 2) Fast scroll jumps across 1,000 pages: zero 0x0 canvases mid-scroll & bounded eviction
+    for (const targetIdx of [120, 480, 920]) {
+      const tJump = Date.now();
+      await perfPage.evaluate((idx) => {
+        const sc = document.querySelector('.viewer-scroll');
+        const p = document.querySelectorAll('.pdf-page')[idx];
+        if (sc && p) sc.scrollTop = p.offsetTop;
+      }, targetIdx);
+      const midZero = await perfPage.evaluate(
+        () => Array.from(document.querySelectorAll('canvas')).filter((c) => c.width === 0 || c.height === 0).length
+      );
+      assert.equal(midZero, 0, `Mid-scroll at page ${targetIdx + 1} must have 0 unrendered 0x0 canvases`);
+      await perfPage.waitForFunction((idx) => {
+        const c = document.querySelectorAll('.pdf-page')[idx]?.querySelector('canvas');
+        return c && c.width > 100 && c.height > 100;
+      }, targetIdx, { timeout: 6000 });
+      const jumpMs = Date.now() - tJump;
+      assert.ok(jumpMs < 1000, `Scroll jump to page ${targetIdx + 1} took ${jumpMs}ms (budget < 1000ms under 4x CPU)`);
+      const afterJump = await perfPage.evaluate(() => ({
+        canvases: document.querySelectorAll('canvas').length,
+        zeroCanvases: Array.from(document.querySelectorAll('canvas')).filter((c) => c.width === 0 || c.height === 0).length,
+        stages: document.querySelectorAll('.pdf-stage').length,
+      }));
+      assert.equal(afterJump.zeroCanvases, 0, 'Eviction must remove canvases rather than leaving 0x0 canvases');
+      assert.ok(afterJump.canvases <= 20, `Canvas eviction failed — ${afterJump.canvases} canvases remain in DOM`);
+      assert.ok(afterJump.stages <= 20, `Stage eviction failed — ${afterJump.stages} stages remain mounted`);
+    }
+
+    // 3) O(1) zoom latency (including forced style/layout) on 1,000 pages
+    const zoomMs = await perfPage.evaluate(() => {
+      const t0 = performance.now();
+      document.querySelector('[data-m-zoom-in]').click();
+      void document.querySelector('.viewer-scroll').scrollHeight;
+      return performance.now() - t0;
+    });
+    assert.ok(zoomMs < 60, `Zoom on 1,000-page doc took ${zoomMs.toFixed(1)}ms (budget < 60ms under 4x CPU)`);
+
+    // 4) Search typing latency under 4x mobile CPU throttling (every keystroke must stay snappy!)
+    await perfPage.click('[data-find-trigger]');
+    await perfPage.waitForSelector('.find-bar:not([hidden])');
+    let maxKeyMs = 0;
+    for (const ch of 'philology') {
+      const keyMs = await perfPage.evaluate(
+        (c) =>
+          new Promise((resolve) => {
+            const input = document.querySelector('.find-input');
+            const t0 = performance.now();
+            input.value += c;
+            input.dispatchEvent(new Event('input', { bubbles: true }));
+            requestAnimationFrame(() => resolve(performance.now() - t0));
+          }),
+        ch
+      );
+      if (keyMs > maxKeyMs) maxKeyMs = keyMs;
+      await perfPage.waitForTimeout(160);
+    }
+    assert.ok(maxKeyMs < 50, `Search typing lagged (${maxKeyMs.toFixed(1)}ms max keystroke->frame, budget < 50ms under 4x CPU)`);
+    await perfPage.waitForFunction(() => document.querySelectorAll('.search-highlight.is-active').length === 1, { timeout: 6000 });
+    await perfPage.click('[data-find-close]');
+    assert.equal(await perfPage.locator('.search-highlight').count(), 0, 'Closing Find must clear highlights');
+    await perfCtx.close();
   });
 
   const workerCount = await page.evaluate(() => window.__workerCount);

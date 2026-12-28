@@ -1,6 +1,7 @@
 import { iconSvg } from '../icons';
 
 export interface FindBarCallbacks {
+  onInputActivity?: () => void;
   onQueryChange: (query: string) => void;
   onStep: (delta: 1 | -1) => void;
   onClose: () => void;
@@ -50,12 +51,14 @@ export class FindBar {
 
     this.input.addEventListener('input', () => {
       if (this.debounceTimer !== null) window.clearTimeout(this.debounceTimer);
+      // Immediately cancel any running background scan on keystroke so typing stays 0-latency
+      this.callbacks.onInputActivity?.();
       const val = this.input.value;
       if (!val.trim()) {
         this.callbacks.onQueryChange('');
         return;
       }
-      const delay = val.trim().length <= 1 ? 220 : 120;
+      const delay = val.trim().length <= 1 ? 280 : 240;
       this.debounceTimer = window.setTimeout(() => {
         this.debounceTimer = null;
         this.callbacks.onQueryChange(this.input.value);

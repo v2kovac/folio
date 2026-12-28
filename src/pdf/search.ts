@@ -1,5 +1,5 @@
 import * as pdfjsLib from 'pdfjs-dist';
-import { loadPdfProxy } from './renderer';
+import { hasActiveViewerRenders, loadPdfProxy } from './renderer';
 import type { DocRecord, PageSpec } from '../types';
 
 export interface SearchRect {
@@ -322,9 +322,17 @@ export async function searchDocumentIncremental(
   let lastEmitAt = 0;
   let lastEmitCount = 0;
 
-  const BATCH_SIZE = 4;
+  const BATCH_SIZE = totalPages > 60 ? 2 : 4;
+  let sliceStart = performance.now();
   for (let offset = 0; offset < order.length; offset += BATCH_SIZE) {
     if (signal.aborted) return;
+
+    // Always let visible page canvas renders take priority over background search scanning
+    if (hasActiveViewerRenders()) {
+      await new Promise<void>((r) => setTimeout(r, 24));
+      if (signal.aborted) return;
+      sliceStart = performance.now();
+    }
 
     const slice = order.slice(offset, offset + BATCH_SIZE);
     const texts = await Promise.all(slice.map((pageIdx) => getPageLowerText(doc, doc.pages[pageIdx])));
@@ -359,17 +367,21 @@ export async function searchDocumentIncremental(
 
     const now = performance.now();
     const gotFirstMatches = lastEmitCount === 0 && matches.length > 0;
-    if (gotFirstMatches || capped || (matches.length !== lastEmitCount && now - lastEmitAt >= 90)) {
+    if (gotFirstMatches || capped || (matches.length !== lastEmitCount && now - lastEmitAt >= 120)) {
       lastEmitAt = now;
       lastEmitCount = matches.length;
       onProgress({ matches: matches.slice(), done: capped, capped });
     }
     if (capped) return;
 
-    // Yield to browser paint & user input between uncached batches so typing/scrolling NEVER freezes
+    // Strict 8ms frame budget across BOTH cached and uncached pages so mobile typing & 120fps scrolling NEVER stall
     const nextIdx = order[offset + BATCH_SIZE];
-    if (nextIdx !== undefined && !pageTextCache.has(textCacheKey(doc.pages[nextIdx]))) {
-      await new Promise<void>((r) => setTimeout(r, 0));
+    if (nextIdx !== undefined) {
+      const nextUncached = !pageTextCache.has(textCacheKey(doc.pages[nextIdx]));
+      if (nextUncached || performance.now() - sliceStart >= 8) {
+        await new Promise<void>((r) => setTimeout(r, nextUncached && totalPages > 60 ? 6 : 0));
+        sliceStart = performance.now();
+      }
     }
   }
 

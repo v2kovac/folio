@@ -764,6 +764,7 @@ button:focus:not(:focus-visible) {
   align-items: center;
   gap: 5px;
   cursor: pointer;
+  contain: layout style;
 }
 
 .thumb-card.is-dragging {
@@ -885,6 +886,7 @@ button:focus:not(:focus-visible) {
 }
 
 .viewer-stack {
+  --page-zoom: var(--viewer-zoom, 1);
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -896,6 +898,9 @@ button:focus:not(:focus-visible) {
 
 .pdf-page {
   position: relative;
+  width: calc(var(--base-w, 612px) * var(--viewer-zoom, 1));
+  height: calc(var(--base-h, 792px) * var(--viewer-zoom, 1));
+  contain: layout style;
   background: #ffffff;
   box-shadow: var(--page-shadow);
   border-radius: 3px;
@@ -915,6 +920,7 @@ button:focus:not(:focus-visible) {
   top: 0;
   left: 0;
   transform-origin: 0 0;
+  transform: scale(var(--viewer-zoom, 1));
   pointer-events: none;
 }
 

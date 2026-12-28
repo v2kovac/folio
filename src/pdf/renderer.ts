@@ -38,6 +38,25 @@ export function prewarmPdfWorker(): void {
 const docCache = new Map<string, Promise<PDFDocumentProxy>>();
 const activeRenders = new WeakMap<HTMLCanvasElement, RenderTask>();
 const renderTokens = new WeakMap<HTMLCanvasElement, number>();
+let activePriorityRenders = 0;
+
+export function hasActiveViewerRenders(): boolean {
+  return activePriorityRenders > 0;
+}
+
+export function cancelPageRender(canvas: HTMLCanvasElement | null): void {
+  if (!canvas) return;
+  renderTokens.set(canvas, (renderTokens.get(canvas) ?? 0) + 1);
+  const prevTask = activeRenders.get(canvas);
+  if (prevTask) {
+    activeRenders.delete(canvas);
+    try {
+      prevTask.cancel();
+    } catch {
+      // ignore cancellation error
+    }
+  }
+}
 
 function pdfjsAssetUrl(subdir: string): string {
   if (typeof window === 'undefined') return `./pdfjs/${subdir}/`;
@@ -99,8 +118,9 @@ export async function renderPageToCanvas(
   buffer: ArrayBuffer,
   pageIndex: number,
   extraRotation: Rotation,
-  cssScale: number
-): Promise<{ width: number; height: number }> {
+  cssScale: number,
+  options: { priority?: boolean } = {}
+): Promise<{ width: number; height: number; baseWidth: number; baseHeight: number }> {
   const token = (renderTokens.get(canvas) ?? 0) + 1;
   renderTokens.set(canvas, token);
 
@@ -113,72 +133,81 @@ export async function renderPageToCanvas(
     }
   }
 
-  const pdf = await loadPdfProxy(docId, buffer);
-  if (renderTokens.get(canvas) !== token) return { width: 0, height: 0 };
-  const page = await pdf.getPage(pageIndex + 1);
-  if (renderTokens.get(canvas) !== token) return { width: 0, height: 0 };
-
-  const totalRotation = (page.rotate + extraRotation) % 360;
-  const dpr = Math.min(window.devicePixelRatio || 1, 2);
-  const cssViewport = page.getViewport({ scale: cssScale, rotation: totalRotation });
-  // Cap per-page backing-store megapixels so high zoom on iOS WebKit never hits GPU canvas memory limits
-  const maxPixels = window.innerWidth <= 768 ? 4_000_000 : 8_000_000;
-  const rawW = cssViewport.width * dpr;
-  const rawH = cssViewport.height * dpr;
-  const pixelScale = rawW * rawH > maxPixels ? Math.sqrt(maxPixels / (rawW * rawH)) : 1;
-  const renderViewport = page.getViewport({ scale: cssScale * dpr * pixelScale, rotation: totalRotation });
-
-  const targetW = Math.max(1, Math.floor(renderViewport.width));
-  const targetH = Math.max(1, Math.floor(renderViewport.height));
-
-  // Double-buffer into an off-screen canvas so pages NEVER flash white or half-paint while rendering or zooming
-  const bufferCanvas = document.createElement('canvas');
-  bufferCanvas.width = targetW;
-  bufferCanvas.height = targetH;
-  const bufferCtx = bufferCanvas.getContext('2d', { alpha: false });
-  if (!bufferCtx) {
-    return { width: cssViewport.width, height: cssViewport.height };
-  }
-
-  bufferCtx.fillStyle = '#ffffff';
-  bufferCtx.fillRect(0, 0, targetW, targetH);
-
-  const task = page.render({
-    canvas: bufferCanvas,
-    canvasContext: bufferCtx,
-    viewport: renderViewport,
-    annotationMode: pdfjsLib.AnnotationMode.DISABLE,
-  });
-  activeRenders.set(canvas, task);
-
+  const isPriority = Boolean(options.priority);
+  if (isPriority) activePriorityRenders++;
   try {
-    await task.promise;
-  } catch (err: unknown) {
-    bufferCanvas.width = 0;
-    bufferCanvas.height = 0;
-    if (err && typeof err === 'object' && 'name' in err && err.name === 'RenderingCancelledException') {
-      return { width: cssViewport.width, height: cssViewport.height };
+    const pdf = await loadPdfProxy(docId, buffer);
+    if (renderTokens.get(canvas) !== token) return { width: 0, height: 0, baseWidth: 0, baseHeight: 0 };
+    const page = await pdf.getPage(pageIndex + 1);
+    if (renderTokens.get(canvas) !== token) return { width: 0, height: 0, baseWidth: 0, baseHeight: 0 };
+
+    const totalRotation = (page.rotate + extraRotation) % 360;
+    const baseVp = page.getViewport({ scale: 1, rotation: totalRotation });
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const cssViewport = page.getViewport({ scale: cssScale, rotation: totalRotation });
+    // Cap per-page backing-store megapixels so high zoom on iOS WebKit never hits GPU canvas memory limits
+    const maxPixels = window.innerWidth <= 768 ? 4_000_000 : 8_000_000;
+    const rawW = cssViewport.width * dpr;
+    const rawH = cssViewport.height * dpr;
+    const pixelScale = rawW * rawH > maxPixels ? Math.sqrt(maxPixels / (rawW * rawH)) : 1;
+    const renderViewport = page.getViewport({ scale: cssScale * dpr * pixelScale, rotation: totalRotation });
+
+    const targetW = Math.max(1, Math.floor(renderViewport.width));
+    const targetH = Math.max(1, Math.floor(renderViewport.height));
+
+    // Double-buffer into an off-screen canvas so pages NEVER flash white/black or half-paint while rendering or zooming
+    const bufferCanvas = document.createElement('canvas');
+    bufferCanvas.width = targetW;
+    bufferCanvas.height = targetH;
+    const bufferCtx = bufferCanvas.getContext('2d', { alpha: false });
+    if (!bufferCtx) {
+      return { width: cssViewport.width, height: cssViewport.height, baseWidth: baseVp.width, baseHeight: baseVp.height };
     }
-    throw err;
-  }
 
-  if (renderTokens.get(canvas) !== token) {
+    bufferCtx.fillStyle = '#ffffff';
+    bufferCtx.fillRect(0, 0, targetW, targetH);
+
+    const task = page.render({
+      canvas: bufferCanvas,
+      canvasContext: bufferCtx,
+      viewport: renderViewport,
+      annotationMode: pdfjsLib.AnnotationMode.DISABLE,
+    });
+    activeRenders.set(canvas, task);
+
+    try {
+      await task.promise;
+    } catch (err: unknown) {
+      bufferCanvas.width = 0;
+      bufferCanvas.height = 0;
+      if (err && typeof err === 'object' && 'name' in err && err.name === 'RenderingCancelledException') {
+        return { width: 0, height: 0, baseWidth: baseVp.width, baseHeight: baseVp.height };
+      }
+      throw err;
+    } finally {
+      if (activeRenders.get(canvas) === task) activeRenders.delete(canvas);
+    }
+
+    if (renderTokens.get(canvas) !== token) {
+      bufferCanvas.width = 0;
+      bufferCanvas.height = 0;
+      return { width: 0, height: 0, baseWidth: baseVp.width, baseHeight: baseVp.height };
+    }
+
+    // Atomic 1-frame swap onto the visible canvas, then immediately release the temporary backing store
+    canvas.width = targetW;
+    canvas.height = targetH;
+    const ctx = canvas.getContext('2d', { alpha: false });
+    if (ctx) {
+      ctx.drawImage(bufferCanvas, 0, 0);
+    }
     bufferCanvas.width = 0;
     bufferCanvas.height = 0;
-    return { width: cssViewport.width, height: cssViewport.height };
-  }
 
-  // Atomic 1-frame swap onto the visible canvas, then immediately release the temporary backing store
-  canvas.width = targetW;
-  canvas.height = targetH;
-  const ctx = canvas.getContext('2d', { alpha: false });
-  if (ctx) {
-    ctx.drawImage(bufferCanvas, 0, 0);
+    return { width: cssViewport.width, height: cssViewport.height, baseWidth: baseVp.width, baseHeight: baseVp.height };
+  } finally {
+    if (isPriority) activePriorityRenders = Math.max(0, activePriorityRenders - 1);
   }
-  bufferCanvas.width = 0;
-  bufferCanvas.height = 0;
-
-  return { width: cssViewport.width, height: cssViewport.height };
 }
 
 export async function extractFormFields(
