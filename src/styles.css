@@ -909,10 +909,18 @@ button:focus:not(:focus-visible) {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: calc(20px * var(--viewer-zoom, 1));
   padding: 28px 32px 96px;
   width: max-content;
   min-width: 100%;
+}
+
+.viewer-window {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: calc(20px * var(--viewer-zoom, 1));
+  margin-top: var(--virt-top, 0px);
+  margin-bottom: var(--virt-bottom, 0px);
 }
 
 .pdf-page {

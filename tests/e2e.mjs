@@ -826,14 +826,16 @@ try {
     const openStats = await perfPage.evaluate(() => {
       const canvases = Array.from(document.querySelectorAll('.pdf-page canvas, .thumb-card canvas'));
       return {
-        pages: document.querySelectorAll('.pdf-page').length,
+        totalPages: Number(document.querySelector('.viewer-stack')?.getAttribute('data-total-pages') || 0),
+        mountedPages: document.querySelectorAll('.pdf-page').length,
         canvases: canvases.length,
         zeroCanvases: canvases.filter((c) => c.width === 0 || c.height === 0).length,
         stages: document.querySelectorAll('.pdf-stage').length,
         thumbs: document.querySelectorAll('.thumb-card').length,
       };
     });
-    assert.equal(openStats.pages, 1000);
+    assert.equal(openStats.totalPages, 1000);
+    assert.ok(openStats.mountedPages <= 30, `Virtualized viewer must keep mounted .pdf-page nodes O(1), got ${openStats.mountedPages}`);
     assert.equal(openStats.zeroCanvases, 0, 'Must never leave 0x0 canvases in DOM (causes WebKit black flashes)');
     assert.ok(openStats.canvases <= 20, `Canvas count must stay bounded, got ${openStats.canvases}`);
     assert.ok(openStats.stages <= 20, `Mounted stage count must stay bounded, got ${openStats.stages}`);
@@ -844,15 +846,14 @@ try {
       const tJump = Date.now();
       await perfPage.evaluate((idx) => {
         const sc = document.querySelector('.viewer-scroll');
-        const p = document.querySelectorAll('.pdf-page')[idx];
-        if (sc && p) sc.scrollTop = p.offsetTop;
+        if (sc) sc.scrollTop = Math.round((sc.scrollHeight - sc.clientHeight) * (idx / 999));
       }, targetIdx);
       const midZero = await perfPage.evaluate(
         () => Array.from(document.querySelectorAll('.pdf-page canvas, .thumb-card canvas')).filter((c) => c.width === 0 || c.height === 0).length
       );
       assert.equal(midZero, 0, `Mid-scroll at page ${targetIdx + 1} must have 0 unrendered 0x0 canvases`);
       await perfPage.waitForFunction((idx) => {
-        const c = document.querySelectorAll('.pdf-page')[idx]?.querySelector('canvas:not(.is-pending)');
+        const c = document.querySelector(`.pdf-page[data-page-index="${idx}"] canvas:not(.is-pending)`);
         return c && c.width > 100 && c.height > 100 && getComputedStyle(c).opacity === '1';
       }, targetIdx, { timeout: 6000 });
       const jumpMs = Date.now() - tJump;
@@ -860,12 +861,14 @@ try {
       const afterJump = await perfPage.evaluate(() => {
         const canvases = Array.from(document.querySelectorAll('.pdf-page canvas, .thumb-card canvas'));
         return {
+          mountedPages: document.querySelectorAll('.pdf-page').length,
           canvases: canvases.length,
           zeroCanvases: canvases.filter((c) => c.width === 0 || c.height === 0).length,
           stages: document.querySelectorAll('.pdf-stage').length,
           textPages: Array.from(document.querySelectorAll('.pdf-text-layer')).filter((el) => el.childElementCount > 0).length,
         };
       });
+      assert.ok(afterJump.mountedPages <= 30, `Virtualized page count leaked: ${afterJump.mountedPages}`);
       assert.equal(afterJump.zeroCanvases, 0, 'Eviction must remove canvases rather than leaving 0x0 canvases');
       assert.ok(afterJump.canvases <= 20, `Canvas eviction failed — ${afterJump.canvases} canvases remain in DOM`);
       assert.ok(afterJump.stages <= 20, `Stage eviction failed — ${afterJump.stages} stages remain mounted`);
@@ -879,7 +882,7 @@ try {
       void document.querySelector('.viewer-scroll').scrollHeight;
       return performance.now() - t0;
     });
-    assert.ok(zoomMs < 60, `Zoom on 1,000-page doc took ${zoomMs.toFixed(1)}ms (budget < 60ms under 4x CPU)`);
+    assert.ok(zoomMs < 25, `Virtualized zoom on 1,000-page doc took ${zoomMs.toFixed(1)}ms (budget < 25ms under 4x CPU)`);
 
     // 4) Search typing latency under 4x mobile CPU throttling (every keystroke must stay snappy!)
     await perfPage.click('[data-find-trigger]');
@@ -1000,7 +1003,7 @@ try {
       buffer: globalThis.__perfBookBytes,
     });
     await wkPage.waitForFunction(() => {
-      if (document.querySelectorAll('.pdf-page').length !== 1000) return false;
+      if (Number(document.querySelector('.viewer-stack')?.getAttribute('data-total-pages') || 0) !== 1000) return false;
       const c = document.querySelector('.pdf-page canvas:not(.is-pending)');
       return c && c.width > 100 && c.height > 100 && getComputedStyle(c).opacity === '1';
     }, { timeout: 10000 });
@@ -1008,30 +1011,40 @@ try {
     for (const targetIdx of [120, 480, 920]) {
       await wkPage.evaluate((idx) => {
         const sc = document.querySelector('.viewer-scroll');
-        const p = document.querySelectorAll('.pdf-page')[idx];
-        if (sc && p) sc.scrollTop = p.offsetTop;
+        if (sc) sc.scrollTop = Math.round((sc.scrollHeight - sc.clientHeight) * (idx / 999));
       }, targetIdx);
       await wkPage.waitForFunction((idx) => {
-        const c = document.querySelectorAll('.pdf-page')[idx]?.querySelector('canvas:not(.is-pending)');
+        const c = document.querySelector(`.pdf-page[data-page-index="${idx}"] canvas:not(.is-pending)`);
         return c && c.width > 100 && c.height > 100 && getComputedStyle(c).opacity === '1';
       }, targetIdx, { timeout: 8000 });
       const st = await wkPage.evaluate(() => {
         const canvases = Array.from(document.querySelectorAll('.pdf-page canvas, .thumb-card canvas'));
         return {
+          mountedPages: document.querySelectorAll('.pdf-page').length,
           canvases: canvases.length,
           zeroCanvases: canvases.filter((c) => c.width === 0 || c.height === 0).length,
           stages: document.querySelectorAll('.pdf-stage').length,
           textPages: Array.from(document.querySelectorAll('.pdf-text-layer')).filter((el) => el.childElementCount > 0).length,
         };
       });
+      assert.ok(st.mountedPages <= 30, `WebKit virtualized page count leaked: ${st.mountedPages}`);
       assert.equal(st.zeroCanvases, 0, `WebKit must never leave 0x0 canvases in DOM at page ${targetIdx + 1}`);
       assert.ok(st.canvases <= 20, `WebKit canvas count exceeded bound: ${st.canvases}`);
       assert.ok(st.stages <= 20, `WebKit mounted stage count exceeded bound: ${st.stages}`);
       assert.ok(st.textPages <= 20, `WebKit text layer count exceeded bound: ${st.textPages}`);
     }
 
+    // Verify O(1) zoom speed on 1,000-page book in real WebKit (< 15ms even with forced layout!)
+    const wkZoomMs = await wkPage.evaluate(() => {
+      const t0 = performance.now();
+      document.querySelector('[data-m-zoom-in]').click();
+      void document.querySelector('.viewer-scroll').scrollHeight;
+      return performance.now() - t0;
+    });
+    assert.ok(wkZoomMs < (process.env.CI ? 30 : 15), `WebKit 1,000-page zoom lagged (${wkZoomMs.toFixed(1)}ms)`);
+
     // Verify composited WebKit screenshot on page 921 isn't black or blank!
-    const p921Png = await wkPage.locator('.pdf-page').nth(920).screenshot({ type: 'png' });
+    const p921Png = await wkPage.locator('.pdf-page[data-page-index="920"]').screenshot({ type: 'png' });
     const p921Px = await wkPage.evaluate(async (b64) => {
       const img = new Image();
       await new Promise((res, rej) => {
