@@ -1,37 +1,118 @@
-import * as pdfjsLib from 'pdfjs-dist';
-import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
-import type { PDFDocumentProxy, RenderTask } from 'pdfjs-dist/types/src/display/api';
 import type { DocRecord, FormFieldInfo, Rotation } from '../types';
-import { detectFillableFields, type DetectionResult } from './detector';
+import { registerWorkerOpfsWriter } from '../storage';
+import type { DetectionResult } from './detector';
+import type { SearchBatchMatch, SearchBatchPage, SearchRect, TextLayerSpan } from './pdfiumWorker';
 
-pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
+interface WorkerJob {
+  type: string;
+  payload: Record<string, unknown>;
+  transfer?: Transferable[];
+  isCancelled?: () => boolean;
+  resolve: (value: unknown) => void;
+  reject: (err: unknown) => void;
+}
 
-let sharedWorker: pdfjsLib.PDFWorker | null = null;
-function getSharedWorker(): pdfjsLib.PDFWorker {
-  if (!sharedWorker || sharedWorker.destroyed) {
-    sharedWorker = new pdfjsLib.PDFWorker();
+interface LoadedDocInfo {
+  numPages: number;
+}
+
+let sharedWorker: Worker | null = null;
+let nextMsgId = 1;
+const pendingReplies = new Map<number, { resolve: (v: unknown) => void; reject: (e: unknown) => void }>();
+const highQueue: WorkerJob[] = [];
+const lowQueue: WorkerJob[] = [];
+let inFlightCount = 0;
+
+const docCache = new Map<string, Promise<LoadedDocInfo>>();
+const renderTokens = new WeakMap<HTMLCanvasElement, number>();
+let activePriorityRenders = 0;
+
+function getWasmUrl(): string {
+  if (typeof window === 'undefined') return './pdfium.wasm';
+  return new URL('./pdfium.wasm', document.baseURI).href;
+}
+
+function getWorker(): Worker {
+  if (!sharedWorker) {
+    sharedWorker = new Worker(new URL('./pdfiumWorker.ts', import.meta.url), { type: 'module' });
+    sharedWorker.onmessage = (event: MessageEvent) => {
+      const msg = event.data as { id: number; ok: boolean; result?: unknown; error?: string };
+      const entry = pendingReplies.get(msg.id);
+      if (entry) {
+        pendingReplies.delete(msg.id);
+        inFlightCount = Math.max(0, inFlightCount - 1);
+        if (msg.ok) entry.resolve(msg.result);
+        else entry.reject(new Error(msg.error || 'PDFium worker error'));
+        pumpQueue();
+      }
+    };
+    sharedWorker.onerror = (err) => {
+      const e = new Error(err.message || 'PDFium worker crashed');
+      for (const [, p] of pendingReplies) p.reject(e);
+      pendingReplies.clear();
+      inFlightCount = 0;
+    };
   }
   return sharedWorker;
 }
+
+function pumpQueue(): void {
+  if (inFlightCount >= 1) return;
+  while (highQueue.length > 0 || lowQueue.length > 0) {
+    const job = highQueue.length > 0 ? highQueue.shift()! : lowQueue.shift()!;
+    if (job.isCancelled?.()) {
+      job.resolve(null);
+      continue;
+    }
+    const id = nextMsgId++;
+    pendingReplies.set(id, { resolve: job.resolve, reject: job.reject });
+    inFlightCount++;
+    const worker = getWorker();
+    const payload = { ...job.payload, wasmUrl: getWasmUrl() };
+    if (job.transfer && job.transfer.length > 0) {
+      worker.postMessage({ id, type: job.type, payload }, job.transfer);
+    } else {
+      worker.postMessage({ id, type: job.type, payload });
+    }
+    return;
+  }
+}
+
+function callWorker<T>(
+  type: string,
+  payload: Record<string, unknown> = {},
+  options: { priority?: boolean; transfer?: Transferable[]; isCancelled?: () => boolean } = {}
+): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const job: WorkerJob = {
+      type,
+      payload,
+      transfer: options.transfer,
+      isCancelled: options.isCancelled,
+      resolve: resolve as (v: unknown) => void,
+      reject,
+    };
+    if (options.priority) highQueue.push(job);
+    else lowQueue.push(job);
+    pumpQueue();
+  });
+}
+
+// Register worker OPFS writer fallback for Safari/iOS WebKit where main-thread createWritable may be unavailable
+registerWorkerOpfsWriter((srcId, buffer) => {
+  const copy = buffer.slice(0);
+  return callWorker<boolean>('writeOpfs', { srcId, buffer: copy }, { priority: false, transfer: [copy] });
+});
 
 let workerWarmed = false;
 export function prewarmPdfWorker(): void {
   if (workerWarmed || typeof window === 'undefined') return;
   workerWarmed = true;
-  // Boot one reusable PDF.js Web Worker on the very first frame after paint (zero 80-250ms Safari idle delay)
+  // Boot & compile PDFium WASM immediately on the first frame so the first PDF opens with zero cold-start delay
   requestAnimationFrame(() => {
-    try {
-      void getSharedWorker().promise.catch(() => {});
-    } catch {
-      // ignore
-    }
+    void callWorker<boolean>('init', {}, { priority: true }).catch(() => {});
   });
 }
-
-const docCache = new Map<string, Promise<PDFDocumentProxy>>();
-const activeRenders = new WeakMap<HTMLCanvasElement, RenderTask>();
-const renderTokens = new WeakMap<HTMLCanvasElement, number>();
-let activePriorityRenders = 0;
 
 export function hasActiveViewerRenders(): boolean {
   return activePriorityRenders > 0;
@@ -40,213 +121,266 @@ export function hasActiveViewerRenders(): boolean {
 export function cancelPageRender(canvas: HTMLCanvasElement | null): void {
   if (!canvas) return;
   renderTokens.set(canvas, (renderTokens.get(canvas) ?? 0) + 1);
-  const prevTask = activeRenders.get(canvas);
-  if (prevTask) {
-    activeRenders.delete(canvas);
-    try {
-      prevTask.cancel();
-    } catch {
-      // ignore cancellation error
-    }
-  }
 }
 
-function pdfjsAssetUrl(subdir: string): string {
-  if (typeof window === 'undefined') return `./pdfjs/${subdir}/`;
-  return new URL(`./pdfjs/${subdir}/`, document.baseURI).href;
-}
-
-function pdfDocumentParams(data: Uint8Array) {
-  return {
-    data,
-    worker: getSharedWorker(),
-    cMapUrl: pdfjsAssetUrl('cmaps'),
-    cMapPacked: true,
-    standardFontDataUrl: pdfjsAssetUrl('standard_fonts'),
-    wasmUrl: pdfjsAssetUrl('wasm'),
-    iccUrl: pdfjsAssetUrl('iccs'),
-  };
-}
-
-export function loadPdfProxy(docId: string, buffer: ArrayBuffer): Promise<PDFDocumentProxy> {
+export function loadPdfBuffer(docId: string, buffer: ArrayBuffer): Promise<LoadedDocInfo> {
   const existing = docCache.get(docId);
   if (existing) return existing;
-
-  // Always copy the buffer because pdf.js transfers/detaches ArrayBuffers to its worker
-  const copy = new Uint8Array(buffer.slice(0));
-  const promise = pdfjsLib.getDocument(pdfDocumentParams(copy)).promise;
+  // Slice so the caller's ArrayBuffer stays intact for OPFS persistence & export
+  const copy = buffer.slice(0);
+  const promise = callWorker<LoadedDocInfo>(
+    'loadDoc',
+    { docId, buffer: copy },
+    { priority: true, transfer: [copy] }
+  ).catch((err) => {
+    docCache.delete(docId);
+    throw err;
+  });
   docCache.set(docId, promise);
+  return promise;
+}
+
+export function loadPdfDocument(doc: DocRecord, srcId: string): Promise<LoadedDocInfo> {
+  const existing = docCache.get(srcId);
+  if (existing) return existing;
+
+  const isOpfs = Boolean(doc.opfsSources?.includes(srcId));
+  const memBuf = doc.sourceDocs[srcId];
+  if (!isOpfs && !memBuf) {
+    return Promise.reject(new Error(`Missing source PDF (${srcId})`));
+  }
+
+  let transfer: Transferable[] | undefined;
+  const payload: Record<string, unknown> = { docId: srcId };
+  if (isOpfs) {
+    // Zero-copy OPFS byte-range open inside worker via FPDF_LoadCustomDocument!
+    payload.opfsKey = srcId;
+  } else if (memBuf) {
+    const copy = memBuf.slice(0);
+    payload.buffer = copy;
+    transfer = [copy];
+  }
+
+  const promise = callWorker<LoadedDocInfo>('loadDoc', payload, { priority: true, transfer }).catch((err) => {
+    docCache.delete(srcId);
+    throw err;
+  });
+  docCache.set(srcId, promise);
   return promise;
 }
 
 export function clearPdfProxyCache(docId?: string): void {
   if (docId) {
-    const p = docCache.get(docId);
     docCache.delete(docId);
-    p?.then((d) => d.destroy()).catch(() => {});
-  } else {
-    for (const p of docCache.values()) {
-      p.then((d) => d.destroy()).catch(() => {});
+    if (sharedWorker) {
+      void callWorker('closeDoc', { docId }, { priority: false }).catch(() => {});
     }
+  } else {
     docCache.clear();
+    if (sharedWorker) {
+      void callWorker('closeDoc', {}, { priority: false }).catch(() => {});
+    }
   }
 }
 
 export async function getPageSize(
-  docId: string,
-  buffer: ArrayBuffer,
+  doc: DocRecord,
+  srcId: string,
   pageIndex: number,
   extraRotation: Rotation
 ): Promise<{ width: number; height: number; baseRotation: number }> {
-  const pdf = await loadPdfProxy(docId, buffer);
-  const page = await pdf.getPage(pageIndex + 1);
-  const totalRotation = (page.rotate + extraRotation) % 360;
-  const vp = page.getViewport({ scale: 1, rotation: totalRotation });
-  return { width: vp.width, height: vp.height, baseRotation: page.rotate };
+  await loadPdfDocument(doc, srcId);
+  return callWorker<{ width: number; height: number; baseRotation: number }>(
+    'getPageSize',
+    { docId: srcId, pageIndex, extraRotation },
+    { priority: true }
+  );
+}
+
+interface WorkerRenderResult {
+  bitmap?: ImageBitmap;
+  rgbaBuffer?: ArrayBuffer;
+  targetW: number;
+  targetH: number;
+  width: number;
+  height: number;
+  baseWidth: number;
+  baseHeight: number;
+}
+
+function paintResultToCanvas(canvas: HTMLCanvasElement, res: WorkerRenderResult, onAttach?: () => void): boolean {
+  canvas.width = res.targetW;
+  canvas.height = res.targetH;
+  onAttach?.();
+  const ctx = canvas.getContext('2d', { alpha: false });
+  if (!ctx) {
+    res.bitmap?.close();
+    return false;
+  }
+  if (res.bitmap) {
+    ctx.drawImage(res.bitmap, 0, 0);
+    res.bitmap.close();
+    return true;
+  }
+  if (res.rgbaBuffer) {
+    const imgData = new ImageData(new Uint8ClampedArray(res.rgbaBuffer), res.targetW, res.targetH);
+    ctx.putImageData(imgData, 0, 0);
+    return true;
+  }
+  return false;
 }
 
 export async function renderPageToCanvas(
   canvas: HTMLCanvasElement,
-  docId: string,
-  buffer: ArrayBuffer,
+  doc: DocRecord,
+  srcId: string,
   pageIndex: number,
   extraRotation: Rotation,
   cssScale: number,
-  options: { priority?: boolean; onAttach?: () => void } = {}
+  options: { priority?: boolean; onAttach?: () => void; renderAnnotations?: boolean } = {}
 ): Promise<{ width: number; height: number; baseWidth: number; baseHeight: number; completed: boolean }> {
   const token = (renderTokens.get(canvas) ?? 0) + 1;
   renderTokens.set(canvas, token);
-
-  const prevTask = activeRenders.get(canvas);
-  if (prevTask) {
-    try {
-      prevTask.cancel();
-    } catch {
-      // ignore cancellation error
-    }
-  }
+  const isCancelled = () => renderTokens.get(canvas) !== token;
 
   const isPriority = Boolean(options.priority);
   if (isPriority) activePriorityRenders++;
   try {
-    const pdf = await loadPdfProxy(docId, buffer);
-    if (renderTokens.get(canvas) !== token) return { width: 0, height: 0, baseWidth: 0, baseHeight: 0, completed: false };
-    const page = await pdf.getPage(pageIndex + 1);
-    if (renderTokens.get(canvas) !== token) return { width: 0, height: 0, baseWidth: 0, baseHeight: 0, completed: false };
+    await loadPdfDocument(doc, srcId);
+    if (isCancelled()) return { width: 0, height: 0, baseWidth: 0, baseHeight: 0, completed: false };
 
-    const totalRotation = (page.rotate + extraRotation) % 360;
-    const baseVp = page.getViewport({ scale: 1, rotation: totalRotation });
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const cssViewport = page.getViewport({ scale: cssScale, rotation: totalRotation });
     // Cap per-page backing-store megapixels so high zoom on iOS WebKit never hits GPU canvas memory limits
     const maxPixels = window.innerWidth <= 768 ? 4_000_000 : 8_000_000;
-    const rawW = cssViewport.width * dpr;
-    const rawH = cssViewport.height * dpr;
-    const pixelScale = rawW * rawH > maxPixels ? Math.sqrt(maxPixels / (rawW * rawH)) : 1;
-    const renderViewport = page.getViewport({ scale: cssScale * dpr * pixelScale, rotation: totalRotation });
 
-    const targetW = Math.max(1, Math.floor(renderViewport.width));
-    const targetH = Math.max(1, Math.floor(renderViewport.height));
+    const res = await callWorker<WorkerRenderResult | null>(
+      'renderPage',
+      {
+        docId: srcId,
+        pageIndex,
+        extraRotation,
+        cssScale,
+        dpr,
+        maxPixels,
+        renderAnnotations: Boolean(options.renderAnnotations),
+      },
+      { priority: isPriority, isCancelled }
+    );
 
-    // Size and attach canvas BEFORE rendering so WebKit's GPU process renders directly into the live layer
-    // (no extra bufferCanvas copy, no detached-canvas texture upload stall on iOS Safari)
-    canvas.width = targetW;
-    canvas.height = targetH;
-    options.onAttach?.();
-
-    const ctx = canvas.getContext('2d', { alpha: false });
-    if (!ctx) {
-      return { width: cssViewport.width, height: cssViewport.height, baseWidth: baseVp.width, baseHeight: baseVp.height, completed: false };
+    if (!res || isCancelled()) {
+      res?.bitmap?.close();
+      return {
+        width: 0,
+        height: 0,
+        baseWidth: res?.baseWidth ?? 0,
+        baseHeight: res?.baseHeight ?? 0,
+        completed: false,
+      };
     }
 
-    ctx.fillStyle = '#ffffff';
-    ctx.fillRect(0, 0, targetW, targetH);
-
-    const task = page.render({
-      canvas,
-      canvasContext: ctx,
-      viewport: renderViewport,
-      annotationMode: pdfjsLib.AnnotationMode.DISABLE,
-    });
-    activeRenders.set(canvas, task);
-
-    try {
-      await task.promise;
-    } catch (err: unknown) {
-      if (err && typeof err === 'object' && 'name' in err && err.name === 'RenderingCancelledException') {
-        return { width: 0, height: 0, baseWidth: baseVp.width, baseHeight: baseVp.height, completed: false };
-      }
-      throw err;
-    } finally {
-      if (activeRenders.get(canvas) === task) activeRenders.delete(canvas);
+    const painted = paintResultToCanvas(canvas, res, options.onAttach);
+    if (!painted || isCancelled()) {
+      return { width: res.width, height: res.height, baseWidth: res.baseWidth, baseHeight: res.baseHeight, completed: false };
     }
-
-    if (renderTokens.get(canvas) !== token) {
-      return { width: 0, height: 0, baseWidth: baseVp.width, baseHeight: baseVp.height, completed: false };
-    }
-
-    return { width: cssViewport.width, height: cssViewport.height, baseWidth: baseVp.width, baseHeight: baseVp.height, completed: true };
+    return { width: res.width, height: res.height, baseWidth: res.baseWidth, baseHeight: res.baseHeight, completed: true };
   } finally {
     if (isPriority) activePriorityRenders = Math.max(0, activePriorityRenders - 1);
   }
 }
 
+export async function renderBufferPageToCanvas(
+  buffer: ArrayBuffer,
+  pageIndex: number,
+  cssScale: number,
+  renderAnnotations = true
+): Promise<HTMLCanvasElement> {
+  const tmpId = `tmp_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+  await loadPdfBuffer(tmpId, buffer);
+  try {
+    const res = await callWorker<WorkerRenderResult>(
+      'renderPage',
+      {
+        docId: tmpId,
+        pageIndex,
+        extraRotation: 0,
+        cssScale,
+        dpr: 1,
+        maxPixels: 8_000_000,
+        renderAnnotations,
+      },
+      { priority: false }
+    );
+    const canvas = document.createElement('canvas');
+    paintResultToCanvas(canvas, res);
+    return canvas;
+  } finally {
+    clearPdfProxyCache(tmpId);
+  }
+}
+
+let measureCtx: CanvasRenderingContext2D | null = null;
+function getMeasureCtx(): CanvasRenderingContext2D | null {
+  if (typeof document === 'undefined') return null;
+  if (!measureCtx) {
+    measureCtx = document.createElement('canvas').getContext('2d');
+  }
+  return measureCtx;
+}
+
 export function renderTextLayer(
   container: HTMLElement,
-  docId: string,
-  buffer: ArrayBuffer,
+  doc: DocRecord,
+  srcId: string,
   pageIndex: number,
   extraRotation: Rotation
 ): { promise: Promise<void>; cancel: () => void } {
   let cancelled = false;
-  let activeLayer: pdfjsLib.TextLayer | null = null;
 
   const promise = (async () => {
-    const pdf = await loadPdfProxy(docId, buffer);
+    await loadPdfDocument(doc, srcId);
     if (cancelled) return;
-    const page = await pdf.getPage(pageIndex + 1);
-    if (cancelled) return;
+    const res = await callWorker<{ pageW: number; pageH: number; spans: TextLayerSpan[] } | null>(
+      'extractTextLayer',
+      { docId: srcId, pageIndex, extraRotation },
+      { priority: false, isCancelled: () => cancelled }
+    );
+    if (cancelled || !res) return;
 
-    const totalRotation = (page.rotate + extraRotation) % 360;
-    const viewport = page.getViewport({ scale: 1, rotation: totalRotation });
-    const textContent = await page.getTextContent();
-    if (cancelled) return;
+    const ctx = getMeasureCtx();
+    const frag = document.createDocumentFragment();
+    for (const sp of res.spans) {
+      const el = document.createElement('span');
+      el.textContent = sp.str;
+      const fontFamily = sp.isMono
+        ? 'ui-monospace, Menlo, Consolas, monospace'
+        : sp.isSerif
+          ? 'Georgia, "Times New Roman", serif'
+          : 'system-ui, -apple-system, Helvetica, Arial, sans-serif';
+      const fontWeight = sp.isBold ? '700' : '400';
+      const fontPx = Math.max(4, sp.fontSize);
 
-    // Enrich TextLayer styles with the PDF's actual loaded FontFace (e.g. embedded book serif fonts)
-    // so character-level selection highlights align pixel-for-pixel instead of drifting on generic system serif
-    if (textContent.styles) {
-      for (const [fontName, style] of Object.entries(textContent.styles)) {
-        if (!style) continue;
-        let sysLoaded = '';
-        if (page.commonObjs.has(fontName)) {
-          try {
-            const fo = page.commonObjs.get(fontName) as { systemFontInfo?: { loadedName?: string } } | null;
-            if (fo?.systemFontInfo?.loadedName) sysLoaded = fo.systemFontInfo.loadedName;
-          } catch {
-            // ignore
-          }
+      el.style.left = `${sp.x.toFixed(2)}px`;
+      el.style.top = `${sp.y.toFixed(2)}px`;
+      el.style.fontSize = `${fontPx.toFixed(2)}px`;
+      el.style.lineHeight = `${Math.max(fontPx, sp.h).toFixed(2)}px`;
+      el.style.fontFamily = fontFamily;
+      if (sp.isBold) el.style.fontWeight = fontWeight;
+
+      if (ctx && sp.w > 2) {
+        ctx.font = `${fontWeight} ${fontPx.toFixed(2)}px ${fontFamily}`;
+        const measured = ctx.measureText(sp.str).width;
+        if (measured > 1) {
+          const sx = Math.max(0.45, Math.min(2.2, sp.w / measured));
+          el.style.transform = `scaleX(${sx.toFixed(4)})`;
         }
-        const parts: string[] = [];
-        if (sysLoaded) parts.push(`"${sysLoaded}"`);
-        if (fontName) parts.push(`"${fontName}"`);
-        parts.push(style.fontFamily || 'sans-serif');
-        style.fontFamily = parts.join(', ');
       }
+      frag.appendChild(el);
     }
 
-    container.innerHTML = '';
-    container.style.setProperty('--total-scale-factor', '1');
-
-    const textLayer = new pdfjsLib.TextLayer({
-      textContentSource: textContent,
-      container,
-      viewport,
-    });
-    activeLayer = textLayer;
-    await textLayer.render();
+    if (cancelled) return;
+    container.replaceChildren(frag);
   })().catch((err: unknown) => {
     if (cancelled) return;
-    if (err && typeof err === 'object' && 'name' in err && err.name === 'AbortException') return;
     throw err;
   });
 
@@ -254,103 +388,78 @@ export function renderTextLayer(
     promise,
     cancel: () => {
       cancelled = true;
-      try {
-        activeLayer?.cancel();
-      } catch {
-        // ignore cancellation error
-      }
-      activeLayer = null;
     },
   };
 }
 
 export async function extractFormFields(
-  docId: string,
-  buffer: ArrayBuffer,
+  doc: DocRecord,
+  srcId: string,
   pageIndex: number,
   extraRotation: Rotation
 ): Promise<FormFieldInfo[]> {
-  const pdf = await loadPdfProxy(docId, buffer);
-  const page = await pdf.getPage(pageIndex + 1);
-  const totalRotation = (page.rotate + extraRotation) % 360;
-  const vp = page.getViewport({ scale: 1, rotation: totalRotation });
-  const annotations = await page.getAnnotations({ intent: 'display' });
-
-  const fields: FormFieldInfo[] = [];
-
-  for (const ann of annotations as Array<Record<string, unknown>>) {
-    if (ann.subtype !== 'Widget') continue;
-    const fieldType = ann.fieldType as string | undefined;
-    if (fieldType !== 'Tx' && fieldType !== 'Btn' && fieldType !== 'Ch') continue;
-    if (ann.pushButton) continue;
-
-    const rect = ann.rect as number[] | undefined;
-    if (!rect || rect.length !== 4) continue;
-
-    const [x1, y1, x2, y2] = vp.convertToViewportRectangle(rect);
-    const left = Math.min(x1, x2);
-    const top = Math.min(y1, y2);
-    const width = Math.abs(x2 - x1);
-    const height = Math.abs(y2 - y1);
-
-    if (width < 4 || height < 4) continue;
-
-    const name = String(ann.fieldName || ann.id || '');
-    if (!name) continue;
-
-    const checkBox = Boolean(ann.checkBox);
-    const radioButton = Boolean(ann.radioButton);
-    const exportValue = ann.exportValue ? String(ann.exportValue) : 'Yes';
-    const rawVal = ann.fieldValue;
-
-    let defaultValue: string | boolean = '';
-    if (checkBox) {
-      defaultValue = Boolean(rawVal && rawVal !== 'Off' && rawVal !== 'false');
-    } else if (radioButton) {
-      defaultValue = typeof rawVal === 'string' ? rawVal : '';
-    } else if (Array.isArray(rawVal)) {
-      defaultValue = rawVal[0] ? String(rawVal[0]) : '';
-    } else if (typeof rawVal === 'string') {
-      defaultValue = rawVal;
-    }
-
-    const options = Array.isArray(ann.options)
-      ? (ann.options as Array<{ exportValue?: string; displayValue?: string }>).map((o) => ({
-          exportValue: String(o.exportValue ?? o.displayValue ?? ''),
-          displayValue: String(o.displayValue ?? o.exportValue ?? ''),
-        }))
-      : undefined;
-
-    fields.push({
-      id: String(ann.id || `${name}_${fields.length}`),
-      name,
-      fieldType,
-      checkBox,
-      radioButton,
-      exportValue,
-      multiLine: Boolean(ann.multiLine),
-      options,
-      defaultValue,
-      x: left / vp.width,
-      y: top / vp.height,
-      w: width / vp.width,
-      h: height / vp.height,
-    });
-  }
-
-  return fields;
+  await loadPdfDocument(doc, srcId);
+  return callWorker<FormFieldInfo[]>(
+    'extractFormFields',
+    { docId: srcId, pageIndex, extraRotation },
+    { priority: false }
+  );
 }
 
 export async function extractDetectedFields(
-  docId: string,
-  buffer: ArrayBuffer,
+  doc: DocRecord,
+  srcId: string,
   pageIndex: number,
   extraRotation: Rotation,
   acroFields: FormFieldInfo[]
 ): Promise<DetectionResult> {
-  const pdf = await loadPdfProxy(docId, buffer);
-  const page = await pdf.getPage(pageIndex + 1);
-  return detectFillableFields(page, extraRotation, acroFields);
+  await loadPdfDocument(doc, srcId);
+  return callWorker<DetectionResult>(
+    'extractDetectedFields',
+    { docId: srcId, pageIndex, extraRotation, acroFields },
+    { priority: false }
+  );
+}
+
+export async function workerSearchBatch(
+  doc: DocRecord,
+  pages: SearchBatchPage[],
+  query: string,
+  maxMatches: number
+): Promise<{ matches: SearchBatchMatch[]; allCached: boolean }> {
+  // Ensure every referenced source document in this batch is loaded in the worker
+  const seenDocs = new Set<string>();
+  for (const p of pages) {
+    if (!seenDocs.has(p.docId)) {
+      seenDocs.add(p.docId);
+      await loadPdfDocument(doc, p.docId);
+    }
+  }
+  return callWorker<{ matches: SearchBatchMatch[]; allCached: boolean }>(
+    'searchBatch',
+    { pages, query, maxMatches },
+    { priority: false }
+  );
+}
+
+export async function workerResolveSearchRects(
+  doc: DocRecord,
+  srcId: string,
+  pageIndex: number,
+  extraRotation: Rotation,
+  ranges: Array<{ charStart: number; charEnd: number }>
+): Promise<SearchRect[][]> {
+  await loadPdfDocument(doc, srcId);
+  return callWorker<SearchRect[][]>(
+    'resolveSearchRects',
+    { docId: srcId, pageIndex, extraRotation, ranges },
+    { priority: true }
+  );
+}
+
+export function workerClearSearchCache(): void {
+  if (!sharedWorker) return;
+  void callWorker('clearSearchCache', {}, { priority: false }).catch(() => {});
 }
 
 export function snapshotCanvasThumbnail(source: HTMLCanvasElement): string {
@@ -369,34 +478,19 @@ export function snapshotCanvasThumbnail(source: HTMLCanvasElement): string {
 }
 
 export async function generateThumbnail(
-  docId: string,
-  buffer: ArrayBuffer,
+  doc: DocRecord,
+  srcId: string,
   pageIndex = 0,
   extraRotation: Rotation = 0
 ): Promise<string> {
-  const pdf = await loadPdfProxy(docId, buffer);
-  const page = await pdf.getPage(pageIndex + 1);
-  const totalRotation = (page.rotate + extraRotation) % 360;
-  const baseVp = page.getViewport({ scale: 1, rotation: totalRotation });
-  const targetWidth = 420;
-  const scale = targetWidth / baseVp.width;
-  const vp = page.getViewport({ scale, rotation: totalRotation });
-
+  const size = await getPageSize(doc, srcId, pageIndex, extraRotation);
+  const scale = 420 / Math.max(1, size.width);
   const canvas = document.createElement('canvas');
-  canvas.width = Math.max(1, Math.floor(vp.width));
-  canvas.height = Math.max(1, Math.floor(vp.height));
-  const ctx = canvas.getContext('2d', { alpha: false });
-  if (!ctx) return '';
-
-  ctx.fillStyle = '#ffffff';
-  ctx.fillRect(0, 0, canvas.width, canvas.height);
-
-  await page.render({
-    canvas,
-    canvasContext: ctx,
-    viewport: vp,
-    annotationMode: pdfjsLib.AnnotationMode.ENABLE,
-  }).promise;
+  const res = await renderPageToCanvas(canvas, doc, srcId, pageIndex, extraRotation, scale, {
+    priority: false,
+    renderAnnotations: true,
+  });
+  if (!res.completed || canvas.width < 10) return '';
   return canvas.toDataURL('image/jpeg', 0.82);
 }
 
@@ -410,34 +504,15 @@ export async function generateLiveThumbnail(doc: DocRecord): Promise<string> {
     doc.overlays.some((o) => o.pageId === firstPage.id);
 
   if (!hasFirstPageEdits) {
-    const buf = doc.sourceDocs[firstPage.docId];
-    if (!buf) return '';
-    return generateThumbnail(firstPage.docId, buf, firstPage.sourcePageIndex, firstPage.rotation);
+    return generateThumbnail(doc, firstPage.docId, firstPage.sourcePageIndex, firstPage.rotation);
   }
 
   // Export just the current first page (flattened) so the thumbnail matches real output 1:1
   const singlePageDoc: DocRecord = { ...doc, pages: [firstPage] };
   const { exportDocument } = await import('./exporter');
   const bytes = await exportDocument(singlePageDoc, { flatten: true });
-  const pdf = await pdfjsLib.getDocument(pdfDocumentParams(new Uint8Array(bytes))).promise;
-  try {
-    const page = await pdf.getPage(1);
-    const baseVp = page.getViewport({ scale: 1 });
-    const scale = 420 / baseVp.width;
-    const vp = page.getViewport({ scale });
-
-    const canvas = document.createElement('canvas');
-    canvas.width = Math.max(1, Math.floor(vp.width));
-    canvas.height = Math.max(1, Math.floor(vp.height));
-    const ctx = canvas.getContext('2d', { alpha: false });
-    if (!ctx) return '';
-
-    ctx.fillStyle = '#ffffff';
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-
-    await page.render({ canvas, canvasContext: ctx, viewport: vp }).promise;
-    return canvas.toDataURL('image/jpeg', 0.82);
-  } finally {
-    await pdf.destroy().catch(() => {});
-  }
+  const buf = new Uint8Array(bytes).buffer;
+  const canvas = await renderBufferPageToCanvas(buf, 0, 0.7, true);
+  if (canvas.width < 10) return '';
+  return snapshotCanvasThumbnail(canvas);
 }

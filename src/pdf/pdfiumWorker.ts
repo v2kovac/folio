@@ -1,0 +1,1246 @@
+import { init, type WrappedPdfiumModule } from '@embedpdf/pdfium';
+import type { FormFieldInfo, Rotation } from '../types';
+import { detectFillableFields, type Box, type DetectionResult, type HSegment, type TextRun } from './detector';
+
+interface SyncAccessHandleLike {
+  getSize(): number;
+  read(buffer: ArrayBufferView, options?: { at?: number }): number;
+  write(buffer: ArrayBufferView, options?: { at?: number }): number;
+  truncate(newSize: number): void;
+  flush(): void;
+  close(): void;
+}
+
+interface FileHandleWithSync extends FileSystemFileHandle {
+  createSyncAccessHandle?: () => Promise<SyncAccessHandleLike>;
+}
+
+interface LoadedDoc {
+  docPtr: number;
+  formInfo: number;
+  formHandle: number;
+  numPages: number;
+  memPtr: number;
+  faPtr: number;
+  getBlockPtr: number;
+  syncHandle: SyncAccessHandleLike | null;
+}
+
+export interface TextLayerSpan {
+  str: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  fontSize: number;
+  isSerif: boolean;
+  isMono: boolean;
+  isBold: boolean;
+}
+
+export interface SearchRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export interface SearchBatchPage {
+  docId: string;
+  sourcePageIndex: number;
+  pageId: string;
+  pageIndex: number;
+}
+
+export interface SearchBatchMatch {
+  pageId: string;
+  pageIndex: number;
+  matchIndexInPage: number;
+  charStart: number;
+  charEnd: number;
+}
+
+const OPFS_DIR_NAME = 'folio-pdfs';
+const utf16Decoder = new TextDecoder('utf-16le');
+
+let pdfiumMod: WrappedPdfiumModule | null = null;
+let initPromise: Promise<WrappedPdfiumModule> | null = null;
+const docs = new Map<string, LoadedDoc>();
+const pageTextCache = new Map<string, string>();
+
+// Reusable tiny scratch buffers in WASM heap (allocated once at init, 0 per-call malloc overhead on hot paths)
+let scratchI32A = 0;
+let scratchI32B = 0;
+let scratchF32A = 0;
+let scratchF32B = 0;
+let scratchF32Rect = 0; // 4 floats = 16 bytes
+let scratchF32Mat = 0; // 6 floats = 24 bytes
+let scratchF64Rect = 0; // 4 doubles = 32 bytes
+
+function heapU8(m: WrappedPdfiumModule): Uint8Array {
+  return (m.pdfium as unknown as { HEAPU8: Uint8Array }).HEAPU8;
+}
+
+function malloc(m: WrappedPdfiumModule, size: number): number {
+  return m.pdfium.wasmExports.malloc(size);
+}
+
+function free(m: WrappedPdfiumModule, ptr: number): void {
+  if (ptr) m.pdfium.wasmExports.free(ptr);
+}
+
+async function ensurePdfium(wasmUrl?: string): Promise<WrappedPdfiumModule> {
+  if (pdfiumMod) return pdfiumMod;
+  if (!initPromise) {
+    initPromise = (async () => {
+      const url = wasmUrl || new URL('./pdfium.wasm', self.location.href).href;
+      const resp = await fetch(url);
+      if (!resp.ok) throw new Error(`Failed to fetch PDFium WASM (${resp.status})`);
+      const wasmBinary = await resp.arrayBuffer();
+      const mod = await init({ wasmBinary });
+      mod.PDFiumExt_Init();
+      scratchI32A = malloc(mod, 4);
+      scratchI32B = malloc(mod, 4);
+      scratchF32A = malloc(mod, 4);
+      scratchF32B = malloc(mod, 4);
+      scratchF32Rect = malloc(mod, 16);
+      scratchF32Mat = malloc(mod, 24);
+      scratchF64Rect = malloc(mod, 32);
+      pdfiumMod = mod;
+      return mod;
+    })().catch((err) => {
+      initPromise = null;
+      throw err;
+    });
+  }
+  return initPromise;
+}
+
+async function getOpfsDir(): Promise<FileSystemDirectoryHandle | null> {
+  if (typeof navigator === 'undefined' || !navigator.storage?.getDirectory) return null;
+  try {
+    const root = await navigator.storage.getDirectory();
+    return await root.getDirectoryHandle(OPFS_DIR_NAME, { create: true });
+  } catch {
+    return null;
+  }
+}
+
+async function writeOpfsFile(srcId: string, buffer: ArrayBuffer): Promise<boolean> {
+  const dir = await getOpfsDir();
+  if (!dir) return false;
+  let handle: SyncAccessHandleLike | null = null;
+  try {
+    const fh = (await dir.getFileHandle(`${srcId}.pdf`, { create: true })) as FileHandleWithSync;
+    if (typeof fh.createSyncAccessHandle === 'function') {
+      handle = await fh.createSyncAccessHandle();
+      handle.truncate(0);
+      handle.write(new Uint8Array(buffer), { at: 0 });
+      handle.flush();
+      handle.close();
+      handle = null;
+      return true;
+    }
+    return false;
+  } catch {
+    if (handle) {
+      try {
+        handle.close();
+      } catch {
+        // ignore
+      }
+    }
+    return false;
+  }
+}
+
+function readUtf16(m: WrappedPdfiumModule, fn: (ptr: number, len: number) => number): string {
+  const len = fn(0, 0);
+  if (len <= 2) return '';
+  const ptr = malloc(m, len);
+  try {
+    fn(ptr, len);
+    return utf16Decoder.decode(heapU8(m).subarray(ptr, ptr + len - 2));
+  } finally {
+    free(m, ptr);
+  }
+}
+
+function mulMat(a: number[], b: number[]): number[] {
+  return [
+    a[0] * b[0] + a[2] * b[1],
+    a[1] * b[0] + a[3] * b[1],
+    a[0] * b[2] + a[2] * b[3],
+    a[1] * b[2] + a[3] * b[3],
+    a[0] * b[4] + a[2] * b[5] + a[4],
+    a[1] * b[4] + a[3] * b[5] + a[5],
+  ];
+}
+
+function applyMat(m: number[], x: number, y: number): [number, number] {
+  return [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]];
+}
+
+const SUBPX_SCALE = 100;
+
+function pagePointToVisual(
+  m: WrappedPdfiumModule,
+  page: number,
+  pageW: number,
+  pageH: number,
+  fpdfRot: number,
+  px: number,
+  py: number
+): [number, number] {
+  const devW = Math.max(1, Math.round(pageW * SUBPX_SCALE));
+  const devH = Math.max(1, Math.round(pageH * SUBPX_SCALE));
+  m.FPDF_PageToDevice(page, 0, 0, devW, devH, fpdfRot, px, py, scratchI32A, scratchI32B);
+  const dv = new DataView(heapU8(m).buffer);
+  return [dv.getInt32(scratchI32A, true) / SUBPX_SCALE, dv.getInt32(scratchI32B, true) / SUBPX_SCALE];
+}
+
+function pageRectToVisualBox(
+  m: WrappedPdfiumModule,
+  page: number,
+  pageW: number,
+  pageH: number,
+  fpdfRot: number,
+  left: number,
+  top: number,
+  right: number,
+  bottom: number
+): Box {
+  const [x1, y1] = pagePointToVisual(m, page, pageW, pageH, fpdfRot, left, top);
+  const [x2, y2] = pagePointToVisual(m, page, pageW, pageH, fpdfRot, right, bottom);
+  const minX = Math.min(x1, x2);
+  const minY = Math.min(y1, y2);
+  const maxX = Math.max(x1, x2);
+  const maxY = Math.max(y1, y2);
+  return { x: minX, y: minY, w: maxX - minX, h: maxY - minY };
+}
+
+function getVisualPageSize(
+  m: WrappedPdfiumModule,
+  page: number,
+  extraRotation: Rotation
+): { pageW: number; pageH: number; fpdfRot: number } {
+  const natW = m.FPDF_GetPageWidthF(page) || 612;
+  const natH = m.FPDF_GetPageHeightF(page) || 792;
+  const swap = extraRotation === 90 || extraRotation === 270;
+  return {
+    pageW: swap ? natH : natW,
+    pageH: swap ? natW : natH,
+    fpdfRot: (extraRotation / 90) & 3,
+  };
+}
+
+async function handleLoadDoc(
+  m: WrappedPdfiumModule,
+  docId: string,
+  opfsKey?: string,
+  buffer?: ArrayBuffer
+): Promise<{ numPages: number }> {
+  const existing = docs.get(docId);
+  if (existing) return { numPages: existing.numPages };
+
+  let docPtr = 0;
+  let memPtr = 0;
+  let faPtr = 0;
+  let getBlockPtr = 0;
+  let syncHandle: SyncAccessHandleLike | null = null;
+
+  // Path A: Zero-copy random-access OPFS read via FPDF_LoadCustomDocument (0 MB copied into WASM RAM!)
+  if (opfsKey) {
+    try {
+      const dir = await getOpfsDir();
+      if (dir) {
+        const fh = (await dir.getFileHandle(`${opfsKey}.pdf`)) as FileHandleWithSync;
+        if (typeof fh.createSyncAccessHandle === 'function') {
+          syncHandle = await fh.createSyncAccessHandle();
+          const fileLen = syncHandle.getSize();
+          if (fileLen > 0) {
+            const handle = syncHandle;
+            getBlockPtr = m.pdfium.addFunction((_param: number, pos: number, pBuf: number, size: number) => {
+              try {
+                const dst = heapU8(m).subarray(pBuf, pBuf + size);
+                const read = handle.read(dst, { at: pos });
+                return read > 0 ? 1 : 0;
+              } catch {
+                return 0;
+              }
+            }, 'iiiii');
+            faPtr = malloc(m, 12);
+            const dv = new DataView(heapU8(m).buffer);
+            dv.setUint32(faPtr, fileLen, true);
+            dv.setUint32(faPtr + 4, getBlockPtr, true);
+            dv.setUint32(faPtr + 8, 0, true);
+            docPtr = m.FPDF_LoadCustomDocument(faPtr, '');
+          }
+          if (!docPtr) {
+            syncHandle.close();
+            syncHandle = null;
+            if (faPtr) {
+              free(m, faPtr);
+              faPtr = 0;
+            }
+            if (getBlockPtr) {
+              m.pdfium.removeFunction(getBlockPtr);
+              getBlockPtr = 0;
+            }
+          }
+        }
+        // Fallback inside worker if SyncAccessHandle wasn't available (rare)
+        if (!docPtr && !buffer) {
+          const file = await fh.getFile();
+          buffer = await file.arrayBuffer();
+        }
+      }
+    } catch {
+      if (syncHandle) {
+        try {
+          syncHandle.close();
+        } catch {
+          // ignore
+        }
+        syncHandle = null;
+      }
+    }
+  }
+
+  // Path B: In-memory buffer load (unsaved upload / Sample / legacy IndexedDB doc)
+  if (!docPtr && buffer) {
+    const bytes = new Uint8Array(buffer);
+    memPtr = malloc(m, bytes.byteLength);
+    heapU8(m).set(bytes, memPtr);
+    docPtr = m.FPDF_LoadMemDocument(memPtr, bytes.byteLength, '');
+    if (!docPtr) {
+      free(m, memPtr);
+      memPtr = 0;
+    }
+  }
+
+  if (!docPtr) {
+    throw new Error(`Could not load PDF document (${docId})`);
+  }
+
+  const formInfo = m.PDFiumExt_OpenFormFillInfo();
+  const formHandle = m.PDFiumExt_InitFormFillEnvironment(docPtr, formInfo);
+  const numPages = m.FPDF_GetPageCount(docPtr);
+
+  docs.set(docId, {
+    docPtr,
+    formInfo,
+    formHandle,
+    numPages,
+    memPtr,
+    faPtr,
+    getBlockPtr,
+    syncHandle,
+  });
+
+  return { numPages };
+}
+
+function closeOneDoc(m: WrappedPdfiumModule, docId: string): void {
+  const entry = docs.get(docId);
+  if (!entry) return;
+  docs.delete(docId);
+  try {
+    if (entry.formHandle) m.PDFiumExt_ExitFormFillEnvironment(entry.formHandle);
+    if (entry.formInfo) m.PDFiumExt_CloseFormFillInfo(entry.formInfo);
+    m.FPDF_CloseDocument(entry.docPtr);
+  } catch {
+    // ignore cleanup errors
+  }
+  if (entry.syncHandle) {
+    try {
+      entry.syncHandle.close();
+    } catch {
+      // ignore
+    }
+  }
+  if (entry.memPtr) free(m, entry.memPtr);
+  if (entry.faPtr) free(m, entry.faPtr);
+  if (entry.getBlockPtr) {
+    try {
+      m.pdfium.removeFunction(entry.getBlockPtr);
+    } catch {
+      // ignore
+    }
+  }
+  const prefix = `${docId}:`;
+  for (const key of Array.from(pageTextCache.keys())) {
+    if (key.startsWith(prefix)) pageTextCache.delete(key);
+  }
+}
+
+function handleGetPageSize(
+  m: WrappedPdfiumModule,
+  docId: string,
+  pageIndex: number,
+  extraRotation: Rotation
+): { width: number; height: number; baseRotation: number } {
+  const entry = docs.get(docId);
+  if (!entry) throw new Error(`Document not loaded: ${docId}`);
+  const ok = m.FPDF_GetPageSizeByIndexF(entry.docPtr, pageIndex, scratchF32Rect);
+  const dv = new DataView(heapU8(m).buffer);
+  const natW = ok ? dv.getFloat32(scratchF32Rect, true) : 612;
+  const natH = ok ? dv.getFloat32(scratchF32Rect + 4, true) : 792;
+  const baseRotQuarter = m.EPDF_GetPageRotationByIndex(entry.docPtr, pageIndex);
+  const baseRotation = (((baseRotQuarter || 0) % 4) + 4) % 4 * 90;
+  const swap = extraRotation === 90 || extraRotation === 270;
+  return {
+    width: swap ? natH : natW,
+    height: swap ? natW : natH,
+    baseRotation,
+  };
+}
+
+async function handleRenderPage(
+  m: WrappedPdfiumModule,
+  docId: string,
+  pageIndex: number,
+  extraRotation: Rotation,
+  cssScale: number,
+  dpr: number,
+  maxPixels: number,
+  renderAnnotations: boolean
+): Promise<{
+  bitmap?: ImageBitmap;
+  rgbaBuffer?: ArrayBuffer;
+  targetW: number;
+  targetH: number;
+  width: number;
+  height: number;
+  baseWidth: number;
+  baseHeight: number;
+}> {
+  const entry = docs.get(docId);
+  if (!entry) throw new Error(`Document not loaded: ${docId}`);
+
+  const page = m.FPDF_LoadPage(entry.docPtr, pageIndex);
+  if (!page) throw new Error(`Failed to load page ${pageIndex}`);
+
+  let bitmap = 0;
+  try {
+    const { pageW: baseWidth, pageH: baseHeight, fpdfRot } = getVisualPageSize(m, page, extraRotation);
+    const width = baseWidth * cssScale;
+    const height = baseHeight * cssScale;
+    const rawW = width * dpr;
+    const rawH = height * dpr;
+    const pixelScale = rawW * rawH > maxPixels ? Math.sqrt(maxPixels / (rawW * rawH)) : 1;
+    const targetW = Math.max(1, Math.floor(rawW * pixelScale));
+    const targetH = Math.max(1, Math.floor(rawH * pixelScale));
+
+    bitmap = m.FPDFBitmap_CreateEx(targetW, targetH, 4, 0, 0);
+    if (!bitmap) throw new Error('FPDFBitmap_CreateEx failed');
+    m.FPDFBitmap_FillRect(bitmap, 0, 0, targetW, targetH, 0xffffffff);
+
+    // 0x10 = FPDF_REVERSE_BYTE_ORDER (outputs RGBA instead of BGRA); 0x01 = FPDF_ANNOT
+    const flags = 0x10 | (renderAnnotations ? 0x01 : 0);
+    m.FPDF_RenderPageBitmap(bitmap, page, 0, 0, targetW, targetH, fpdfRot, flags);
+
+    const bufPtr = m.FPDFBitmap_GetBuffer(bitmap);
+    const stride = m.FPDFBitmap_GetStride(bitmap);
+    const rowBytes = targetW * 4;
+    const rgba = new Uint8ClampedArray(rowBytes * targetH);
+    const heap = heapU8(m);
+    if (stride === rowBytes) {
+      rgba.set(heap.subarray(bufPtr, bufPtr + rowBytes * targetH));
+    } else {
+      for (let y = 0; y < targetH; y++) {
+        const srcOff = bufPtr + y * stride;
+        rgba.set(heap.subarray(srcOff, srcOff + rowBytes), y * rowBytes);
+      }
+    }
+
+    // Destroy C++ bitmap and page BEFORE async ImageBitmap creation so WASM heap stays tiny
+    m.FPDFBitmap_Destroy(bitmap);
+    bitmap = 0;
+    m.FPDF_ClosePage(page);
+
+    if (typeof createImageBitmap === 'function' && typeof ImageData === 'function') {
+      const imageBitmap = await createImageBitmap(new ImageData(rgba, targetW, targetH));
+      return { bitmap: imageBitmap, targetW, targetH, width, height, baseWidth, baseHeight };
+    }
+    return { rgbaBuffer: rgba.buffer, targetW, targetH, width, height, baseWidth, baseHeight };
+  } catch (err) {
+    if (bitmap) m.FPDFBitmap_Destroy(bitmap);
+    m.FPDF_ClosePage(page);
+    throw err;
+  }
+}
+
+function handleExtractFormFields(
+  m: WrappedPdfiumModule,
+  docId: string,
+  pageIndex: number,
+  extraRotation: Rotation
+): FormFieldInfo[] {
+  const entry = docs.get(docId);
+  if (!entry) return [];
+
+  const page = m.FPDF_LoadPage(entry.docPtr, pageIndex);
+  if (!page) return [];
+
+  try {
+    const { pageW, pageH, fpdfRot } = getVisualPageSize(m, page, extraRotation);
+    const count = m.FPDFPage_GetAnnotCount(page);
+    const fields: FormFieldInfo[] = [];
+
+    for (let i = 0; i < count; i++) {
+      const annot = m.FPDFPage_GetAnnot(page, i);
+      if (!annot) continue;
+      try {
+        // 20 = FPDF_ANNOT_WIDGET
+        if (m.FPDFAnnot_GetSubtype(annot) !== 20) continue;
+
+        const ft = m.FPDFAnnot_GetFormFieldType(entry.formHandle, annot);
+        // 1=PushButton, 2=CheckBox, 3=RadioButton, 4=ComboBox, 5=ListBox, 6=TextField
+        if (ft !== 2 && ft !== 3 && ft !== 4 && ft !== 5 && ft !== 6) continue;
+
+        if (!m.FPDFAnnot_GetRect(annot, scratchF32Rect)) continue;
+        const dv = new DataView(heapU8(m).buffer);
+        const left = dv.getFloat32(scratchF32Rect, true);
+        const top = dv.getFloat32(scratchF32Rect + 4, true);
+        const right = dv.getFloat32(scratchF32Rect + 8, true);
+        const bottom = dv.getFloat32(scratchF32Rect + 12, true);
+
+        const box = pageRectToVisualBox(m, page, pageW, pageH, fpdfRot, left, top, right, bottom);
+        if (box.w < 4 || box.h < 4) continue;
+
+        const name = readUtf16(m, (p, l) => m.FPDFAnnot_GetFormFieldName(entry.formHandle, annot, p, l));
+        if (!name) continue;
+
+        const flags = m.FPDFAnnot_GetFormFieldFlags(entry.formHandle, annot);
+        const val = readUtf16(m, (p, l) => m.FPDFAnnot_GetFormFieldValue(entry.formHandle, annot, p, l));
+        const expVal = readUtf16(m, (p, l) => m.FPDFAnnot_GetFormFieldExportValue(entry.formHandle, annot, p, l));
+        const isChecked = m.FPDFAnnot_IsChecked(entry.formHandle, annot);
+
+        const checkBox = ft === 2;
+        const radioButton = ft === 3;
+        const fieldType: 'Tx' | 'Btn' | 'Ch' = ft === 6 ? 'Tx' : checkBox || radioButton ? 'Btn' : 'Ch';
+        const exportValue = expVal || 'Yes';
+
+        let defaultValue: string | boolean = '';
+        let options: Array<{ exportValue: string; displayValue: string }> | undefined;
+
+        if (checkBox) {
+          defaultValue = isChecked || Boolean(val && val !== 'Off' && val !== 'false');
+        } else if (radioButton) {
+          defaultValue = isChecked ? exportValue : val && val !== 'Off' ? val : '';
+        } else if (fieldType === 'Ch') {
+          const optCount = m.FPDFAnnot_GetOptionCount(entry.formHandle, annot);
+          options = [];
+          let selectedOpt = '';
+          for (let o = 0; o < optCount; o++) {
+            const label = readUtf16(m, (p, l) => m.FPDFAnnot_GetOptionLabel(entry.formHandle, annot, o, p, l));
+            options.push({ exportValue: label, displayValue: label });
+            if (!selectedOpt && m.FPDFAnnot_IsOptionSelected(entry.formHandle, annot, o)) {
+              selectedOpt = label;
+            }
+          }
+          defaultValue = val || selectedOpt;
+        } else {
+          defaultValue = val;
+        }
+
+        fields.push({
+          id: `${name}_${i}`,
+          name,
+          fieldType,
+          checkBox,
+          radioButton,
+          exportValue,
+          multiLine: ft === 6 && Boolean(flags & 4096),
+          options,
+          defaultValue,
+          x: box.x / pageW,
+          y: box.y / pageH,
+          w: box.w / pageW,
+          h: box.h / pageH,
+        });
+      } finally {
+        m.FPDFPage_CloseAnnot(annot);
+      }
+    }
+
+    return fields;
+  } finally {
+    m.FPDF_ClosePage(page);
+  }
+}
+
+function extractVisualTextSpans(
+  m: WrappedPdfiumModule,
+  page: number,
+  pageW: number,
+  pageH: number,
+  fpdfRot: number,
+  includeFontStyle: boolean
+): TextLayerSpan[] {
+  const tp = m.FPDFText_LoadPage(page);
+  if (!tp) return [];
+
+  try {
+    const count = m.FPDFText_CountChars(tp);
+    if (count <= 0) return [];
+
+    const spans: TextLayerSpan[] = [];
+    const fontNameBuf = includeFontStyle ? malloc(m, 96) : 0;
+
+    let curStr = '';
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    let lastRight = 0;
+    let lastMidY = 0;
+    let curFontSize = 11;
+    let curSerif = false;
+    let curMono = false;
+    let curBold = false;
+    let hasVisible = false;
+
+    const flush = () => {
+      if (hasVisible && curStr.trim()) {
+        const w = Math.max(2, maxX - minX);
+        const h = Math.max(curFontSize * 0.85, maxY - minY);
+        spans.push({
+          str: curStr,
+          x: minX,
+          y: minY,
+          w,
+          h,
+          fontSize: curFontSize,
+          isSerif: curSerif,
+          isMono: curMono,
+          isBold: curBold,
+        });
+      }
+      curStr = '';
+      minX = Infinity;
+      minY = Infinity;
+      maxX = -Infinity;
+      maxY = -Infinity;
+      hasVisible = false;
+    };
+
+    try {
+      for (let i = 0; i < count; i++) {
+        const code = m.FPDFText_GetUnicode(tp, i);
+        if (code === 0) continue;
+        if (code === 10 || code === 13) {
+          flush();
+          continue;
+        }
+        const ch = String.fromCharCode(code);
+        const isSpace = code === 32 || code === 160 || code === 9;
+
+        const fs = Math.max(4, m.FPDFText_GetFontSize(tp, i) || curFontSize);
+
+        // Read character bounding box (prefer loose box for spaces/clean line height, fallback to tight char box)
+        let gotBox = false;
+        let left = 0;
+        let right = 0;
+        let bottom = 0;
+        let top = 0;
+        if (m.FPDFText_GetLooseCharBox(tp, i, scratchF32Rect)) {
+          const dv = new DataView(heapU8(m).buffer);
+          left = dv.getFloat32(scratchF32Rect, true);
+          top = dv.getFloat32(scratchF32Rect + 4, true);
+          right = dv.getFloat32(scratchF32Rect + 8, true);
+          bottom = dv.getFloat32(scratchF32Rect + 12, true);
+          if (Math.abs(right - left) > 0.01 || Math.abs(top - bottom) > 0.01) {
+            gotBox = true;
+          }
+        }
+        if (!gotBox && m.FPDFText_GetCharBox(tp, i, scratchF64Rect, scratchF64Rect + 8, scratchF64Rect + 16, scratchF64Rect + 24)) {
+          const dv = new DataView(heapU8(m).buffer);
+          left = dv.getFloat64(scratchF64Rect, true);
+          right = dv.getFloat64(scratchF64Rect + 8, true);
+          bottom = dv.getFloat64(scratchF64Rect + 16, true);
+          top = dv.getFloat64(scratchF64Rect + 24, true);
+          gotBox = true;
+        }
+
+        if (!gotBox) {
+          if (isSpace && hasVisible && !curStr.endsWith(' ')) {
+            curStr += ' ';
+            lastRight += curFontSize * 0.28;
+          }
+          continue;
+        }
+
+        const box = pageRectToVisualBox(m, page, pageW, pageH, fpdfRot, left, top, right, bottom);
+        const midY = box.y + box.h * 0.5;
+
+        if (isSpace) {
+          if (hasVisible) {
+            const gap = box.x - lastRight;
+            if (Math.abs(midY - lastMidY) > Math.max(curFontSize, fs) * 0.6 || gap > curFontSize * 1.1) {
+              flush();
+            } else {
+              if (!curStr.endsWith(' ')) curStr += ' ';
+              if (box.w > 0.5) {
+                maxX = Math.max(maxX, box.x + box.w);
+                lastRight = Math.max(lastRight, box.x + box.w);
+              }
+            }
+          }
+          continue;
+        }
+
+        if (hasVisible) {
+          const dy = Math.abs(midY - lastMidY);
+          const dx = box.x - lastRight;
+          const sizeDiff = Math.abs(fs - curFontSize) / Math.max(6, curFontSize);
+          // Break span on new line, column/tab jump, backwards jump, or significant font size change
+          if (dy > Math.max(curFontSize, fs) * 0.55 || dx > Math.max(curFontSize, fs) * 0.9 || dx < -curFontSize * 0.6 || sizeDiff > 0.22) {
+            flush();
+          } else if (dx > curFontSize * 0.16 && !curStr.endsWith(' ')) {
+            curStr += ' ';
+          }
+        }
+
+        if (!hasVisible) {
+          curFontSize = fs;
+          if (includeFontStyle && fontNameBuf) {
+            const flagsPtr = scratchI32A;
+            const n = m.FPDFText_GetFontInfo(tp, i, fontNameBuf, 96, flagsPtr);
+            const flags = new DataView(heapU8(m).buffer).getInt32(flagsPtr, true);
+            const rawFont =
+              n > 1
+                ? new TextDecoder('utf-8').decode(heapU8(m).subarray(fontNameBuf, fontNameBuf + Math.min(n - 1, 95))).toLowerCase()
+                : '';
+            curMono = Boolean(flags & 1) || /mono|courier|consolas|menlo|code/.test(rawFont);
+            curSerif = !curMono && (Boolean(flags & 2) || /serif|times|georgia|garamond|cambria|palatino|baskerville|minion|caslon|roman|book|century/.test(rawFont));
+            curBold = m.FPDFText_GetFontWeight(tp, i) >= 600 || /bold|black|heavy/.test(rawFont);
+          }
+          minX = box.x;
+          minY = box.y;
+          maxX = box.x + box.w;
+          maxY = box.y + box.h;
+          hasVisible = true;
+        } else {
+          if (box.x < minX) minX = box.x;
+          if (box.y < minY) minY = box.y;
+          if (box.x + box.w > maxX) maxX = box.x + box.w;
+          if (box.y + box.h > maxY) maxY = box.y + box.h;
+        }
+        curStr += ch;
+        lastRight = box.x + box.w;
+        lastMidY = midY;
+      }
+      flush();
+    } finally {
+      if (fontNameBuf) free(m, fontNameBuf);
+    }
+
+    return spans;
+  } finally {
+    m.FPDFText_ClosePage(tp);
+  }
+}
+
+function handleExtractTextLayer(
+  m: WrappedPdfiumModule,
+  docId: string,
+  pageIndex: number,
+  extraRotation: Rotation
+): { pageW: number; pageH: number; spans: TextLayerSpan[] } {
+  const entry = docs.get(docId);
+  if (!entry) return { pageW: 612, pageH: 792, spans: [] };
+
+  const page = m.FPDF_LoadPage(entry.docPtr, pageIndex);
+  if (!page) return { pageW: 612, pageH: 792, spans: [] };
+  try {
+    const { pageW, pageH, fpdfRot } = getVisualPageSize(m, page, extraRotation);
+    const spans = extractVisualTextSpans(m, page, pageW, pageH, fpdfRot, true);
+    return { pageW, pageH, spans };
+  } finally {
+    m.FPDF_ClosePage(page);
+  }
+}
+
+function handleExtractDetectedFields(
+  m: WrappedPdfiumModule,
+  docId: string,
+  pageIndex: number,
+  extraRotation: Rotation,
+  acroFields: FormFieldInfo[]
+): DetectionResult {
+  const entry = docs.get(docId);
+  if (!entry) return { fields: [], isFormLike: acroFields.length >= 2 };
+
+  const page = m.FPDF_LoadPage(entry.docPtr, pageIndex);
+  if (!page) return { fields: [], isFormLike: acroFields.length >= 2 };
+
+  try {
+    const { pageW, pageH, fpdfRot } = getVisualPageSize(m, page, extraRotation);
+    const spans = extractVisualTextSpans(m, page, pageW, pageH, fpdfRot, false);
+    const runs: TextRun[] = spans.map((s) => ({
+      str: s.str,
+      x: s.x,
+      y: s.y,
+      w: s.w,
+      h: s.h,
+      fontSize: s.fontSize,
+    }));
+
+    const segments: HSegment[] = [];
+    const rects: Box[] = [];
+    const imageBoxes: Box[] = [];
+
+    const flushSubpath = (pts: Array<[number, number]>, closed: boolean) => {
+      if (pts.length < 2) return;
+      if (pts.length === 2) {
+        const [ax, ay] = pts[0];
+        const [bx, by] = pts[1];
+        if (Math.abs(ay - by) <= 2.4 && Math.abs(bx - ax) >= 44) {
+          segments.push({ x1: Math.min(ax, bx), x2: Math.max(ax, bx), y: (ay + by) / 2 });
+        }
+      } else if (closed && pts.length >= 4 && pts.length <= 5) {
+        let minX = Infinity;
+        let minY = Infinity;
+        let maxX = -Infinity;
+        let maxY = -Infinity;
+        for (const [px, py] of pts) {
+          if (px < minX) minX = px;
+          if (py < minY) minY = py;
+          if (px > maxX) maxX = px;
+          if (py > maxY) maxY = py;
+        }
+        const w = maxX - minX;
+        const h = maxY - minY;
+        if (h <= 2.8 && w >= 44) {
+          segments.push({ x1: minX, x2: maxX, y: (minY + maxY) / 2 });
+        } else if (w >= 9 && h >= 9) {
+          rects.push({ x: minX, y: minY, w, h });
+        }
+      } else {
+        for (let k = 1; k < pts.length; k++) {
+          const [ax, ay] = pts[k - 1];
+          const [bx, by] = pts[k];
+          if (Math.abs(ay - by) <= 2.4 && Math.abs(bx - ax) >= 44) {
+            segments.push({ x1: Math.min(ax, bx), x2: Math.max(ax, bx), y: (ay + by) / 2 });
+          }
+        }
+      }
+    };
+
+    const readObjMatrix = (obj: number): number[] => {
+      if (!m.FPDFPageObj_GetMatrix(obj, scratchF32Mat)) return [1, 0, 0, 1, 0, 0];
+      const dv = new DataView(heapU8(m).buffer);
+      return [
+        dv.getFloat32(scratchF32Mat, true),
+        dv.getFloat32(scratchF32Mat + 4, true),
+        dv.getFloat32(scratchF32Mat + 8, true),
+        dv.getFloat32(scratchF32Mat + 12, true),
+        dv.getFloat32(scratchF32Mat + 16, true),
+        dv.getFloat32(scratchF32Mat + 20, true),
+      ];
+    };
+
+    const walkObject = (obj: number, parentMat: number[], depth: number) => {
+      if (!obj || depth > 6) return;
+      const objType = m.FPDFPageObj_GetType(obj);
+
+      if (objType === 3) {
+        // FPDF_PAGEOBJ_IMAGE
+        if (
+          m.FPDFPageObj_GetBounds(
+            obj,
+            scratchF32Rect,
+            scratchF32Rect + 4,
+            scratchF32Rect + 8,
+            scratchF32Rect + 12
+          )
+        ) {
+          const dv = new DataView(heapU8(m).buffer);
+          const l = dv.getFloat32(scratchF32Rect, true);
+          const b = dv.getFloat32(scratchF32Rect + 4, true);
+          const r = dv.getFloat32(scratchF32Rect + 8, true);
+          const t = dv.getFloat32(scratchF32Rect + 12, true);
+          const [p1x, p1y] = applyMat(parentMat, l, t);
+          const [p2x, p2y] = applyMat(parentMat, r, b);
+          const box = pageRectToVisualBox(m, page, pageW, pageH, fpdfRot, p1x, p1y, p2x, p2y);
+          if (box.w >= 8 && box.h >= 8 && !(box.w > pageW * 0.82 && box.h > pageH * 0.82)) {
+            imageBoxes.push(box);
+          }
+        }
+        return;
+      }
+
+      if (objType === 5) {
+        // FPDF_PAGEOBJ_FORM (XObject)
+        const formMat = mulMat(parentMat, readObjMatrix(obj));
+        const subCount = m.FPDFFormObj_CountObjects(obj);
+        for (let j = 0; j < subCount; j++) {
+          walkObject(m.FPDFFormObj_GetObject(obj, j), formMat, depth + 1);
+        }
+        return;
+      }
+
+      if (objType !== 2) return; // FPDF_PAGEOBJ_PATH
+
+      // Skip unpainted paths (e.g. clip paths)
+      if (m.FPDFPath_GetDrawMode(obj, scratchI32A, scratchI32B)) {
+        const dv = new DataView(heapU8(m).buffer);
+        const fillMode = dv.getInt32(scratchI32A, true);
+        const stroke = dv.getInt32(scratchI32B, true);
+        if (fillMode === 0 && stroke === 0) return;
+      }
+
+      const segCount = m.FPDFPath_CountSegments(obj);
+      if (segCount < 2 || segCount > 4000) return;
+
+      const mat = mulMat(parentMat, readObjMatrix(obj));
+      let subpathPts: Array<[number, number]> = [];
+      let subStartX = 0;
+      let subStartY = 0;
+
+      for (let s = 0; s < segCount; s++) {
+        const seg = m.FPDFPath_GetPathSegment(obj, s);
+        if (!seg) continue;
+        const st = m.FPDFPathSegment_GetType(seg); // 0=LineTo, 1=BezierTo, 2=MoveTo
+        const isClose = m.FPDFPathSegment_GetClose(seg);
+        if (!m.FPDFPathSegment_GetPoint(seg, scratchF32A, scratchF32B)) continue;
+        const dv = new DataView(heapU8(m).buffer);
+        const rawX = dv.getFloat32(scratchF32A, true);
+        const rawY = dv.getFloat32(scratchF32B, true);
+        const [px, py] = applyMat(mat, rawX, rawY);
+        const [vx, vy] = pagePointToVisual(m, page, pageW, pageH, fpdfRot, px, py);
+
+        if (st === 2) {
+          flushSubpath(subpathPts, false);
+          subpathPts = [[vx, vy]];
+          subStartX = vx;
+          subStartY = vy;
+        } else {
+          const prev = subpathPts[subpathPts.length - 1];
+          if (!prev || Math.hypot(vx - prev[0], vy - prev[1]) > 0.5) {
+            subpathPts.push([vx, vy]);
+          }
+          if (isClose) {
+            if (subpathPts.length >= 2) {
+              const last = subpathPts[subpathPts.length - 1];
+              if (Math.hypot(last[0] - subStartX, last[1] - subStartY) < 1) {
+                subpathPts.pop();
+              }
+            }
+            flushSubpath(subpathPts, true);
+            subpathPts = [];
+          }
+        }
+      }
+      flushSubpath(subpathPts, false);
+    };
+
+    const objCount = m.FPDFPage_CountObjects(page);
+    const identity = [1, 0, 0, 1, 0, 0];
+    for (let i = 0; i < objCount; i++) {
+      walkObject(m.FPDFPage_GetObject(page, i), identity, 0);
+    }
+
+    return detectFillableFields({
+      pageW,
+      pageH,
+      runs,
+      segments,
+      rects,
+      imageBoxes,
+      acroFields,
+    });
+  } finally {
+    m.FPDF_ClosePage(page);
+  }
+}
+
+function getPageLowerTextInWorker(m: WrappedPdfiumModule, docId: string, sourcePageIndex: number): { text: string; wasCached: boolean } {
+  const key = `${docId}:${sourcePageIndex}`;
+  const hit = pageTextCache.get(key);
+  if (hit !== undefined) return { text: hit, wasCached: true };
+
+  const entry = docs.get(docId);
+  if (!entry) return { text: '', wasCached: true };
+
+  const page = m.FPDF_LoadPage(entry.docPtr, sourcePageIndex);
+  if (!page) return { text: '', wasCached: false };
+
+  let tp = 0;
+  let buf = 0;
+  try {
+    tp = m.FPDFText_LoadPage(page);
+    if (!tp) {
+      pageTextCache.set(key, '');
+      return { text: '', wasCached: false };
+    }
+    const count = m.FPDFText_CountChars(tp);
+    if (count <= 0) {
+      pageTextCache.set(key, '');
+      return { text: '', wasCached: false };
+    }
+    buf = malloc(m, (count + 2) * 2);
+    const written = m.FPDFText_GetText(tp, 0, count, buf);
+    const text =
+      written > 1
+        ? utf16Decoder.decode(heapU8(m).subarray(buf, buf + (written - 1) * 2)).toLowerCase()
+        : '';
+    pageTextCache.set(key, text);
+    return { text, wasCached: false };
+  } finally {
+    if (buf) free(m, buf);
+    if (tp) m.FPDFText_ClosePage(tp);
+    m.FPDF_ClosePage(page);
+  }
+}
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function handleSearchBatch(
+  m: WrappedPdfiumModule,
+  pages: SearchBatchPage[],
+  rawQuery: string,
+  maxMatches: number
+): { matches: SearchBatchMatch[]; allCached: boolean } {
+  const query = rawQuery.trim().toLowerCase();
+  if (!query || pages.length === 0 || maxMatches <= 0) {
+    return { matches: [], allCached: true };
+  }
+
+  const matches: SearchBatchMatch[] = [];
+  let allCached = true;
+  const hasSpaces = /\s/.test(query);
+  const phraseRe = hasSpaces ? new RegExp(escapeRegExp(query).replace(/\s+/g, '\\s+'), 'g') : null;
+
+  for (const p of pages) {
+    const { text, wasCached } = getPageLowerTextInWorker(m, p.docId, p.sourcePageIndex);
+    if (!wasCached) allCached = false;
+    if (!text) continue;
+
+    let matchIndexInPage = 0;
+    if (phraseRe) {
+      phraseRe.lastIndex = 0;
+      let hit: RegExpExecArray | null;
+      while ((hit = phraseRe.exec(text)) !== null) {
+        matches.push({
+          pageId: p.pageId,
+          pageIndex: p.pageIndex,
+          matchIndexInPage: matchIndexInPage++,
+          charStart: hit.index,
+          charEnd: hit.index + hit[0].length,
+        });
+        if (matches.length >= maxMatches) return { matches, allCached };
+        if (hit[0].length === 0) phraseRe.lastIndex++;
+      }
+    } else {
+      let pos = 0;
+      while (pos <= text.length - query.length) {
+        const found = text.indexOf(query, pos);
+        if (found === -1) break;
+        matches.push({
+          pageId: p.pageId,
+          pageIndex: p.pageIndex,
+          matchIndexInPage: matchIndexInPage++,
+          charStart: found,
+          charEnd: found + query.length,
+        });
+        if (matches.length >= maxMatches) return { matches, allCached };
+        pos = found + Math.max(1, query.length);
+      }
+    }
+  }
+
+  return { matches, allCached };
+}
+
+function handleResolveSearchRects(
+  m: WrappedPdfiumModule,
+  docId: string,
+  pageIndex: number,
+  extraRotation: Rotation,
+  ranges: Array<{ charStart: number; charEnd: number }>
+): SearchRect[][] {
+  const entry = docs.get(docId);
+  if (!entry || ranges.length === 0) return ranges.map(() => []);
+
+  const page = m.FPDF_LoadPage(entry.docPtr, pageIndex);
+  if (!page) return ranges.map(() => []);
+
+  let tp = 0;
+  try {
+    tp = m.FPDFText_LoadPage(page);
+    if (!tp) return ranges.map(() => []);
+
+    const { pageW, pageH, fpdfRot } = getVisualPageSize(m, page, extraRotation);
+    const totalChars = m.FPDFText_CountChars(tp);
+    const out: SearchRect[][] = [];
+
+    for (const range of ranges) {
+      const rects: SearchRect[] = [];
+      if (range.charEnd > range.charStart && totalChars > 0) {
+        const cs = m.FPDFText_GetCharIndexFromTextIndex(tp, range.charStart);
+        const ceRaw = m.FPDFText_GetCharIndexFromTextIndex(tp, Math.max(range.charStart, range.charEnd - 1));
+        const charStart = cs >= 0 ? cs : Math.min(totalChars - 1, range.charStart);
+        const charEnd = ceRaw >= 0 ? ceRaw + 1 : Math.min(totalChars, range.charEnd);
+        const charCount = Math.max(1, charEnd - charStart);
+        const rectCount = m.FPDFText_CountRects(tp, charStart, charCount);
+
+        for (let r = 0; r < rectCount; r++) {
+          if (
+            m.FPDFText_GetRect(
+              tp,
+              r,
+              scratchF64Rect,
+              scratchF64Rect + 8,
+              scratchF64Rect + 16,
+              scratchF64Rect + 24
+            )
+          ) {
+            const dv = new DataView(heapU8(m).buffer);
+            const left = dv.getFloat64(scratchF64Rect, true);
+            const top = dv.getFloat64(scratchF64Rect + 8, true);
+            const right = dv.getFloat64(scratchF64Rect + 16, true);
+            const bottom = dv.getFloat64(scratchF64Rect + 24, true);
+            const box = pageRectToVisualBox(m, page, pageW, pageH, fpdfRot, left, top, right, bottom);
+            if (box.w > 0.5 && box.h > 0.5) {
+              rects.push({
+                x: Math.max(0, box.x / pageW),
+                y: Math.max(0, box.y / pageH),
+                w: Math.min(1, box.w / pageW),
+                h: Math.min(1, box.h / pageH),
+              });
+            }
+          }
+        }
+      }
+      out.push(rects);
+    }
+
+    return out;
+  } finally {
+    if (tp) m.FPDFText_ClosePage(tp);
+    m.FPDF_ClosePage(page);
+  }
+}
+
+self.onmessage = async (event: MessageEvent) => {
+  const msg = event.data as { id: number; type: string; payload?: Record<string, unknown> };
+  const { id, type, payload = {} } = msg;
+
+  try {
+    if (type === 'init') {
+      await ensurePdfium(payload.wasmUrl as string | undefined);
+      self.postMessage({ id, ok: true, result: true });
+      return;
+    }
+
+    if (type === 'writeOpfs') {
+      const saved = await writeOpfsFile(payload.srcId as string, payload.buffer as ArrayBuffer);
+      self.postMessage({ id, ok: true, result: saved });
+      return;
+    }
+
+    if (type === 'clearSearchCache') {
+      pageTextCache.clear();
+      self.postMessage({ id, ok: true, result: true });
+      return;
+    }
+
+    const m = await ensurePdfium(payload.wasmUrl as string | undefined);
+
+    if (type === 'loadDoc') {
+      const res = await handleLoadDoc(
+        m,
+        payload.docId as string,
+        payload.opfsKey as string | undefined,
+        payload.buffer as ArrayBuffer | undefined
+      );
+      self.postMessage({ id, ok: true, result: res });
+    } else if (type === 'closeDoc') {
+      const docId = payload.docId as string | undefined;
+      if (docId) {
+        closeOneDoc(m, docId);
+      } else {
+        for (const k of Array.from(docs.keys())) closeOneDoc(m, k);
+      }
+      self.postMessage({ id, ok: true, result: true });
+    } else if (type === 'getPageSize') {
+      const res = handleGetPageSize(
+        m,
+        payload.docId as string,
+        payload.pageIndex as number,
+        payload.extraRotation as Rotation
+      );
+      self.postMessage({ id, ok: true, result: res });
+    } else if (type === 'renderPage') {
+      const res = await handleRenderPage(
+        m,
+        payload.docId as string,
+        payload.pageIndex as number,
+        payload.extraRotation as Rotation,
+        payload.cssScale as number,
+        payload.dpr as number,
+        payload.maxPixels as number,
+        Boolean(payload.renderAnnotations)
+      );
+      const transfer: Transferable[] = [];
+      if (res.bitmap) transfer.push(res.bitmap);
+      else if (res.rgbaBuffer) transfer.push(res.rgbaBuffer);
+      self.postMessage({ id, ok: true, result: res }, { transfer });
+    } else if (type === 'extractFormFields') {
+      const res = handleExtractFormFields(
+        m,
+        payload.docId as string,
+        payload.pageIndex as number,
+        payload.extraRotation as Rotation
+      );
+      self.postMessage({ id, ok: true, result: res });
+    } else if (type === 'extractDetectedFields') {
+      const res = handleExtractDetectedFields(
+        m,
+        payload.docId as string,
+        payload.pageIndex as number,
+        payload.extraRotation as Rotation,
+        (payload.acroFields as FormFieldInfo[]) ?? []
+      );
+      self.postMessage({ id, ok: true, result: res });
+    } else if (type === 'extractTextLayer') {
+      const res = handleExtractTextLayer(
+        m,
+        payload.docId as string,
+        payload.pageIndex as number,
+        payload.extraRotation as Rotation
+      );
+      self.postMessage({ id, ok: true, result: res });
+    } else if (type === 'searchBatch') {
+      const res = handleSearchBatch(
+        m,
+        payload.pages as SearchBatchPage[],
+        payload.query as string,
+        payload.maxMatches as number
+      );
+      self.postMessage({ id, ok: true, result: res });
+    } else if (type === 'resolveSearchRects') {
+      const res = handleResolveSearchRects(
+        m,
+        payload.docId as string,
+        payload.pageIndex as number,
+        payload.extraRotation as Rotation,
+        payload.ranges as Array<{ charStart: number; charEnd: number }>
+      );
+      self.postMessage({ id, ok: true, result: res });
+    } else {
+      throw new Error(`Unknown worker message: ${type}`);
+    }
+  } catch (err) {
+    self.postMessage({
+      id,
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+};

@@ -1,11 +1,13 @@
-const CACHE_NAME = 'folio-v61';
+const CACHE_NAME = 'folio-v62';
 const NAV_CACHE_KEY = './index.html';
 const NAV_TIMEOUT_MS = 300;
 
 self.addEventListener('install', (event) => {
   self.skipWaiting();
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(['./', NAV_CACHE_KEY, './icon.svg', './manifest.webmanifest']).catch(() => {}))
+    caches.open(CACHE_NAME).then((cache) =>
+      cache.addAll(['./', NAV_CACHE_KEY, './icon.svg', './manifest.webmanifest', './sample.pdf', './pdfium.wasm']).catch(() => {})
+    )
   );
 });
 
@@ -70,8 +72,8 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Immutable Vite hashed assets & PDF.js font/CMap/WASM data: pure cache-first
-  if (url.pathname.includes('/assets/') || url.pathname.includes('/pdfjs/')) {
+  // Immutable Vite hashed assets, PDFium WASM engine, and static sample PDF: pure cache-first
+  if (url.pathname.includes('/assets/') || url.pathname.endsWith('/pdfium.wasm') || url.pathname.endsWith('/sample.pdf')) {
     event.respondWith(
       caches.match(req).then((cached) => {
         if (cached) return cached;

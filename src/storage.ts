@@ -2,6 +2,7 @@ import type { DocRecord, DocSummary, SavedSignature } from './types';
 
 const DB_NAME = 'folio-db';
 const SUMMARY_DB_NAME = 'folio-summaries';
+const OPFS_DIR_NAME = 'folio-pdfs';
 const STORE_DOCS = 'documents';
 const STORE_SUMMARIES = 'summaries';
 const STORE_SIGS = 'signatures';
@@ -10,6 +11,84 @@ const THEME_KEY = 'folio-theme';
 let dbPromise: Promise<IDBDatabase> | null = null;
 let summaryDbPromise: Promise<IDBDatabase> | null = null;
 let summariesSynced = false;
+const opfsWrittenKeys = new Set<string>();
+let workerOpfsWriter: ((srcId: string, buffer: ArrayBuffer) => Promise<boolean>) | null = null;
+
+export function registerWorkerOpfsWriter(fn: (srcId: string, buffer: ArrayBuffer) => Promise<boolean>): void {
+  workerOpfsWriter = fn;
+}
+
+async function getOpfsDir(): Promise<FileSystemDirectoryHandle | null> {
+  if (typeof navigator === 'undefined' || !navigator.storage?.getDirectory) return null;
+  try {
+    const root = await navigator.storage.getDirectory();
+    return await root.getDirectoryHandle(OPFS_DIR_NAME, { create: true });
+  } catch {
+    return null;
+  }
+}
+
+export async function writeOpfsSource(srcId: string, buffer: ArrayBuffer): Promise<boolean> {
+  if (opfsWrittenKeys.has(srcId)) return true;
+  const dir = await getOpfsDir();
+  if (!dir) return false;
+  try {
+    const fh = await dir.getFileHandle(`${srcId}.pdf`, { create: true });
+    if (typeof fh.createWritable === 'function') {
+      const writable = await fh.createWritable();
+      await writable.write(new Uint8Array(buffer));
+      await writable.close();
+      opfsWrittenKeys.add(srcId);
+      return true;
+    }
+  } catch {
+    // Fall through to worker SyncAccessHandle writer (Safari 15.2+ / iOS WebKit)
+  }
+  if (workerOpfsWriter) {
+    const ok = await workerOpfsWriter(srcId, buffer).catch(() => false);
+    if (ok) {
+      opfsWrittenKeys.add(srcId);
+      return true;
+    }
+  }
+  return false;
+}
+
+export async function readOpfsSource(srcId: string): Promise<ArrayBuffer | null> {
+  const dir = await getOpfsDir();
+  if (!dir) return null;
+  try {
+    const fh = await dir.getFileHandle(`${srcId}.pdf`);
+    const file = await fh.getFile();
+    return await file.arrayBuffer();
+  } catch {
+    return null;
+  }
+}
+
+export async function deleteOpfsSource(srcId: string): Promise<void> {
+  opfsWrittenKeys.delete(srcId);
+  const dir = await getOpfsDir();
+  if (!dir) return;
+  try {
+    await dir.removeEntry(`${srcId}.pdf`);
+  } catch {
+    // ignore missing
+  }
+}
+
+export function hasSourceDoc(doc: DocRecord, srcId: string): boolean {
+  return Boolean(doc.sourceDocs[srcId] || doc.opfsSources?.includes(srcId));
+}
+
+export async function resolveSourceBuffer(doc: DocRecord, srcId: string): Promise<ArrayBuffer | null> {
+  const mem = doc.sourceDocs[srcId];
+  if (mem) return mem;
+  if (doc.opfsSources?.includes(srcId)) {
+    return await readOpfsSource(srcId);
+  }
+  return null;
+}
 
 export class StorageBlockedError extends Error {
   constructor() {
@@ -179,9 +258,35 @@ async function deleteSummary(id: string): Promise<void> {
 }
 
 export async function saveDocument(doc: DocRecord): Promise<void> {
+  // Offload immutable PDF binary blobs to OPFS so IndexedDB only stores lightweight metadata + edits (<5 KB instead of 40 MB)
+  const opfsSet = new Set<string>(doc.opfsSources ?? []);
+  const inlineSourceDocs: Record<string, ArrayBuffer> = {};
+  const referencedIds = new Set(doc.pages.map((p) => p.docId));
+
+  for (const [srcId, buf] of Object.entries(doc.sourceDocs)) {
+    if (!referencedIds.has(srcId)) continue;
+    const saved = await writeOpfsSource(srcId, buf);
+    if (saved) {
+      opfsSet.add(srcId);
+    } else {
+      inlineSourceDocs[srcId] = buf;
+    }
+  }
+  // Keep opfsSources trimmed to referenced source IDs
+  const opfsSources = Array.from(opfsSet).filter((id) => referencedIds.has(id));
+  if (opfsSources.length > 0) {
+    doc.opfsSources = opfsSources;
+  }
+
+  const recordToStore: DocRecord = {
+    ...doc,
+    sourceDocs: inlineSourceDocs,
+    opfsSources: opfsSources.length > 0 ? opfsSources : undefined,
+  };
+
   const db = await openDb();
   const tx = db.transaction(STORE_DOCS, 'readwrite');
-  tx.objectStore(STORE_DOCS).put(doc);
+  tx.objectStore(STORE_DOCS).put(recordToStore);
   await new Promise<void>((resolve, reject) => {
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
@@ -215,6 +320,7 @@ export async function loadDocument(id: string): Promise<DocRecord | null> {
 }
 
 export async function deleteDocument(id: string): Promise<void> {
+  const existing = await loadDocumentRaw(id).catch(() => null);
   const db = await openDb();
   const tx = db.transaction(STORE_DOCS, 'readwrite');
   tx.objectStore(STORE_DOCS).delete(id);
@@ -223,6 +329,11 @@ export async function deleteDocument(id: string): Promise<void> {
     tx.onerror = () => reject(tx.error);
   });
   await deleteSummary(id);
+  if (existing?.opfsSources?.length) {
+    for (const srcId of existing.opfsSources) {
+      void deleteOpfsSource(srcId);
+    }
+  }
 }
 
 async function syncSummariesFromPrimary(): Promise<DocSummary[]> {

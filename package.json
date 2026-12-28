@@ -12,9 +12,9 @@
     "test": "npm run build && node tests/e2e.mjs"
   },
   "dependencies": {
+    "@embedpdf/pdfium": "^2.15.1",
     "lucide": "^0.511.0",
-    "pdf-lib": "^1.17.1",
-    "pdfjs-dist": "^5.2.133"
+    "pdf-lib": "^1.17.1"
   },
   "devDependencies": {
     "playwright-core": "^1.66.1",

@@ -1,4 +1,5 @@
 import { store, uid } from '../state';
+import { hasSourceDoc } from '../storage';
 import { cancelPageRender, extractDetectedFields, extractFormFields, getPageSize, renderPageToCanvas, renderTextLayer } from '../pdf/renderer';
 import { resolvePageMatchRects, type SearchMatch } from '../pdf/search';
 import type { DetectedField, FormFieldInfo, OverlayItem, PageSpec, TextOverlay } from '../types';
@@ -731,7 +732,7 @@ export class DocumentViewer {
 
     // Resolve ONLY the immediate visible window (all pages if <= 12, otherwise just page 0 + active page + 1 neighbor)
     // so opening a 4,000-page book starts painting Page 1 after 2 worker IPC calls instead of 32!
-    const validPages = doc.pages.filter((spec) => Boolean(doc.sourceDocs[spec.docId]));
+    const validPages = doc.pages.filter((spec) => hasSourceDoc(doc, spec.docId));
     if (validPages.length === 0) return;
 
     const eagerIndices = new Set<number>([0]);
@@ -747,9 +748,8 @@ export class DocumentViewer {
     await Promise.all(
       Array.from(eagerIndices).map(async (i) => {
         const spec = validPages[i];
-        const buf = doc.sourceDocs[spec.docId];
-        if (!buf) return;
-        const size = await getPageSize(spec.docId, buf, spec.sourcePageIndex, spec.rotation);
+        if (!hasSourceDoc(doc, spec.docId)) return;
+        const size = await getPageSize(doc, spec.docId, spec.sourcePageIndex, spec.rotation);
         resolvedMap.set(i, { width: size.width, height: size.height });
       })
     );
@@ -1249,8 +1249,7 @@ export class DocumentViewer {
   private async ensureCanvasRendered(host: PageHost, force = false): Promise<void> {
     const doc = store.doc;
     if (!doc) return;
-    const buf = doc.sourceDocs[host.pageSpec.docId];
-    if (!buf) return;
+    if (!hasSourceDoc(doc, host.pageSpec.docId)) return;
 
     const targetScale = store.zoom;
     const effectiveScale = Math.max(host.renderedScale, host.pendingScale);
@@ -1277,8 +1276,8 @@ export class DocumentViewer {
     try {
       const res = await renderPageToCanvas(
         nextCanvas,
+        doc,
         host.pageSpec.docId,
-        buf,
         host.pageSpec.sourcePageIndex,
         host.pageSpec.rotation,
         targetScale,
@@ -1286,7 +1285,7 @@ export class DocumentViewer {
           priority: force,
           onAttach: () => {
             if (host.pendingCanvas !== nextCanvas || !host.wrapper.isConnected) return;
-            // Attach to live DOM BEFORE PDF.js draws so WebKit paints immediately on reveal (zero detached-canvas stall)
+            // Attach to live DOM BEFORE drawing the ImageBitmap so WebKit paints immediately on reveal
             if (host.canvas && host.canvas.parentNode === host.wrapper) {
               host.canvas.after(nextCanvas);
             } else {
@@ -1356,15 +1355,14 @@ export class DocumentViewer {
     const doc = store.doc;
     if (!doc || host.textLoaded) return;
     if (!this.isNearViewport(host, 200)) return;
-    const buf = doc.sourceDocs[host.pageSpec.docId];
-    if (!buf) return;
+    if (!hasSourceDoc(doc, host.pageSpec.docId)) return;
 
     host.textLoaded = true;
     this.mountStage(host);
     const task = renderTextLayer(
       host.textLayer,
+      doc,
       host.pageSpec.docId,
-      buf,
       host.pageSpec.sourcePageIndex,
       host.pageSpec.rotation
     );
@@ -1385,13 +1383,12 @@ export class DocumentViewer {
   private async ensureFormsLoaded(host: PageHost): Promise<void> {
     const doc = store.doc;
     if (!doc || host.formLoaded) return;
-    const buf = doc.sourceDocs[host.pageSpec.docId];
-    if (!buf) return;
+    if (!hasSourceDoc(doc, host.pageSpec.docId)) return;
 
     host.formLoaded = true;
     const fields = await extractFormFields(
+      doc,
       host.pageSpec.docId,
-      buf,
       host.pageSpec.sourcePageIndex,
       host.pageSpec.rotation
     ).catch(() => [] as FormFieldInfo[]);
@@ -1405,8 +1402,8 @@ export class DocumentViewer {
     }
 
     const { fields: detected, isFormLike } = await extractDetectedFields(
+      doc,
       host.pageSpec.docId,
-      buf,
       host.pageSpec.sourcePageIndex,
       host.pageSpec.rotation,
       fields

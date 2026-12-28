@@ -114,6 +114,8 @@ export interface DocRecord {
   updatedAt: number;
   thumbnailDataUrl: string;
   sourceDocs: Record<string, ArrayBuffer>;
+  /** Source docIds whose binary PDFs live in OPFS (`folio-pdfs/<srcId>.pdf`) for zero-copy random-access opens */
+  opfsSources?: string[];
   pages: PageSpec[];
   formValues: Record<string, FormFieldValue>;
   overlays: OverlayItem[];

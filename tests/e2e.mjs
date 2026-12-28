@@ -564,6 +564,33 @@ try {
     await page.reload({ waitUntil: 'networkidle' });
     await page.waitForSelector('.recent-card');
 
+    // Verify OPFS offloaded immutable PDF binaries out of IndexedDB (so big books open with zero IDB blob copy)
+    const opfsCheck = await page.evaluate(async () => {
+      if (!navigator.storage?.getDirectory) return { supported: false };
+      const db = await new Promise((res, rej) => {
+        const r = indexedDB.open('folio-db');
+        r.onsuccess = () => res(r.result);
+        r.onerror = () => rej(r.error);
+      });
+      const docs = await new Promise((res, rej) => {
+        const tx = db.transaction('documents', 'readonly');
+        const r = tx.objectStore('documents').getAll();
+        r.onsuccess = () => res(r.result);
+        r.onerror = () => rej(r.error);
+      });
+      db.close();
+      const contract = docs.find((d) => d.name === 'Signed Contract');
+      return {
+        supported: true,
+        opfsCount: contract?.opfsSources?.length ?? 0,
+        inlineCount: Object.keys(contract?.sourceDocs ?? {}).length,
+      };
+    });
+    if (opfsCheck.supported) {
+      assert.ok(opfsCheck.opfsCount >= 1, `Expected OPFS source offload for Signed Contract, got ${JSON.stringify(opfsCheck)}`);
+      assert.equal(opfsCheck.inlineCount, 0, `Expected 0 inline sourceDocs blobs in IndexedDB when OPFS is active, got ${opfsCheck.inlineCount}`);
+    }
+
     // Home page document search: filter, empty state, clear, and palette search
     await page.fill('.recent-search-input', 'Contract');
     assert.equal(await page.locator('.recent-card').count(), 1, 'Home search should filter to matching document');

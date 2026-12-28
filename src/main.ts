@@ -1,7 +1,13 @@
 import './styles.css';
 import { store, uid } from './state';
 import { getTheme, toggleTheme } from './storage';
-import { clearPdfProxyCache, loadPdfProxy, prewarmPdfWorker, snapshotCanvasThumbnail } from './pdf/renderer';
+import {
+  clearPdfProxyCache,
+  loadPdfBuffer,
+  prewarmPdfWorker,
+  renderBufferPageToCanvas,
+  snapshotCanvasThumbnail,
+} from './pdf/renderer';
 import { clearSearchIndexCache, searchDocumentIncremental, type SearchMatch } from './pdf/search';
 import { buildCommands } from './commands';
 import { iconSvg } from './icons';
@@ -307,7 +313,7 @@ async function openPdfBuffer(name: string, buffer: ArrayBuffer): Promise<void> {
   openingDocument = true;
   try {
     const srcId = uid('src');
-    const pdf = await loadPdfProxy(srcId, buffer);
+    const pdf = await loadPdfBuffer(srcId, buffer);
     const pages: PageSpec[] = Array.from({ length: pdf.numPages }, (_, i) => ({
       id: uid('pg'),
       docId: srcId,
@@ -355,7 +361,7 @@ async function mergePdfFile(file: File): Promise<void> {
   try {
     const buf = await file.arrayBuffer();
     const srcId = uid('src');
-    const pdf = await loadPdfProxy(srcId, buf);
+    const pdf = await loadPdfBuffer(srcId, buf);
     store.appendSourceDocument(srcId, buf, pdf.numPages);
     showToast(`Merged ${pdf.numPages} ${pdf.numPages === 1 ? 'page' : 'pages'} from ${file.name}`);
   } catch (err) {
@@ -496,19 +502,8 @@ async function handleCopyPageImage(): Promise<void> {
     const pngPromise = (async () => {
       const { exportDocument } = await import('./pdf/exporter');
       const bytes = await exportDocument(doc, { flatten: true });
-      const tmpId = uid('copy');
       const buf = new Uint8Array(bytes).buffer;
-      const pdf = await loadPdfProxy(tmpId, buf);
-      const pdfPage = await pdf.getPage(store.currentPageIndex + 1);
-      const vp = pdfPage.getViewport({ scale: 2 });
-      const canvas = document.createElement('canvas');
-      canvas.width = Math.floor(vp.width);
-      canvas.height = Math.floor(vp.height);
-      const ctx = canvas.getContext('2d')!;
-      ctx.fillStyle = '#ffffff';
-      ctx.fillRect(0, 0, canvas.width, canvas.height);
-      await pdfPage.render({ canvas, canvasContext: ctx, viewport: vp }).promise;
-      clearPdfProxyCache(tmpId);
+      const canvas = await renderBufferPageToCanvas(buf, store.currentPageIndex, 2, true);
       return await new Promise<Blob>((resolve, reject) =>
         canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('PNG encode failed'))), 'image/png')
       );

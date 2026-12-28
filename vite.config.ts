@@ -2,52 +2,40 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { defineConfig, type Plugin } from 'vite';
 
-function pdfjsStaticAssets(): Plugin {
-  const dirs = ['cmaps', 'standard_fonts', 'wasm', 'iccs'];
-  const srcRoot = path.resolve(__dirname, 'node_modules/pdfjs-dist');
-  const mimeTypes: Record<string, string> = {
-    '.wasm': 'application/wasm',
-    '.js': 'application/javascript',
-    '.bcmap': 'application/octet-stream',
-    '.pfb': 'application/octet-stream',
-    '.ttf': 'font/ttf',
-    '.icc': 'application/octet-stream',
-  };
+function pdfiumWasmAsset(): Plugin {
+  const wasmSrc = path.resolve(__dirname, 'node_modules/@embedpdf/pdfium/dist/pdfium.wasm');
 
   return {
-    name: 'pdfjs-static-assets',
+    name: 'pdfium-wasm-asset',
     closeBundle() {
-      const outRoot = path.resolve(__dirname, 'dist/pdfjs');
-      for (const dir of dirs) {
-        const src = path.join(srcRoot, dir);
-        const dest = path.join(outRoot, dir);
-        if (fs.existsSync(src)) {
-          fs.cpSync(src, dest, { recursive: true });
+      const wasmDest = path.resolve(__dirname, 'dist/pdfium.wasm');
+      if (fs.existsSync(wasmSrc)) {
+        fs.copyFileSync(wasmSrc, wasmDest);
+      }
+      // Remove duplicate hashed pdfium-*.wasm emitted from Emscripten's unused locateFile fallback
+      const assetsDir = path.resolve(__dirname, 'dist/assets');
+      if (fs.existsSync(assetsDir)) {
+        for (const f of fs.readdirSync(assetsDir)) {
+          if (/^pdfium-.*\.wasm$/.test(f)) {
+            fs.rmSync(path.join(assetsDir, f), { force: true });
+          }
         }
       }
-      // Preload the 1.2MB PDF.js worker in index.html so browsers download it in parallel with index.js on cold boot
-      const assetsDir = path.resolve(__dirname, 'dist/assets');
+      // Preload pdfium.wasm in index.html so browsers download it in parallel with index.js on frame 0
       const indexHtmlPath = path.resolve(__dirname, 'dist/index.html');
-      if (fs.existsSync(assetsDir) && fs.existsSync(indexHtmlPath)) {
-        const workerFile = fs.readdirSync(assetsDir).find((f) => f.startsWith('pdf.worker.min-') && f.endsWith('.mjs'));
-        if (workerFile) {
-          const html = fs.readFileSync(indexHtmlPath, 'utf8');
-          const preloadTag = `    <link rel="preload" href="./assets/${workerFile}" as="script" crossorigin />\n  </head>`;
-          if (!html.includes(workerFile)) {
-            fs.writeFileSync(indexHtmlPath, html.replace('  </head>', preloadTag));
-          }
+      if (fs.existsSync(indexHtmlPath)) {
+        const html = fs.readFileSync(indexHtmlPath, 'utf8');
+        const preloadTag = `    <link rel="preload" href="./pdfium.wasm" as="fetch" type="application/wasm" crossorigin />\n  </head>`;
+        if (!html.includes('pdfium.wasm')) {
+          fs.writeFileSync(indexHtmlPath, html.replace('  </head>', preloadTag));
         }
       }
     },
     configureServer(server) {
-      server.middlewares.use('/pdfjs', (req, res, next) => {
-        const rel = (req.url || '').split('?')[0].replace(/^\/+/, '');
-        const full = path.resolve(srcRoot, rel);
-        if (!full.startsWith(srcRoot + path.sep) || !fs.existsSync(full) || fs.statSync(full).isDirectory()) {
-          return next();
-        }
-        res.setHeader('Content-Type', mimeTypes[path.extname(full)] || 'application/octet-stream');
-        fs.createReadStream(full).pipe(res);
+      server.middlewares.use('/pdfium.wasm', (_req, res, next) => {
+        if (!fs.existsSync(wasmSrc)) return next();
+        res.setHeader('Content-Type', 'application/wasm');
+        fs.createReadStream(wasmSrc).pipe(res);
       });
     },
   };
@@ -55,13 +43,16 @@ function pdfjsStaticAssets(): Plugin {
 
 export default defineConfig({
   base: './',
-  plugins: [pdfjsStaticAssets()],
+  plugins: [pdfiumWasmAsset()],
   build: {
     target: 'es2022',
     outDir: 'dist',
     sourcemap: false,
   },
+  worker: {
+    format: 'es',
+  },
   optimizeDeps: {
-    exclude: ['pdfjs-dist'],
+    exclude: ['@embedpdf/pdfium'],
   },
 });

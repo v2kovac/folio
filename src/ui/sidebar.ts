@@ -1,4 +1,5 @@
 import { store } from '../state';
+import { hasSourceDoc } from '../storage';
 import { cancelPageRender, renderPageToCanvas } from '../pdf/renderer';
 import { iconSvg } from '../icons';
 
@@ -52,15 +53,14 @@ export class PageSidebar {
           const idx = Number(card.dataset.index);
           const page = doc.pages[idx];
           if (!page) continue;
-          const buf = doc.sourceDocs[page.docId];
           const wrap = card.querySelector<HTMLElement>('.thumb-canvas-wrap');
-          if (!buf || !wrap) continue;
+          if (!hasSourceDoc(doc, page.docId) || !wrap) continue;
 
           card.dataset.rendered = '1';
           const canvas = document.createElement('canvas');
           canvas.className = 'thumb-canvas is-pending';
           this.renderedThumbCards.add(card);
-          void renderPageToCanvas(canvas, page.docId, buf, page.sourcePageIndex, page.rotation, 0.2, {
+          void renderPageToCanvas(canvas, doc, page.docId, page.sourcePageIndex, page.rotation, 0.2, {
             onAttach: () => {
               if (card.dataset.rendered === '1' && card.isConnected) {
                 wrap.prepend(canvas);
@@ -211,8 +211,8 @@ export class PageSidebar {
     const countEl = this.el.querySelector<HTMLElement>('[data-count]')!;
     countEl.textContent = String(doc.pages.length);
 
-    // Don't build thousands of thumbnail DOM nodes while the sidebar is collapsed (huge win on mobile!)
-    if (!store.sidebarOpen) {
+    // Don't block Page 1 paint by building thousands of sidebar DOM nodes upfront (built right after first paint)
+    if (!store.sidebarOpen || (deferThumbnails && doc.pages.length > 40)) {
       this.needsBuild = true;
       this.listEl.innerHTML = '';
       return;
@@ -224,31 +224,33 @@ export class PageSidebar {
   private buildCards(doc: NonNullable<typeof store.doc>, deferThumbnails: boolean): void {
     this.listEl.innerHTML = '';
     const frag = document.createDocumentFragment();
+    const templateCard = document.createElement('div');
+    templateCard.className = 'thumb-card';
+    templateCard.draggable = true;
     const rotateSvg = iconSvg('rotate-cw', 12);
     const deleteBtnHtml =
       doc.pages.length > 1
         ? `<button type="button" class="thumb-action-btn is-danger" data-delete title="Delete page">${iconSvg('trash', 12)}</button>`
         : '';
+    templateCard.innerHTML = `
+      <div class="thumb-canvas-wrap">
+        <div class="thumb-actions">
+          <button type="button" class="thumb-action-btn" data-rotate title="Rotate 90° CW">${rotateSvg}</button>
+          ${deleteBtnHtml}
+        </div>
+      </div>
+      <div class="thumb-label"></div>
+    `;
 
     doc.pages.forEach((page, index) => {
-      const card = document.createElement('div');
-      const isActive = index === store.currentPageIndex;
-      card.className = `thumb-card${isActive ? ' is-active' : ''}`;
-      if (isActive) this.activeCardEl = card;
-      card.draggable = true;
+      const card = templateCard.cloneNode(true) as HTMLDivElement;
+      if (index === store.currentPageIndex) {
+        card.classList.add('is-active');
+        this.activeCardEl = card;
+      }
       card.dataset.index = String(index);
       card.dataset.pageId = page.id;
-
-      card.innerHTML = `
-        <div class="thumb-canvas-wrap">
-          <div class="thumb-actions">
-            <button type="button" class="thumb-action-btn" data-rotate title="Rotate 90° CW">${rotateSvg}</button>
-            ${deleteBtnHtml}
-          </div>
-        </div>
-        <div class="thumb-label">${index + 1}</div>
-      `;
-
+      card.lastElementChild!.textContent = String(index + 1);
       frag.appendChild(card);
     });
 

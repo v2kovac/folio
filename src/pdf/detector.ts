@@ -1,51 +1,36 @@
-import * as pdfjsLib from 'pdfjs-dist';
-import type { PDFPageProxy } from 'pdfjs-dist/types/src/display/api';
-import type { DetectedField, FormFieldInfo, Rotation } from '../types';
+import type { DetectedField, FormFieldInfo } from '../types';
 
-const OPS = pdfjsLib.OPS;
-
-const PAINT_OPS = new Set<number>([
-  OPS.stroke,
-  OPS.closeStroke,
-  OPS.fill,
-  OPS.eoFill,
-  OPS.fillStroke,
-  OPS.eoFillStroke,
-  OPS.closeFillStroke,
-  OPS.closeEOFillStroke,
-]);
-
-interface Box {
+export interface Box {
   x: number;
   y: number;
   w: number;
   h: number;
 }
 
-interface TextRun extends Box {
+export interface TextRun extends Box {
   str: string;
   fontSize: number;
 }
 
-interface HSegment {
+export interface HSegment {
   x1: number;
   x2: number;
   y: number;
 }
 
-function mulMatrix(m1: number[], m2: number[]): number[] {
-  return [
-    m1[0] * m2[0] + m1[2] * m2[1],
-    m1[1] * m2[0] + m1[3] * m2[1],
-    m1[0] * m2[2] + m1[2] * m2[3],
-    m1[1] * m2[2] + m1[3] * m2[3],
-    m1[0] * m2[4] + m1[2] * m2[5] + m1[4],
-    m1[1] * m2[4] + m1[3] * m2[5] + m1[5],
-  ];
+export interface DetectionInput {
+  pageW: number;
+  pageH: number;
+  runs: TextRun[];
+  segments: HSegment[];
+  rects: Box[];
+  imageBoxes: Box[];
+  acroFields: FormFieldInfo[];
 }
 
-function applyMatrix(m: number[], x: number, y: number): [number, number] {
-  return [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]];
+export interface DetectionResult {
+  fields: DetectedField[];
+  isFormLike: boolean;
 }
 
 function overlapArea(a: Box, b: Box): number {
@@ -97,184 +82,6 @@ function overlapsAny(candidate: Box, existing: Box[], threshold = 0.28): boolean
   return false;
 }
 
-function extractGeometry(
-  ops: { fnArray: number[]; argsArray: unknown[] },
-  vpTransform: number[],
-  pageW: number,
-  pageH: number
-): { segments: HSegment[]; rects: Box[]; imageBoxes: Box[] } {
-  const segments: HSegment[] = [];
-  const rects: Box[] = [];
-  const imageBoxes: Box[] = [];
-
-  let ctm = [1, 0, 0, 1, 0, 0];
-  const stack: number[][] = [];
-  let annotationDepth = 0;
-
-  for (let i = 0; i < ops.fnArray.length; i++) {
-    const fn = ops.fnArray[i];
-    const args = ops.argsArray[i] as unknown[];
-
-    if (fn === OPS.beginAnnotation) {
-      annotationDepth++;
-      continue;
-    } else if (fn === OPS.endAnnotation) {
-      annotationDepth = Math.max(0, annotationDepth - 1);
-      continue;
-    }
-    if (annotationDepth > 0) continue;
-
-    if (fn === OPS.save) {
-      stack.push(ctm.slice());
-    } else if (fn === OPS.restore) {
-      ctm = stack.pop() ?? [1, 0, 0, 1, 0, 0];
-    } else if (fn === OPS.transform && Array.isArray(args) && args.length === 6) {
-      ctm = mulMatrix(ctm, args as number[]);
-    } else if (
-      fn === OPS.paintImageXObject ||
-      fn === OPS.paintInlineImageXObject ||
-      fn === OPS.paintImageMaskXObject ||
-      fn === OPS.paintImageMaskXObjectRepeat
-    ) {
-      const fullMat = mulMatrix(vpTransform, ctm);
-      const corners = [
-        applyMatrix(fullMat, 0, 0),
-        applyMatrix(fullMat, 1, 0),
-        applyMatrix(fullMat, 0, 1),
-        applyMatrix(fullMat, 1, 1),
-      ];
-      let minX = Infinity;
-      let minY = Infinity;
-      let maxX = -Infinity;
-      let maxY = -Infinity;
-      for (const [px, py] of corners) {
-        if (px < minX) minX = px;
-        if (py < minY) minY = py;
-        if (px > maxX) maxX = px;
-        if (py > maxY) maxY = py;
-      }
-      const w = maxX - minX;
-      const h = maxY - minY;
-      // Track embedded graphics/logos (skip full-page scanned background images so scanned forms still detect)
-      if (w >= 8 && h >= 8 && !(w > pageW * 0.82 && h > pageH * 0.82)) {
-        imageBoxes.push({ x: minX, y: minY, w, h });
-      }
-    } else if (fn === OPS.constructPath && Array.isArray(args) && args.length >= 2) {
-      const paintOp = args[0] as number;
-      if (!PAINT_OPS.has(paintOp)) continue;
-
-      const fullMat = mulMatrix(vpTransform, ctm);
-      const dataArr = args[1] as Array<ArrayLike<number> | null> | null;
-      const drawOps = dataArr?.[0];
-      if (!drawOps) continue;
-
-      let cx = 0;
-      let cy = 0;
-      let subStartX = 0;
-      let subStartY = 0;
-      let subpathPts: Array<[number, number]> = [];
-
-      const flushSubpath = (closed: boolean) => {
-        if (subpathPts.length < 2) {
-          subpathPts = [];
-          return;
-        }
-        const pts = subpathPts;
-        if (pts.length === 2) {
-          const [ax, ay] = pts[0];
-          const [bx, by] = pts[1];
-          if (Math.abs(ay - by) <= 2.4 && Math.abs(bx - ax) >= 44) {
-            segments.push({ x1: Math.min(ax, bx), x2: Math.max(ax, bx), y: (ay + by) / 2 });
-          }
-        } else if (closed && pts.length >= 4 && pts.length <= 5) {
-          let minX = Infinity;
-          let minY = Infinity;
-          let maxX = -Infinity;
-          let maxY = -Infinity;
-          for (const [px, py] of pts) {
-            if (px < minX) minX = px;
-            if (py < minY) minY = py;
-            if (px > maxX) maxX = px;
-            if (py > maxY) maxY = py;
-          }
-          const w = maxX - minX;
-          const h = maxY - minY;
-          if (h <= 2.8 && w >= 44) {
-            segments.push({ x1: minX, x2: maxX, y: (minY + maxY) / 2 });
-          } else if (w >= 9 && h >= 9) {
-            rects.push({ x: minX, y: minY, w, h });
-          }
-        } else {
-          // Also inspect individual horizontal segments inside compound paths (like tables/grids)
-          for (let k = 1; k < pts.length; k++) {
-            const [ax, ay] = pts[k - 1];
-            const [bx, by] = pts[k];
-            if (Math.abs(ay - by) <= 2.4 && Math.abs(bx - ax) >= 44) {
-              segments.push({ x1: Math.min(ax, bx), x2: Math.max(ax, bx), y: (ay + by) / 2 });
-            }
-          }
-        }
-        subpathPts = [];
-      };
-
-      let idx = 0;
-      const len = drawOps.length;
-      while (idx < len) {
-        const op = drawOps[idx++];
-        if (op === 0) {
-          // moveTo(x, y)
-          flushSubpath(false);
-          const x = drawOps[idx++];
-          const y = drawOps[idx++];
-          [cx, cy] = applyMatrix(fullMat, x, y);
-          subStartX = cx;
-          subStartY = cy;
-          subpathPts.push([cx, cy]);
-        } else if (op === 1) {
-          // lineTo(x, y)
-          const x = drawOps[idx++];
-          const y = drawOps[idx++];
-          [cx, cy] = applyMatrix(fullMat, x, y);
-          // Skip redundant duplicate start points
-          const prev = subpathPts[subpathPts.length - 1];
-          if (!prev || Math.hypot(cx - prev[0], cy - prev[1]) > 0.5) {
-            subpathPts.push([cx, cy]);
-          }
-        } else if (op === 2) {
-          // curveTo(x1, y1, x2, y2, x3, y3)
-          idx += 4;
-          const x = drawOps[idx++];
-          const y = drawOps[idx++];
-          [cx, cy] = applyMatrix(fullMat, x, y);
-          subpathPts.push([cx, cy]);
-        } else if (op === 3) {
-          // quadraticCurveTo(x1, y1, x2, y2)
-          idx += 2;
-          const x = drawOps[idx++];
-          const y = drawOps[idx++];
-          [cx, cy] = applyMatrix(fullMat, x, y);
-          subpathPts.push([cx, cy]);
-        } else if (op === 4) {
-          // closePath
-          const closed = true;
-          if (subpathPts.length >= 2) {
-            const last = subpathPts[subpathPts.length - 1];
-            if (Math.hypot(last[0] - subStartX, last[1] - subStartY) < 1) {
-              subpathPts.pop();
-            }
-          }
-          flushSubpath(closed);
-        } else {
-          break;
-        }
-      }
-      flushSubpath(false);
-    }
-  }
-
-  return { segments, rects, imageBoxes };
-}
-
 function mergeHorizontalSegments(segments: HSegment[]): HSegment[] {
   const sorted = [...segments].sort((a, b) => a.y - b.y || a.x1 - b.x1);
   const merged: HSegment[] = [];
@@ -289,37 +96,10 @@ function mergeHorizontalSegments(segments: HSegment[]): HSegment[] {
   return merged;
 }
 
-export interface DetectionResult {
-  fields: DetectedField[];
-  isFormLike: boolean;
-}
-
-export async function detectFillableFields(
-  page: PDFPageProxy,
-  extraRotation: Rotation,
-  acroFields: FormFieldInfo[]
-): Promise<DetectionResult> {
-  const totalRotation = (page.rotate + extraRotation) % 360;
-  const vp = page.getViewport({ scale: 1, rotation: totalRotation });
-  const pageW = vp.width;
-  const pageH = vp.height;
-
-  const [textContent, opList] = await Promise.all([
-    page.getTextContent(),
-    page.getOperatorList(),
-  ]);
-
-  // Extract visual text runs
-  const runs: TextRun[] = [];
-  for (const rawItem of textContent.items) {
-    if (!('str' in rawItem) || !rawItem.str || !rawItem.str.trim()) continue;
-    const m = pdfjsLib.Util.transform(vp.transform, rawItem.transform);
-    const fontSize = Math.max(6, Math.hypot(m[2], m[3]) || Math.hypot(m[0], m[1]) || 11);
-    const w = Math.max(rawItem.width || fontSize * rawItem.str.length * 0.5, 4);
-    const h = Math.max(rawItem.height || fontSize, fontSize * 0.9);
-    const x = m[4];
-    const y = m[5] - h * 0.85;
-    runs.push({ str: rawItem.str, x, y, w, h, fontSize });
+export function detectFillableFields(input: DetectionInput): DetectionResult {
+  const { pageW, pageH, runs, segments, rects, imageBoxes, acroFields } = input;
+  if (pageW <= 0 || pageH <= 0) {
+    return { fields: [], isFormLike: acroFields.length >= 2 };
   }
 
   const occupied: Box[] = acroFields.map((f) => ({
@@ -336,7 +116,6 @@ export async function detectFillableFields(
     placeholder?: string;
   }> = [];
 
-  const { segments, rects, imageBoxes } = extractGeometry(opList, vp.transform, pageW, pageH);
   let strongFormSignals = 0;
 
   const tryAdd = (kind: DetectedField['kind'], box: Box, fontSize: number, placeholder?: string, strong = false) => {

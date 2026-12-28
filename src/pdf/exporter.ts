@@ -11,6 +11,7 @@ import {
   type PDFPage,
 } from 'pdf-lib';
 import type { DocRecord, OverlayItem } from '../types';
+import { resolveSourceBuffer } from '../storage';
 
 function hexToRgb(hex: string) {
   const clean = hex.replace('#', '');
@@ -146,7 +147,7 @@ export async function exportDocument(doc: DocRecord, options: { flatten?: boolea
   // Load each referenced source document and apply form values
   const loadedSources = new Map<string, PDFDocument>();
   for (const docId of singleSourceIds) {
-    const raw = doc.sourceDocs[docId];
+    const raw = await resolveSourceBuffer(doc, docId);
     if (!raw) continue;
     const loaded = await PDFDocument.load(raw.slice(0), { ignoreEncryption: true });
     await applyFormValuesToPdf(loaded, doc.formValues, flatten);
