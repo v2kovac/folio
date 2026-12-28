@@ -7,6 +7,7 @@ import type {
   PageSpec,
   Rotation,
   SavedSignature,
+  SavedViewState,
   ToolId,
 } from './types';
 import {
@@ -25,15 +26,70 @@ export type ChangeKind = 'all' | 'ui' | 'doc' | 'overlays' | 'forms' | 'pages' |
 type Listener = (kind: ChangeKind) => void;
 
 const MAX_UNDO = 50;
+const MAX_PERSISTED_UNDO = 30;
+const VIEW_STATE_KEY = 'folio-view-state';
+const MAX_VIEW_STATES = 100;
 
-function cloneEdits(doc: DocRecord): DocEdits {
-  return {
-    pages: doc.pages.map((p) => ({ ...p })),
+function readAllViewStates(): Record<string, SavedViewState> {
+  try {
+    if (typeof localStorage === 'undefined') return {};
+    const raw = localStorage.getItem(VIEW_STATE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, SavedViewState>) : {};
+  } catch {
+    return {};
+  }
+}
+
+export function loadDocViewState(docId: string): SavedViewState | null {
+  const all = readAllViewStates();
+  const s = all[docId];
+  if (!s || typeof s.pageIndex !== 'number' || typeof s.zoom !== 'number') return null;
+  return s;
+}
+
+export function saveDocViewState(docId: string, state: SavedViewState): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    const all = readAllViewStates();
+    all[docId] = state;
+    const keys = Object.keys(all);
+    if (keys.length > MAX_VIEW_STATES) {
+      keys.sort((a, b) => (all[a]?.updatedAt ?? 0) - (all[b]?.updatedAt ?? 0));
+      for (const k of keys.slice(0, keys.length - MAX_VIEW_STATES)) {
+        delete all[k];
+      }
+    }
+    localStorage.setItem(VIEW_STATE_KEY, JSON.stringify(all));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function deleteDocViewState(docId: string): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    const all = readAllViewStates();
+    if (!(docId in all)) return;
+    delete all[docId];
+    localStorage.setItem(VIEW_STATE_KEY, JSON.stringify(all));
+  } catch {
+    // ignore
+  }
+}
+
+function cloneEdits(doc: DocRecord, includePages: boolean): DocEdits {
+  const snap: DocEdits = {
     formValues: { ...doc.formValues },
     overlays: doc.overlays.map((o) =>
       o.type === 'ink' ? { ...o, points: o.points.map((pt) => ({ ...pt })) } : { ...o }
     ),
   };
+  if (includePages) {
+    snap.pages = doc.pages.map((p) => ({ ...p }));
+  }
+  return snap;
 }
 
 export function uid(prefix = 'id'): string {
@@ -65,6 +121,7 @@ class AppStore {
   private undoStack: DocEdits[] = [];
   private redoStack: DocEdits[] = [];
   private listeners = new Set<Listener>();
+  private beforeCloseHook: (() => void) | null = null;
   private saveTimer: number | null = null;
   private inFlightSave: Promise<void> | null = null;
   private thumbDirty = false;
@@ -178,13 +235,22 @@ class AppStore {
     this.emit('ui');
   }
 
+  setBeforeCloseHook(fn: () => void): void {
+    this.beforeCloseHook = fn;
+  }
+
   async openDocumentRecord(doc: DocRecord, saveImmediately = true): Promise<void> {
+    if (this.doc) this.beforeCloseHook?.();
     await this.flushSave();
     this.doc = doc;
-    this.undoStack = [];
-    this.redoStack = [];
+    this.undoStack = Array.isArray(doc.undoStack) ? doc.undoStack.slice(-MAX_UNDO) : [];
+    this.redoStack = Array.isArray(doc.redoStack) ? doc.redoStack.slice(-MAX_UNDO) : [];
     this.selectedOverlayId = null;
-    this.currentPageIndex = 0;
+    const savedView = loadDocViewState(doc.id);
+    this.currentPageIndex =
+      savedView && doc.pages.length > 0
+        ? Math.max(0, Math.min(doc.pages.length - 1, savedView.pageIndex))
+        : 0;
     this.tool = 'select';
     this.thumbDirty = !doc.thumbnailDataUrl;
     this.pendingInitialSave = saveImmediately;
@@ -210,6 +276,7 @@ class AppStore {
   }
 
   async closeDocument(): Promise<void> {
+    if (this.doc) this.beforeCloseHook?.();
     await this.flushSave(true);
     this.doc = null;
     this.undoStack = [];
@@ -224,6 +291,7 @@ class AppStore {
 
   async removeRecent(id: string): Promise<void> {
     await deleteDocument(id);
+    deleteDocViewState(id);
     if (this.doc?.id === id) {
       this.doc = null;
       this.emit('doc');
@@ -246,9 +314,9 @@ class AppStore {
     this.emit('ui');
   }
 
-  private pushUndoSnapshot(): void {
+  private pushUndoSnapshot(mutatesPages = false): void {
     if (!this.doc) return;
-    this.undoStack.push(cloneEdits(this.doc));
+    this.undoStack.push(cloneEdits(this.doc, mutatesPages));
     if (this.undoStack.length > MAX_UNDO) {
       this.undoStack.shift();
     }
@@ -257,11 +325,12 @@ class AppStore {
 
   undo(): void {
     if (!this.doc || this.undoStack.length === 0) return;
-    this.redoStack.push(cloneEdits(this.doc));
     const prev = this.undoStack.pop()!;
-    const pagesChanged = !pagesEqual(this.doc.pages, prev.pages);
+    const hasPages = Array.isArray(prev.pages);
+    this.redoStack.push(cloneEdits(this.doc, hasPages));
+    const pagesChanged = hasPages && !pagesEqual(this.doc.pages, prev.pages!);
     const formsChanged = !shallowEqual(this.doc.formValues, prev.formValues);
-    this.doc.pages = prev.pages;
+    if (hasPages) this.doc.pages = prev.pages!;
     this.doc.formValues = prev.formValues;
     this.doc.overlays = prev.overlays;
     this.doc.updatedAt = Date.now();
@@ -279,11 +348,12 @@ class AppStore {
 
   redo(): void {
     if (!this.doc || this.redoStack.length === 0) return;
-    this.undoStack.push(cloneEdits(this.doc));
     const next = this.redoStack.pop()!;
-    const pagesChanged = !pagesEqual(this.doc.pages, next.pages);
+    const hasPages = Array.isArray(next.pages);
+    this.undoStack.push(cloneEdits(this.doc, hasPages));
+    const pagesChanged = hasPages && !pagesEqual(this.doc.pages, next.pages!);
     const formsChanged = !shallowEqual(this.doc.formValues, next.formValues);
-    this.doc.pages = next.pages;
+    if (hasPages) this.doc.pages = next.pages!;
     this.doc.formValues = next.formValues;
     this.doc.overlays = next.overlays;
     this.doc.updatedAt = Date.now();
@@ -392,7 +462,7 @@ class AppStore {
     if (!this.doc) return;
     const page = this.doc.pages[pageIndex];
     if (!page) return;
-    this.pushUndoSnapshot();
+    this.pushUndoSnapshot(true);
     const nextRot = (((page.rotation + delta) % 360) + 360) % 360 as Rotation;
     this.doc.pages[pageIndex] = { ...page, rotation: nextRot };
 
@@ -444,7 +514,7 @@ class AppStore {
     if (!this.doc || this.doc.pages.length <= 1) return;
     const page = this.doc.pages[pageIndex];
     if (!page) return;
-    this.pushUndoSnapshot();
+    this.pushUndoSnapshot(true);
     this.doc.pages.splice(pageIndex, 1);
     this.doc.overlays = this.doc.overlays.filter((o) => o.pageId !== page.id);
     if (this.currentPageIndex >= this.doc.pages.length) {
@@ -461,7 +531,7 @@ class AppStore {
     if (!this.doc) return;
     const page = this.doc.pages[pageIndex];
     if (!page) return;
-    this.pushUndoSnapshot();
+    this.pushUndoSnapshot(true);
     const newPage: PageSpec = {
       id: uid('pg'),
       docId: page.docId,
@@ -480,7 +550,7 @@ class AppStore {
     if (!this.doc) return;
     if (fromIndex === toIndex || fromIndex < 0 || toIndex < 0) return;
     if (fromIndex >= this.doc.pages.length || toIndex >= this.doc.pages.length) return;
-    this.pushUndoSnapshot();
+    this.pushUndoSnapshot(true);
     const [moved] = this.doc.pages.splice(fromIndex, 1);
     this.doc.pages.splice(toIndex, 0, moved);
     this.currentPageIndex = toIndex;
@@ -493,7 +563,7 @@ class AppStore {
 
   appendSourceDocument(docId: string, bytes: ArrayBuffer, pageCount: number): void {
     if (!this.doc) return;
-    this.pushUndoSnapshot();
+    this.pushUndoSnapshot(true);
     this.doc.sourceDocs[docId] = bytes;
     for (let i = 0; i < pageCount; i++) {
       this.doc.pages.push({
@@ -586,6 +656,10 @@ class AppStore {
           if (shouldThumb) {
             const thumb = await generateLiveThumbnail(targetDoc).catch(() => targetDoc.thumbnailDataUrl);
             if (thumb) targetDoc.thumbnailDataUrl = thumb;
+          }
+          if (this.doc === targetDoc) {
+            targetDoc.undoStack = this.undoStack.slice(-MAX_PERSISTED_UNDO);
+            targetDoc.redoStack = this.redoStack.slice(-MAX_PERSISTED_UNDO);
           }
           await saveDocument(targetDoc);
           this.saveStatus = 'saved';

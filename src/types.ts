@@ -112,9 +112,22 @@ export interface PdfLinkInfo {
 }
 
 export interface DocEdits {
-  pages: PageSpec[];
+  /** Only populated when the edit mutated pages (rotate/delete/duplicate/reorder/merge) so 4,000-page books stay tiny in IndexedDB */
+  pages?: PageSpec[];
   formValues: Record<string, FormFieldValue>;
   overlays: OverlayItem[];
+}
+
+export interface SavedViewState {
+  pageIndex: number;
+  /** Normalized vertical offset from top of pageIndex into viewport top (resolution-independent) */
+  pageRelY: number;
+  zoom: number;
+  /** Normalized horizontal scroll offset (0..1 of page width) when zoomed in */
+  pageRelX: number;
+  vw: number;
+  vh: number;
+  updatedAt: number;
 }
 
 export interface DocRecord {
@@ -129,6 +142,8 @@ export interface DocRecord {
   pages: PageSpec[];
   formValues: Record<string, FormFieldValue>;
   overlays: OverlayItem[];
+  undoStack?: DocEdits[];
+  redoStack?: DocEdits[];
 }
 
 export interface DocSummary {

@@ -1,4 +1,4 @@
-import { store, uid } from '../state';
+import { saveDocViewState, store, uid } from '../state';
 import { hasSourceDoc } from '../storage';
 import {
   cancelPageRender,
@@ -12,7 +12,7 @@ import {
   renderTextLayer,
 } from '../pdf/renderer';
 import { resolvePageMatchRects, type SearchMatch } from '../pdf/search';
-import type { DetectedField, FormFieldInfo, OverlayItem, PageSpec, PdfLinkInfo, TextOverlay } from '../types';
+import type { DetectedField, FormFieldInfo, OverlayItem, PageSpec, PdfLinkInfo, SavedViewState, TextOverlay } from '../types';
 import { iconSvg } from '../icons';
 
 const TEXT_COLORS = ['#111827', '#1d4ed8', '#dc2626', '#15803d'];
@@ -69,6 +69,7 @@ export class DocumentViewer {
   private zoomSessionToken = 0;
   private scrollRaf: number | null = null;
   private scrollRenderTimer: number | null = null;
+  private viewSaveTimer: number | null = null;
   private zoomRenderTimer: number | null = null;
   private lastScrollRenderAt = 0;
   private backgroundPausedUntil = 0;
@@ -154,6 +155,7 @@ export class DocumentViewer {
           this.syncWindow();
           this.cancelOffscreenPendingRenders();
           this.renderVisiblePages(true, false);
+          this.scheduleSaveViewState();
         }, 75);
       },
       { passive: true }
@@ -851,6 +853,49 @@ export class DocumentViewer {
     store.setZoom(clamped);
   }
 
+  getViewState(): SavedViewState | null {
+    const doc = store.doc;
+    if (!doc || this.hostList.length === 0) return null;
+    const idx = Math.max(0, Math.min(this.hostList.length - 1, store.currentPageIndex));
+    const pageTop = this.getPageTop(idx);
+    const pageH = Math.max(1, this.getPageHeight(idx));
+    const pageRelY = Math.max(-0.25, Math.min(1.2, (this.el.scrollTop - pageTop) / pageH));
+    const host = this.hostList[idx];
+    const pageW = Math.max(1, this.refWidth * store.zoom);
+    const pageLeft = host?.wrapper.isConnected ? host.wrapper.offsetLeft : 0;
+    const pageRelX =
+      this.el.scrollLeft > 1 ? Math.max(0, Math.min(1, (this.el.scrollLeft - pageLeft) / pageW)) : 0;
+    return {
+      pageIndex: idx,
+      pageRelY: Math.round(pageRelY * 10000) / 10000,
+      zoom: store.zoom,
+      pageRelX: Math.round(pageRelX * 10000) / 10000,
+      vw: window.innerWidth,
+      vh: window.innerHeight,
+      updatedAt: Date.now(),
+    };
+  }
+
+  saveViewStateNow(): void {
+    if (this.viewSaveTimer !== null) {
+      window.clearTimeout(this.viewSaveTimer);
+      this.viewSaveTimer = null;
+    }
+    const doc = store.doc;
+    if (!doc) return;
+    const state = this.getViewState();
+    if (state) saveDocViewState(doc.id, state);
+  }
+
+  private scheduleSaveViewState(): void {
+    if (!store.doc) return;
+    if (this.viewSaveTimer !== null) window.clearTimeout(this.viewSaveTimer);
+    this.viewSaveTimer = window.setTimeout(() => {
+      this.viewSaveTimer = null;
+      this.saveViewStateNow();
+    }, 280);
+  }
+
   scrollToPage(index: number, destYNorm?: number): void {
     const page = store.doc?.pages[index];
     if (!page) return;
@@ -866,53 +911,19 @@ export class DocumentViewer {
     this.cancelOffscreenPendingRenders();
     store.setCurrentPage(index);
     this.renderVisiblePages();
-  }
-
-  /** Show Page 1's cached Home thumbnail immediately on frame 0 while a large recent PDF loads from IndexedDB. */
-  showLoadingPreview(thumbnailDataUrl: string): void {
-    const baseW = 612;
-    const baseH = 792;
-    const zoom = Math.round(this.computeFitWidth(baseW, 1.25) * 100) / 100;
-    this.currentZoom = zoom;
-    this.windowEl.style.gap = `${(20 * zoom).toFixed(2)}px`;
-    this.windowEl.style.setProperty('--virt-top', '0px');
-    this.windowEl.style.setProperty('--virt-bottom', '0px');
-
-    const wrapper = document.createElement('div');
-    wrapper.className = 'pdf-page is-preview-placeholder';
-    wrapper.style.width = `${(baseW * zoom).toFixed(2)}px`;
-    wrapper.style.height = `${(baseH * zoom).toFixed(2)}px`;
-
-    if (thumbnailDataUrl) {
-      const img = document.createElement('img');
-      img.className = 'pdf-preview-img';
-      img.src = thumbnailDataUrl;
-      img.alt = '';
-      img.decoding = 'sync';
-      img.onload = () => {
-        if (!wrapper.isConnected || img.naturalWidth < 10) return;
-        const aspectH = Math.round((img.naturalHeight / img.naturalWidth) * baseW);
-        wrapper.style.height = `${(aspectH * zoom).toFixed(2)}px`;
-      };
-      wrapper.appendChild(img);
-    }
-
-    this.mountedStart = 0;
-    this.mountedEnd = -1;
-    this.windowEl.replaceChildren(wrapper);
-    this.el.scrollTop = 0;
+    this.scheduleSaveViewState();
   }
 
   async rebuildPages(
     options: {
       preservePage?: boolean;
       fitInitialZoom?: boolean;
-      previewDataUrl?: string;
+      savedView?: SavedViewState | null;
       onZoomReady?: () => void;
       onFirstPaint?: () => void;
     } = {}
   ): Promise<void> {
-    const { preservePage = false, fitInitialZoom = false, previewDataUrl, onZoomReady, onFirstPaint } = options;
+    const { preservePage = false, fitInitialZoom = false, savedView = null, onZoomReady, onFirstPaint } = options;
     const token = ++this.rebuildToken;
     const targetPageIndex = store.currentPageIndex;
 
@@ -1018,9 +1029,19 @@ export class DocumentViewer {
       };
     });
 
-    // Set initial fit-width zoom BEFORE creating wrappers & starting canvas renders (no double-render race!)
+    // Set initial zoom BEFORE creating wrappers & starting canvas renders (no double-render race!):
+    // If reopening on the same viewport class/width, restore saved zoom; otherwise fit cleanly to width.
+    const curVw = window.innerWidth;
+    const sameViewport =
+      Boolean(savedView) &&
+      Math.abs(savedView!.vw - curVw) <= 48 &&
+      (savedView!.vw <= 768) === (curVw <= 768);
     if (fitInitialZoom && sizes.length > 0) {
-      store.zoom = Math.round(this.computeFitWidth(this.refWidth, 1.25) * 100) / 100;
+      if (sameViewport && savedView && savedView.zoom >= 0.25 && savedView.zoom <= 3) {
+        store.zoom = savedView.zoom;
+      } else {
+        store.zoom = Math.round(this.computeFitWidth(this.refWidth, 1.25) * 100) / 100;
+      }
       onZoomReady?.();
     }
     this.currentZoom = store.zoom;
@@ -1066,14 +1087,6 @@ export class DocumentViewer {
       wrapper.dataset.pageIndex = String(i);
       wrapper.style.setProperty('--base-w', `${width}px`);
       wrapper.style.setProperty('--base-h', `${height}px`);
-      if (i === 0 && previewDataUrl) {
-        const previewImg = document.createElement('img');
-        previewImg.className = 'pdf-preview-img';
-        previewImg.src = previewDataUrl;
-        previewImg.alt = '';
-        previewImg.decoding = 'sync';
-        wrapper.appendChild(previewImg);
-      }
 
       // Canonical 1:1 PDF-point stage (mounted lazily on active pages so 4,000-page books have ~10 DOM layers, not 4,000)
       const stage = document.createElement('div');
@@ -1151,16 +1164,28 @@ export class DocumentViewer {
     this.recomputeLayoutMetrics(0);
 
     let initialScrollTop = this.el.scrollTop;
-    if (preservePage && targetPageIndex > 0 && targetPageIndex < sizes.length) {
+    let initialScrollLeft = 0;
+    if (savedView && !preservePage && sizes.length > 0) {
+      const clampedIdx = Math.max(0, Math.min(sizes.length - 1, savedView.pageIndex));
+      const relY = Math.max(-0.15, Math.min(1.0, savedView.pageRelY || 0));
+      initialScrollTop = Math.max(0, this.getPageTop(clampedIdx) + relY * this.getPageHeight(clampedIdx));
+      if (sameViewport && savedView.pageRelX > 0) {
+        const padX = window.innerWidth <= 768 ? 10 : 32;
+        const pageW = this.refWidth * store.zoom;
+        const maxLeft = Math.max(0, padX + pageW + padX - this.el.clientWidth);
+        initialScrollLeft = Math.max(0, Math.min(maxLeft, padX + savedView.pageRelX * pageW));
+      }
+    } else if (preservePage && targetPageIndex > 0 && targetPageIndex < sizes.length) {
       initialScrollTop = Math.max(0, this.getPageTop(targetPageIndex) - 20);
     } else if (!preservePage) {
       initialScrollTop = 0;
     }
     this.mountedStart = 0;
     this.mountedEnd = -1;
+    this.suppressScrollBadgeUntil = performance.now() + 200;
     this.syncWindow(true, initialScrollTop);
     this.el.scrollTop = initialScrollTop;
-    if (!preservePage) this.el.scrollLeft = 0;
+    if (!preservePage) this.el.scrollLeft = initialScrollLeft;
 
     this.syncCursorClass();
     if (this.searchMatchesByPage.size > 0) {
@@ -1373,8 +1398,10 @@ export class DocumentViewer {
         this.el.scrollLeft = 0;
       }
       this.syncActivePageFromScroll();
+      this.scheduleSaveViewState();
     } else {
       this.syncWindow(false, undefined, zoom);
+      this.scheduleSaveViewState();
     }
 
     // Re-clamp any visible selection pill for the new zoom (O(mountedStages), never scanning 4,000 pages)
@@ -1669,7 +1696,6 @@ export class DocumentViewer {
           oldCanvas.height = 0;
           oldCanvas.remove();
         }
-        host.wrapper.querySelector('.pdf-preview-img')?.remove();
         this.stashPreviewCache(host, nextCanvas);
         this.mountStage(host);
       } else if (host.pendingCanvas === nextCanvas) {

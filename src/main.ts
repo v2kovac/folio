@@ -1,5 +1,5 @@
 import './styles.css';
-import { store, uid } from './state';
+import { loadDocViewState, store, uid } from './state';
 import { getTheme, toggleTheme } from './storage';
 import {
   clearPdfProxyCache,
@@ -157,6 +157,7 @@ const openSignatureStudio = () => {
 };
 
 const viewer = new DocumentViewer(openSignatureStudio);
+store.setBeforeCloseHook(() => viewer.saveViewStateNow());
 const sidebar = new PageSidebar(
   (index) => viewer.scrollToPage(index),
   () => mergeInput.click()
@@ -379,33 +380,11 @@ async function openSamplePdf(): Promise<void> {
   await openPdfBuffer('Sample Sign-Off Form.pdf', buf);
 }
 
-let activePreviewThumb: string | null = null;
-
 async function openRecent(id: string): Promise<void> {
   openingDocument = true;
-  const summary = store.recentDocs.find((d) => d.id === id);
-  // Transition IMMEDIATELY on frame 0 using the already-cached Page 1 thumbnail (0ms tap lag, zero white flash!)
-  if (summary?.thumbnailDataUrl) {
-    activePreviewThumb = summary.thumbnailDataUrl;
-    awaitingFirstPaint = false;
-    appEl.classList.add('has-doc');
-    appEl.querySelectorAll<HTMLElement>('.doc-only').forEach((el) => {
-      el.hidden = false;
-    });
-    editorShellEl.hidden = false;
-    sidebar.el.classList.toggle('is-collapsed', !store.sidebarOpen);
-    homeView.el.classList.remove('is-covering');
-    homeView.el.hidden = true;
-    toolDockEl.hidden = !store.toolbarOpen;
-    docTitleInput.value = summary.name;
-    document.title = `${summary.name} — Folio`;
-    viewer.el.classList.remove('is-opening');
-    viewer.showLoadingPreview(summary.thumbnailDataUrl);
-  }
   try {
     const ok = await store.openRecentById(id);
     if (!ok) {
-      activePreviewThumb = null;
       syncShell();
       showToast('Document not found');
     }
@@ -1088,8 +1067,7 @@ store.subscribe((kind) => {
     syncUrlWithDoc(store.doc?.id ?? null);
     findBar.close(true);
     clearSearchIndexCache();
-    const previewUrl = store.doc ? activePreviewThumb ?? store.doc.thumbnailDataUrl ?? '' : '';
-    activePreviewThumb = null;
+    const savedView = store.doc ? loadDocViewState(store.doc.id) : null;
     if (!store.doc) {
       awaitingFirstPaint = false;
       clearPdfProxyCache();
@@ -1097,15 +1075,12 @@ store.subscribe((kind) => {
         void applyAppUpdate();
         return;
       }
-    } else if (!previewUrl) {
-      // No cached thumbnail (brand-new upload / sample): hold Home cleanly until Page 1 paints (~30-60ms)
+    } else {
+      // Hold Home cleanly until the real crisp PDFium page(s) finish painting (~30-60ms, zero blurry preview shift!)
       awaitingFirstPaint = true;
       if (!homeView.el.hidden) {
         homeView.el.classList.add('is-covering');
       }
-    } else {
-      // Cached thumbnail already visible on frame 0: never cover or hide the viewer while Retina Page 1 paints
-      awaitingFirstPaint = false;
     }
     syncShell();
     sidebar.render(true);
@@ -1124,7 +1099,7 @@ store.subscribe((kind) => {
     void viewer
       .rebuildPages({
         fitInitialZoom: true,
-        previewDataUrl: previewUrl || undefined,
+        savedView,
         onZoomReady: () => {
           lastZoom = store.zoom;
         },
@@ -1269,9 +1244,16 @@ if ('serviceWorker' in navigator && import.meta.env.PROD) {
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') {
       void swReg?.update().catch(() => {});
+    } else {
+      viewer.saveViewStateNow();
     }
   });
+} else {
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') viewer.saveViewStateNow();
+  });
 }
+window.addEventListener('pagehide', () => viewer.saveViewStateNow());
 
 // Prevent browser page-level pinch-zoom (top bar / dock) on both iOS and desktop trackpads when a doc is open
 document.addEventListener('gesturestart', (e) => e.preventDefault(), { passive: false });

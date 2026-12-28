@@ -721,9 +721,47 @@ try {
 
     await page.locator('.recent-card', { hasText: 'Signed Contract' }).first().click();
     await page.waitForSelector('.pdf-form-input[data-field-name="full_name"]');
-    await page.waitForFunction(() => document.querySelectorAll('.pdf-preview-img').length === 0);
     assert.equal(await page.locator('.pdf-form-input[data-field-name="full_name"]').inputValue(), 'Jane Doe');
-    assert.ok((await page.locator('.pdf-page').first().locator('.overlay-item').count()) >= 5);
+    const ovBeforeUndo = await page.locator('.pdf-page').first().locator('.overlay-item').count();
+    assert.ok(ovBeforeUndo >= 5);
+
+    // Cross-session Undo/Redo: undo stack must persist across Home + full reload!
+    assert.equal(await page.locator('[data-undo]').isDisabled(), false, 'Undo button must stay enabled across sessions');
+    await page.click('[data-undo]');
+    await page.waitForTimeout(100);
+    await page.click('[data-redo]');
+    await page.waitForTimeout(100);
+    assert.equal(await page.locator('.pdf-page').first().locator('.overlay-item').count(), ovBeforeUndo, 'Cross-session Undo + Redo must restore exact overlays');
+
+    // Cross-session view state resume: jump to Page 2, zoom to 130%, go Home, reload, reopen -> resumes on Page 2 at 130%!
+    await page.locator('.thumb-card').nth(1).click();
+    await page.waitForTimeout(120);
+    await runCommand('Actual Size', 'Actual Size (100%)');
+    await page.click('[data-zoom-in]');
+    await page.click('[data-zoom-in]');
+    assert.equal(await page.locator('[data-zoom-fit]').innerText(), '130%');
+    const savedScrollTop = await page.evaluate(() => document.querySelector('.viewer-scroll').scrollTop);
+    assert.ok(savedScrollTop > 400, `Expected scrolled onto Page 2 before leaving, got scrollTop=${savedScrollTop}`);
+
+    await page.click('[data-home]');
+    await page.waitForSelector('.recent-card');
+    await page.reload({ waitUntil: 'networkidle' });
+    await page.waitForSelector('.recent-card');
+    await page.locator('.recent-card', { hasText: 'Signed Contract' }).first().click();
+    await page.waitForSelector('.pdf-page[data-page-index="1"] canvas:not(.is-pending)');
+    assert.equal(await page.locator('[data-zoom-fit]').innerText(), '130%', 'Reopening doc on same viewport must resume saved zoom');
+    assert.equal(
+      await page.locator('.thumb-card').nth(1).evaluate((el) => el.classList.contains('is-active')),
+      true,
+      'Reopening doc must resume directly on Page 2'
+    );
+    const resumedScrollTop = await page.evaluate(() => document.querySelector('.viewer-scroll').scrollTop);
+    assert.ok(Math.abs(resumedScrollTop - savedScrollTop) < 40, `Expected resumed scrollTop ~${savedScrollTop}, got ${resumedScrollTop}`);
+
+    // Return to Page 1 + Fit Width so URL routing check verifies Page 1 form cleanly
+    await page.locator('.thumb-card').first().click();
+    await runCommand('Fit Page to Width', 'Fit Page to Width');
+    await page.waitForSelector('.pdf-form-input[data-field-name="full_name"]');
 
     // URL routing: open doc sets ?doc=<id>, reload stays in the same doc, Back returns to Home, Forward re-opens it
     assert.ok(new globalThis.URL(page.url()).searchParams.get('doc'), 'Opening a doc must set ?doc=<id> in URL');

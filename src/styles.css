@@ -987,17 +987,6 @@ body:has(.toast.is-visible) .scroll-page-badge {
   border-radius: 3px;
 }
 
-.pdf-preview-img {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  object-fit: contain;
-  display: block;
-  border-radius: 3px;
-  pointer-events: none;
-}
-
 .pdf-canvas.is-pending {
   position: absolute;
   inset: 0;
