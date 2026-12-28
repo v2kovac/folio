@@ -1215,7 +1215,7 @@ export class DocumentViewer {
           handle.addEventListener('pointerup', finishResize);
           handle.addEventListener('pointercancel', finishResize);
         });
-        const pill = this.buildSelectionPill(ov, el);
+        const pill = this.buildSelectionPill(ov, el, host);
         el.appendChild(handle);
         el.appendChild(pill);
         host.overlayLayer.appendChild(el);
@@ -1247,7 +1247,7 @@ export class DocumentViewer {
     }
   }
 
-  private buildSelectionPill(ov: OverlayItem, hostEl: HTMLElement): HTMLDivElement {
+  private buildSelectionPill(ov: OverlayItem, hostEl: HTMLElement, host: PageHost): HTMLDivElement {
     const pill = document.createElement('div');
     pill.className = `overlay-pill${ov.y < 0.09 ? ' is-below' : ''}`;
     pill.addEventListener('pointerdown', (e) => {
@@ -1255,16 +1255,10 @@ export class DocumentViewer {
       e.preventDefault();
     });
 
-    const commitEditingText = () => {
-      const ed = hostEl.querySelector<HTMLElement>('.overlay-text-edit');
-      if (ed && ed.isContentEditable) {
-        ed.contentEditable = 'false';
-        ed.classList.remove('is-editing');
-        ed.blur();
-      }
-    };
-
     if (ov.type === 'text') {
+      const getLatestText = (): TextOverlay =>
+        (store.doc?.overlays.find((o) => o.id === ov.id) as TextOverlay | undefined) ?? ov;
+
       const edit = document.createElement('button');
       edit.type = 'button';
       edit.className = 'pill-btn';
@@ -1278,30 +1272,46 @@ export class DocumentViewer {
           ed.focus();
         }
       });
-      const dec = this.pillBtn('A-', 'Smaller font', () => {
-        commitEditingText();
-        store.updateOverlay(ov.id, { fontSize: Math.max(8, ov.fontSize - 2) }, true);
-      });
-      const inc = this.pillBtn('A+', 'Larger font', () => {
-        commitEditingText();
-        store.updateOverlay(ov.id, { fontSize: Math.min(48, ov.fontSize + 2) }, true);
-      });
-      const bold = this.pillBtn('B', 'Toggle bold', () => {
-        commitEditingText();
-        store.updateOverlay(ov.id, { fontWeight: ov.fontWeight === 'bold' ? 'normal' : 'bold' }, true);
-      });
-      if (ov.fontWeight === 'bold') bold.classList.add('is-active');
-      pill.append(edit, dec, inc, bold);
+
+      const dotButtons: Array<{ color: string; el: HTMLButtonElement }> = [];
+      let boldBtn!: HTMLButtonElement;
+
+      const applyTextStyle = (patch: Partial<TextOverlay>) => {
+        store.updateOverlay(ov.id, patch, true);
+        const updated = getLatestText();
+        const ed = hostEl.querySelector<HTMLElement>('.overlay-text-edit');
+        if (ed && ed.isContentEditable) {
+          ed.style.fontSize = `${updated.fontSize * (host.baseHeight / 792)}px`;
+          ed.style.fontWeight = updated.fontWeight;
+          ed.style.color = updated.color;
+          boldBtn.classList.toggle('is-active', updated.fontWeight === 'bold');
+          for (const d of dotButtons) {
+            d.el.classList.toggle('is-active', updated.color === d.color);
+          }
+        }
+      };
+
+      const dec = this.pillBtn('A-', 'Smaller font', () =>
+        applyTextStyle({ fontSize: Math.max(8, getLatestText().fontSize - 2) })
+      );
+      const inc = this.pillBtn('A+', 'Larger font', () =>
+        applyTextStyle({ fontSize: Math.min(48, getLatestText().fontSize + 2) })
+      );
+      boldBtn = this.pillBtn('B', 'Toggle bold', () =>
+        applyTextStyle({ fontWeight: getLatestText().fontWeight === 'bold' ? 'normal' : 'bold' })
+      );
+      if (ov.fontWeight === 'bold') boldBtn.classList.add('is-active');
+      pill.append(edit, dec, inc, boldBtn);
 
       for (const c of TEXT_COLORS) {
         const dot = document.createElement('button');
         dot.type = 'button';
         dot.className = `pill-dot${ov.color === c ? ' is-active' : ''}`;
         dot.style.background = c;
-        dot.addEventListener('click', () => {
-          commitEditingText();
-          store.updateOverlay(ov.id, { color: c }, true);
-        });
+        dot.dataset.color = c;
+        dot.title = `Color ${c}`;
+        dot.addEventListener('click', () => applyTextStyle({ color: c }));
+        dotButtons.push({ color: c, el: dot });
         pill.appendChild(dot);
       }
     } else if (ov.type === 'highlight') {
@@ -1310,6 +1320,8 @@ export class DocumentViewer {
         dot.type = 'button';
         dot.className = `pill-dot${ov.color === c ? ' is-active' : ''}`;
         dot.style.background = c;
+        dot.dataset.color = c;
+        dot.title = `Highlight ${c}`;
         dot.addEventListener('click', () => store.updateOverlay(ov.id, { color: c }, true));
         pill.appendChild(dot);
       }
@@ -1332,7 +1344,13 @@ export class DocumentViewer {
     dup.title = 'Duplicate';
     dup.innerHTML = iconSvg('copy', 13);
     dup.addEventListener('click', () => {
-      commitEditingText();
+      const ed = hostEl.querySelector<HTMLElement>('.overlay-text-edit');
+      if (ed && ed.isContentEditable) {
+        if (!ed.innerText.trim()) return;
+        ed.contentEditable = 'false';
+        ed.classList.remove('is-editing');
+        ed.blur();
+      }
       store.duplicateSelectedOverlay();
     });
 
@@ -1342,7 +1360,12 @@ export class DocumentViewer {
     del.title = 'Delete';
     del.innerHTML = iconSvg('trash', 13);
     del.addEventListener('click', () => {
-      commitEditingText();
+      const ed = hostEl.querySelector<HTMLElement>('.overlay-text-edit');
+      if (ed && ed.isContentEditable) {
+        ed.contentEditable = 'false';
+        ed.classList.remove('is-editing');
+        ed.blur();
+      }
       store.deleteOverlay(ov.id);
     });
 

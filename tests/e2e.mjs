@@ -176,21 +176,42 @@ try {
     const box = await p1.boundingBox();
     assert.ok(box);
 
-    // Text tool — also verify clicking Bold in floating pill while actively typing works on the first click!
+    // Text tool:
+    // 1) Clicking Red dot, Bold, A+, A- BEFORE typing must keep the empty text box alive & focused!
     await runCommand('Add Text', 'Add Text');
     await page.mouse.click(box.x + 12, box.y + box.height * 0.14);
-    await page.keyboard.type('Approved Note');
     const pillBox = await p1.locator('.overlay-item.is-text .overlay-pill').boundingBox();
     const viewerBox = await page.locator('.viewer-scroll').boundingBox();
     assert.ok(pillBox && viewerBox && pillBox.x >= viewerBox.x, `Selection pill must clamp inside viewport, got pill.x=${pillBox?.x} vs viewer.x=${viewerBox?.x}`);
+
+    await p1.locator('.overlay-item.is-text .pill-dot[data-color="#dc2626"]').click();
+    assert.equal(await p1.locator('.overlay-item.is-text').count(), 1, 'Clicking Red dot on an empty text box must NOT delete it');
     await p1.locator('.overlay-item.is-text .pill-btn[title="Toggle bold"]').click();
-    assert.equal(
-      await p1.locator('.overlay-item.is-text .overlay-text-edit').evaluate((el) => el.style.fontWeight),
-      'bold',
-      'Clicking Bold in floating pill while typing must apply on the very first click'
-    );
+    await p1.locator('.overlay-item.is-text .pill-btn[title="Larger font"]').click();
+    await p1.locator('.overlay-item.is-text .pill-btn[title="Larger font"]').click();
+    await p1.locator('.overlay-item.is-text .pill-btn[title="Smaller font"]').click();
+    // Focus must still be inside the text editor so typing works immediately!
+    await page.keyboard.type('Approved Note');
+    const textStyle = await p1.locator('.overlay-item.is-text .overlay-text-edit').evaluate((el) => ({
+      text: el.innerText,
+      color: el.style.color,
+      weight: el.style.fontWeight,
+      fontSize: parseFloat(el.style.fontSize),
+    }));
+    assert.equal(textStyle.text, 'Approved Note', 'Typing after clicking pill style buttons must go straight into the text box');
+    assert.equal(textStyle.weight, 'bold', 'Bold must be applied');
+    assert.ok(textStyle.color.includes('220'), `Red color must be applied, got ${textStyle.color}`);
+    assert.ok(textStyle.fontSize >= 14.5, `Font size should have grown to ~15px, got ${textStyle.fontSize}`);
     await page.mouse.click(box.x + 10, box.y + 10);
     assert.equal(await p1.locator('.overlay-item.is-text').count(), 1);
+
+    // 2) Clicking away from an untouched empty text box should clean it up automatically
+    await runCommand('Add Text', 'Add Text');
+    await page.mouse.click(box.x + box.width * 0.5, box.y + box.height * 0.14);
+    assert.equal(await p1.locator('.overlay-item.is-text').count(), 2);
+    await page.mouse.click(box.x + 10, box.y + 10);
+    assert.equal(await p1.locator('.overlay-item.is-text').count(), 1, 'Clicking away from an empty text box should remove it');
+
     assert.equal(
       await page.locator('.thumb-badge').count(),
       0,
@@ -202,10 +223,16 @@ try {
     await page.mouse.click(box.x + box.width * 0.65, box.y + 180);
     assert.equal(await p1.locator('.overlay-item.is-text').count(), 2);
 
-    // Checkmark tool
+    // Checkmark tool + test symbol switcher pills (cross, dot, check)
     await runCommand('Place Checkmark', 'Place Checkmark');
     await page.mouse.click(box.x + box.width * 0.85, box.y + 120);
     assert.equal(await p1.locator('.overlay-item.is-check').count(), 1);
+    await p1.locator('.overlay-item.is-check .pill-btn[title="cross"]').click();
+    assert.equal(await p1.locator('.overlay-item.is-check .overlay-check-svg line').count(), 2, 'Cross pill must render X lines');
+    await p1.locator('.overlay-item.is-check .pill-btn[title="dot"]').click();
+    assert.equal(await p1.locator('.overlay-item.is-check .overlay-check-svg circle').count(), 1, 'Dot pill must render circle');
+    await p1.locator('.overlay-item.is-check .pill-btn[title="check"]').click();
+    assert.equal(await p1.locator('.overlay-item.is-check .overlay-check-svg polyline').count(), 1, 'Check pill must render checkmark');
 
     // Sign tool -> modal -> Esc closes -> reopen via Manage -> Type signature -> place
     await runCommand('Sign Document', 'Sign Document');
@@ -220,7 +247,7 @@ try {
     await page.mouse.click(box.x + box.width * 0.3, box.y + 240);
     await p1.locator('.overlay-item.is-signature').waitFor({ state: 'visible' });
 
-    // Highlight drag — verify selection pill stays crisp at opacity 1 (not dimmed to 0.36)
+    // Highlight drag — verify selection pill stays crisp at opacity 1 & color switching works
     await runCommand('Highlight', 'Highlight');
     await page.mouse.move(box.x + box.width * 0.12, box.y + 80);
     await page.mouse.down();
@@ -229,6 +256,9 @@ try {
     assert.equal(await p1.locator('.overlay-item.is-highlight').count(), 1);
     const hlOpacity = await p1.locator('.overlay-item.is-highlight').evaluate((el) => getComputedStyle(el).opacity);
     assert.equal(hlOpacity, '1', 'Highlight overlay wrapper/pill must stay opacity 1 while fill is translucent');
+    await p1.locator('.overlay-item.is-highlight .pill-dot[data-color="#f9a8d4"]').click();
+    const hlBg = await p1.locator('.overlay-item.is-highlight .overlay-highlight-fill').evaluate((el) => el.style.background);
+    assert.ok(hlBg.includes('249'), `Highlight color dot must update fill color, got ${hlBg}`);
 
     // Whiteout drag
     await runCommand('Whiteout', 'Whiteout / Cover');
@@ -247,8 +277,28 @@ try {
     await page.mouse.up();
     assert.equal(await p1.locator('.overlay-item.is-ink').count(), 1);
 
-    // Select, Duplicate, Delete, Undo, Redo
+    // Select, Drag-to-move, Resize handle, Duplicate, Delete, Undo, Redo
     await runCommand('Select / Fill', 'Select / Fill Forms');
+    const sigLoc = p1.locator('.overlay-item.is-signature').first();
+    await sigLoc.click();
+    const sigBefore = await sigLoc.boundingBox();
+    assert.ok(sigBefore);
+    await page.mouse.move(sigBefore.x + sigBefore.width / 2, sigBefore.y + sigBefore.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(sigBefore.x + sigBefore.width / 2 + 40, sigBefore.y + sigBefore.height / 2 + 25);
+    await page.mouse.up();
+    const sigMoved = await sigLoc.boundingBox();
+    assert.ok(sigMoved.x > sigBefore.x + 20, 'Dragging overlay must move it');
+
+    const handleBox = await sigLoc.locator('.resize-handle').boundingBox();
+    assert.ok(handleBox);
+    await page.mouse.move(handleBox.x + handleBox.width / 2, handleBox.y + handleBox.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(handleBox.x + handleBox.width / 2 + 35, handleBox.y + handleBox.height / 2 + 20);
+    await page.mouse.up();
+    const sigResized = await sigLoc.boundingBox();
+    assert.ok(sigResized.width > sigMoved.width + 15, 'Dragging resize handle must enlarge overlay');
+
     const beforeTotal = await p1.locator('.overlay-item').count();
     await p1.locator('.overlay-item.is-check').first().click();
     await runCommand('Duplicate Selected', 'Duplicate Selected Item');
