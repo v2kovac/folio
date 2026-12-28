@@ -15,6 +15,7 @@ export class PageSidebar {
   private windowEl: HTMLDivElement;
   private onJumpToPage: (index: number) => void;
   private onMergeClick: () => void;
+  private onGoToPage: () => void;
   private dragFromIndex: number | null = null;
   private mountedCards = new Map<number, HTMLDivElement>();
   private thumbCache = new Map<string, HTMLCanvasElement>();
@@ -29,16 +30,17 @@ export class PageSidebar {
   private templateCard: HTMLDivElement | null = null;
   private templateCanDelete = false;
 
-  constructor(onJumpToPage: (index: number) => void, onMergeClick: () => void) {
+  constructor(onJumpToPage: (index: number) => void, onMergeClick: () => void, onGoToPage: () => void) {
     this.onJumpToPage = onJumpToPage;
     this.onMergeClick = onMergeClick;
+    this.onGoToPage = onGoToPage;
 
     this.el = document.createElement('aside');
     this.el.className = 'sidebar';
     this.el.innerHTML = `
       <div class="sidebar-header">
         <span class="sidebar-title">Pages</span>
-        <span class="sidebar-count" data-count></span>
+        <button type="button" class="sidebar-count" data-count title="Go to page (G)" aria-label="Go to page"></button>
       </div>
       <div class="sidebar-list">
         <div class="sidebar-window"></div>
@@ -54,6 +56,12 @@ export class PageSidebar {
     this.listEl = this.el.querySelector('.sidebar-list')!;
     this.windowEl = this.el.querySelector('.sidebar-window')!;
     this.el.querySelector('[data-merge]')!.addEventListener('click', () => this.onMergeClick());
+    this.el.querySelector('[data-count]')!.addEventListener('click', () => {
+      if (window.innerWidth <= 768 && store.sidebarOpen) {
+        store.toggleSidebar();
+      }
+      this.onGoToPage();
+    });
     this.bindListEvents();
 
     this.listEl.addEventListener(

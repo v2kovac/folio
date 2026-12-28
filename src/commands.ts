@@ -15,6 +15,7 @@ export interface CommandActions {
   fitWidth: () => void;
   toggleTheme: () => void;
   promptRename: () => void;
+  openGoToPage: () => void;
   jumpToPage: (index: number) => void;
   likeDev: () => void;
   reportIssue: () => void;
@@ -349,6 +350,17 @@ export function buildCommands(actions: CommandActions): CommandItem[] {
       icon: 'trash',
       when: canDeletePage,
       run: () => store.deletePage(store.currentPageIndex),
+    },
+    {
+      id: 'page.goto',
+      title: 'Go to Page…',
+      subtitle: 'Jump directly to any page number',
+      category: 'Pages',
+      keywords: ['jump', 'goto', 'go to page', 'page number', 'skip'],
+      shortcut: 'G',
+      icon: 'file-text',
+      when: () => Boolean(store.doc && store.doc.pages.length > 1),
+      run: () => actions.openGoToPage(),
     },
     {
       id: 'page.prev',

@@ -63,6 +63,11 @@ export class DocumentViewer {
   private previewCache = new Map<string, { canvas: HTMLCanvasElement; scale: number }>();
   private lastCacheDocId: string | null = null;
   private pageBadgeEl: HTMLDivElement;
+  private pageBadgeBtn: HTMLButtonElement;
+  private pageBadgeForm: HTMLFormElement;
+  private pageBadgeInput: HTMLInputElement;
+  private pageBadgeTotalEl: HTMLSpanElement;
+  private pageBadgeEditing = false;
   private pageBadgeTimer: number | null = null;
   private onNeedSignature: () => void;
   private rebuildToken = 0;
@@ -100,7 +105,43 @@ export class DocumentViewer {
 
     this.pageBadgeEl = document.createElement('div');
     this.pageBadgeEl.className = 'scroll-page-badge';
-    this.pageBadgeEl.setAttribute('aria-hidden', 'true');
+    this.pageBadgeEl.innerHTML = `
+      <button type="button" class="scroll-page-btn" title="Click to jump to a page (G)" aria-label="Go to page"></button>
+      <form class="scroll-page-form" hidden>
+        <span class="scroll-page-prefix">Page</span>
+        <input class="scroll-page-input" type="text" inputmode="numeric" pattern="[0-9]*" autocomplete="off" aria-label="Page number" />
+        <span class="scroll-page-total"></span>
+        <button type="submit" class="scroll-page-go" title="Jump to page" aria-label="Jump to page">→</button>
+      </form>
+    `;
+    this.pageBadgeBtn = this.pageBadgeEl.querySelector('.scroll-page-btn')!;
+    this.pageBadgeForm = this.pageBadgeEl.querySelector('.scroll-page-form')!;
+    this.pageBadgeInput = this.pageBadgeEl.querySelector('.scroll-page-input')!;
+    this.pageBadgeTotalEl = this.pageBadgeEl.querySelector('.scroll-page-total')!;
+
+    this.pageBadgeBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.openGoToPage();
+    });
+    this.pageBadgeForm.addEventListener('submit', (e) => {
+      e.preventDefault();
+      this.commitGoToPage();
+    });
+    this.pageBadgeInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        this.closeGoToPage();
+      }
+    });
+    this.pageBadgeInput.addEventListener('blur', () => {
+      // Allow clicking the submit button before closing on blur
+      window.setTimeout(() => {
+        if (this.pageBadgeEditing && !this.pageBadgeForm.contains(document.activeElement)) {
+          this.closeGoToPage();
+        }
+      }, 90);
+    });
     this.el.appendChild(this.pageBadgeEl);
 
     this.el.addEventListener('pointerdown', (e) => {
@@ -162,16 +203,65 @@ export class DocumentViewer {
     );
   }
 
-  private showScrollPageBadge(): void {
+  private showScrollPageBadge(durationMs = 1500): void {
     const total = this.hostList.length;
-    if (total <= 3) return;
-    this.pageBadgeEl.textContent = `Page ${store.currentPageIndex + 1} of ${total}`;
+    if (total <= 3 && !this.pageBadgeEditing) return;
+    if (this.pageBadgeEditing) return;
+    this.pageBadgeBtn.textContent = `Page ${store.currentPageIndex + 1} of ${total}`;
     this.pageBadgeEl.classList.add('is-visible');
     if (this.pageBadgeTimer !== null) window.clearTimeout(this.pageBadgeTimer);
     this.pageBadgeTimer = window.setTimeout(() => {
       this.pageBadgeTimer = null;
+      if (!this.pageBadgeEditing) {
+        this.pageBadgeEl.classList.remove('is-visible');
+      }
+    }, durationMs);
+  }
+
+  openGoToPage(): void {
+    const total = this.hostList.length;
+    if (total <= 1) return;
+    if (this.pageBadgeTimer !== null) {
+      window.clearTimeout(this.pageBadgeTimer);
+      this.pageBadgeTimer = null;
+    }
+    this.pageBadgeEditing = true;
+    this.pageBadgeBtn.hidden = true;
+    this.pageBadgeForm.hidden = false;
+    this.pageBadgeTotalEl.textContent = `of ${total}`;
+    this.pageBadgeInput.value = String(store.currentPageIndex + 1);
+    this.pageBadgeInput.size = Math.max(2, String(total).length);
+    this.pageBadgeEl.classList.add('is-visible', 'is-editing');
+    this.pageBadgeInput.focus({ preventScroll: true });
+    this.pageBadgeInput.select();
+  }
+
+  private commitGoToPage(): void {
+    const total = this.hostList.length;
+    const raw = this.pageBadgeInput.value.replace(/[^\d]/g, '');
+    const parsed = parseInt(raw, 10);
+    this.closeGoToPage();
+    if (!Number.isNaN(parsed) && total > 0) {
+      const clamped = Math.max(1, Math.min(total, parsed));
+      this.scrollToPage(clamped - 1);
+      this.showScrollPageBadge(1200);
+    }
+  }
+
+  closeGoToPage(): void {
+    if (!this.pageBadgeEditing) return;
+    this.pageBadgeEditing = false;
+    this.pageBadgeInput.blur();
+    this.pageBadgeForm.hidden = true;
+    this.pageBadgeBtn.hidden = false;
+    this.pageBadgeEl.classList.remove('is-editing');
+    const total = this.hostList.length;
+    if (total > 3) {
+      this.pageBadgeBtn.textContent = `Page ${store.currentPageIndex + 1} of ${total}`;
+      this.showScrollPageBadge(900);
+    } else {
       this.pageBadgeEl.classList.remove('is-visible');
-    }, 650);
+    }
   }
 
   private getPreviewCacheKey(host: PageHost): string {
@@ -936,6 +1026,7 @@ export class DocumentViewer {
       this.mountedStages.clear();
       this.clearPreviewCache();
       this.lastCacheDocId = null;
+      this.closeGoToPage();
       this.pageBadgeEl.classList.remove('is-visible');
       this.hosts.clear();
       this.hostList = [];

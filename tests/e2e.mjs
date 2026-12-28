@@ -1557,6 +1557,26 @@ try {
       return c && c.width > 100 && getComputedStyle(c).opacity === '1';
     }, { timeout: 8000 });
 
+    // Tapping the floating page pill opens inline Go to Page and jumps directly to the typed page
+    await wkPage.waitForSelector('.scroll-page-badge.is-visible .scroll-page-btn');
+    await wkPage.click('.scroll-page-btn');
+    await wkPage.waitForSelector('.scroll-page-badge.is-editing .scroll-page-input');
+    await wkPage.fill('.scroll-page-input', '350');
+    await wkPage.keyboard.press('Enter');
+    await wkPage.waitForFunction(() => {
+      const c = document.querySelector('.pdf-page[data-page-index="349"] canvas:not(.is-pending)');
+      return c && c.width > 100 && getComputedStyle(c).opacity === '1';
+    }, { timeout: 8000 });
+    // Jump back to 921 for composited screenshot verification
+    await wkPage.evaluate(() => {
+      const sc = document.querySelector('.viewer-scroll');
+      if (sc) sc.scrollTop = Math.round((sc.scrollHeight - sc.clientHeight) * (920 / 999));
+    });
+    await wkPage.waitForFunction(() => {
+      const c = document.querySelector('.pdf-page[data-page-index="920"] canvas:not(.is-pending)');
+      return c && c.width > 100 && getComputedStyle(c).opacity === '1';
+    }, { timeout: 8000 });
+
     // Verify composited WebKit screenshot on page 921 isn't black or blank!
     const p921Png = await wkPage.locator('.pdf-page[data-page-index="920"]').screenshot({ type: 'png' });
     const p921Px = await wkPage.evaluate(async (b64) => {

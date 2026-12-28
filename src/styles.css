@@ -746,8 +746,21 @@ button:focus:not(:focus-visible) {
 }
 
 .sidebar-count {
-  font-size: 11.5px;
+  font-size: 11px;
+  font-weight: 500;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background: var(--bg-subtle);
   color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  transition: background 0.12s, color 0.12s, border-color 0.12s;
+}
+
+.sidebar-count:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+  border-color: var(--border);
 }
 
 .sidebar-list {
@@ -952,13 +965,14 @@ button:focus:not(:focus-visible) {
   left: 50%;
   transform: translateX(-50%);
   z-index: 25;
-  padding: 4px 11px;
+  display: inline-flex;
+  align-items: center;
   border-radius: 999px;
-  background: rgba(24, 24, 27, 0.82);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  box-shadow: var(--shadow-sm);
+  background: rgba(24, 24, 27, 0.84);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  box-shadow: var(--shadow-md);
   color: #f4f4f5;
   font-size: 11.5px;
   font-weight: 500;
@@ -967,17 +981,97 @@ button:focus:not(:focus-visible) {
   white-space: nowrap;
   pointer-events: none;
   opacity: 0;
-  transition: opacity 0.2s ease;
+  transition: opacity 0.18s ease, background 0.14s ease, border-color 0.14s ease;
+}
+
+/* Keep centered over the PDF canvas when desktop sidebar is visible */
+@media (min-width: 769px) {
+  body:has(.sidebar:not(.is-collapsed)) .scroll-page-badge {
+    left: calc(50% + 98px);
+  }
 }
 
 .scroll-page-badge.is-visible {
   opacity: 1;
+  pointer-events: auto;
 }
 
-/* Hide scroll page pill whenever Find bar or toast is open so they never collide */
-body:has(.find-bar:not([hidden])) .scroll-page-badge,
-body:has(.toast.is-visible) .scroll-page-badge {
+.scroll-page-badge.is-editing {
+  background: rgba(24, 24, 27, 0.94);
+  border-color: rgba(129, 140, 248, 0.65);
+  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.28), 0 0 0 2px rgba(99, 102, 241, 0.22);
+}
+
+.scroll-page-btn {
+  border: none;
+  background: transparent;
+  color: inherit;
+  padding: 5px 12px;
+  border-radius: 999px;
+  font: inherit;
+  cursor: pointer;
+}
+
+.scroll-page-btn:hover {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.scroll-page-form {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 4px 3px 11px;
+}
+
+.scroll-page-prefix,
+.scroll-page-total {
+  color: rgba(244, 244, 245, 0.72);
+  font-size: 11.5px;
+}
+
+.scroll-page-input {
+  width: 52px;
+  height: 24px;
+  padding: 0 6px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  background: rgba(255, 255, 255, 0.1);
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+  outline: none;
+}
+
+.scroll-page-input:focus {
+  border-color: rgba(129, 140, 248, 0.9);
+  background: rgba(255, 255, 255, 0.15);
+}
+
+.scroll-page-go {
+  width: 24px;
+  height: 24px;
+  border-radius: 999px;
+  border: none;
+  background: var(--accent);
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+}
+
+.scroll-page-go:hover {
+  background: var(--accent-hover);
+}
+
+/* Hide passive scroll page pill whenever Find bar is open so they never collide */
+body:has(.find-bar:not([hidden])) .scroll-page-badge:not(.is-editing) {
   opacity: 0;
+  pointer-events: none;
 }
 
 .pdf-canvas {
@@ -1929,9 +2023,9 @@ body:has(.toast.is-visible) .scroll-page-badge {
 
 .toast {
   position: fixed;
-  top: 62px;
+  bottom: 74px;
   left: 50%;
-  transform: translateX(-50%) translateY(-6px);
+  transform: translateX(-50%) translateY(6px);
   padding: 8px 14px;
   border-radius: 9px;
   background: var(--text);
@@ -2218,6 +2312,17 @@ body:has(.toast.is-visible) .scroll-page-badge {
     top: calc(56px + env(safe-area-inset-top, 0px));
   }
 
+  .scroll-page-input {
+    font-size: 16px;
+    height: 28px;
+    width: 60px;
+  }
+
+  .scroll-page-go {
+    width: 28px;
+    height: 28px;
+  }
+
   .mobile-zoom-pill .icon-btn {
     width: 28px;
     height: 28px;
@@ -2387,7 +2492,7 @@ body:has(.toast.is-visible) .scroll-page-badge {
   }
 
   .toast {
-    top: 60px;
+    bottom: calc(114px + env(safe-area-inset-bottom, 0px));
     max-width: calc(100vw - 28px);
     text-align: center;
   }
