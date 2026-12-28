@@ -938,17 +938,23 @@ export class DocumentViewer {
     };
 
     try {
-      for (let i = 0; i < visibleHosts.length; i++) {
-        const vh = visibleHosts[i];
-        await this.ensureCanvasRendered(vh, true);
-        if (token !== this.rebuildToken) return;
-        if (i === 0) revealOnce();
-        void this.ensureTextLayerLoaded(vh);
-        void this.ensureFormsLoaded(vh);
-      }
+      // PRIORITY 0: Paint ALL on-screen pages in parallel with 100% exclusive worker + main-thread access.
+      // Never let Page 1's text layer, form detector, thumbnail JPEG encode, or IndexedDB save cut ahead of visible Page 2!
+      await Promise.all(visibleHosts.map((vh) => this.ensureCanvasRendered(vh, true)));
+      if (token !== this.rebuildToken) return;
+      revealOnce();
     } finally {
       revealOnce();
     }
+
+    // PRIORITY 1: Interactive layers (text selection + forms) ONLY after every visible pixel is painted
+    for (const vh of visibleHosts) {
+      if (token !== this.rebuildToken) return;
+      void this.ensureTextLayerLoaded(vh);
+      void this.ensureFormsLoaded(vh);
+    }
+
+    // PRIORITY 2: Pre-render off-screen buffer pages sequentially
     for (const bh of bufferHosts) {
       if (token !== this.rebuildToken || this.isBackgroundPaused()) return;
       if (!this.isNearViewport(bh, this.getPreRenderMargin())) continue;

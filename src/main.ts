@@ -1132,8 +1132,8 @@ store.subscribe((kind) => {
         },
         onFirstPaint: () => {
           finishFirstPaint();
-          // Snapshot Page 1's live canvas immediately while it's still mounted (before user scrolls & evicts Page 1!)
-          snapshotInitialSave();
+          // Defer thumbnail JPEG encode & IndexedDB save by one frame so freshly painted pages commit to screen first
+          requestAnimationFrame(() => snapshotInitialSave());
         },
       })
       .then(() => {

@@ -928,12 +928,19 @@ try {
 
     await wkPage.goto(URL, { waitUntil: 'networkidle' });
 
-    // 1) Open Sample with ZERO scrolling — verify WebKit's actual composited GPU screenshot shows real non-white ink (and zero black flash!)
+    // 1) Open Sample with ZERO scrolling — verify BOTH visible pages (Page 1 AND Page 2 on mobile 390x844) paint immediately with zero blank Page 2!
+    const tSampleOpen = Date.now();
     await wkPage.click('[data-sample]');
     await wkPage.waitForFunction(() => {
-      const c = document.querySelector('.pdf-page canvas:not(.is-pending)');
-      return c && c.width > 100 && c.height > 100 && getComputedStyle(c).opacity === '1';
+      const pages = Array.from(document.querySelectorAll('.pdf-page'));
+      if (pages.length < 2) return false;
+      return pages.slice(0, 2).every((p) => {
+        const c = p.querySelector('canvas:not(.is-pending)');
+        return c && c.width > 100 && c.height > 100 && getComputedStyle(c).opacity === '1';
+      });
     }, { timeout: 8000 });
+    const sampleBothMs = Date.now() - tSampleOpen;
+    assert.ok(sampleBothMs < (process.env.CI ? 3000 : 1200), `WebKit Sample took ${sampleBothMs}ms to paint BOTH visible pages`);
     await wkPage.waitForSelector('.pdf-page .pdf-text-layer span');
 
     // Capture WebKit's ACTUAL composited framebuffer for Page 1 (catches GPU-process "blank until scroll" bugs!)
