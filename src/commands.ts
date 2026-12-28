@@ -3,6 +3,7 @@ import { store } from './state';
 
 export interface CommandActions {
   openFilePicker: () => void;
+  openRecent: (id: string) => void;
   mergeFilePicker: () => void;
   pasteFromClipboard: () => Promise<void>;
   openSamplePdf: () => Promise<void>;
@@ -116,6 +117,18 @@ export function buildCommands(actions: CommandActions): CommandItem[] {
       when: hasDoc,
       run: () => store.closeDocument(),
     },
+
+    // Recent saved documents (searchable from Home palette)
+    ...store.recentDocs.map((doc) => ({
+      id: `recent.${doc.id}`,
+      title: doc.name,
+      subtitle: `Open saved PDF · ${doc.pageCount} ${doc.pageCount === 1 ? 'page' : 'pages'}`,
+      category: 'Recent' as const,
+      keywords: ['recent', 'open', 'document', 'pdf', doc.name.toLowerCase()],
+      icon: 'file-text',
+      when: () => !store.doc,
+      run: () => actions.openRecent(doc.id),
+    })),
 
     // Tools
     {

@@ -452,9 +452,18 @@ button:focus:not(:focus-visible) {
 
 .recent-header {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
   margin-bottom: 14px;
+}
+
+.recent-title-group {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
 }
 
 .recent-header h2 {
@@ -466,6 +475,61 @@ button:focus:not(:focus-visible) {
 .recent-note {
   font-size: 12px;
   color: var(--text-muted);
+}
+
+.recent-search {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 34px;
+  width: 240px;
+  padding: 0 6px 0 10px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  transition: border-color 0.12s, box-shadow 0.12s;
+}
+
+.recent-search:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+.recent-search-icon {
+  color: var(--text-muted);
+  display: inline-flex;
+  flex-shrink: 0;
+}
+
+.recent-search-input {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  outline: none;
+  color: var(--text);
+  font-size: 13px;
+}
+
+.recent-search-input::-webkit-search-cancel-button {
+  -webkit-appearance: none;
+}
+
+.recent-search-clear {
+  width: 24px;
+  height: 24px;
+  flex-shrink: 0;
+}
+
+.recent-empty {
+  grid-column: 1 / -1;
+  padding: 28px 16px;
+  text-align: center;
+  color: var(--text-muted);
+  font-size: 13.5px;
+  background: var(--bg-surface);
+  border: 1px dashed var(--border);
+  border-radius: 12px;
 }
 
 .recent-grid {
@@ -2099,6 +2163,15 @@ button:focus:not(:focus-visible) {
   .recent-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 12px;
+  }
+
+  .recent-search {
+    width: 100%;
+    height: 38px;
+  }
+
+  .recent-search-input {
+    font-size: 16px;
   }
 
   /* Modals & Palette on mobile */

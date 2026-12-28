@@ -17,6 +17,9 @@ export class HomeView {
   el: HTMLElement;
   private recentWrap: HTMLElement;
   private recentGrid: HTMLElement;
+  private searchInput: HTMLInputElement;
+  private searchClearBtn: HTMLButtonElement;
+  private filterQuery = '';
 
   constructor(handlers: {
     onOpenPicker: () => void;
@@ -54,8 +57,15 @@ export class HomeView {
 
         <div class="recent-section" hidden>
           <div class="recent-header">
-            <h2>Recent Documents</h2>
-            <span class="recent-note">Saved locally on this device</span>
+            <div class="recent-title-group">
+              <h2>Recent Documents</h2>
+              <span class="recent-note">Saved locally on this device</span>
+            </div>
+            <div class="recent-search" role="search">
+              <span class="recent-search-icon">${iconSvg('search', 14)}</span>
+              <input class="recent-search-input" type="search" placeholder="Search documents…" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" enterkeyhint="search" aria-label="Search recent documents" />
+              <button type="button" class="icon-btn recent-search-clear" data-recent-clear aria-label="Clear search" hidden>${iconSvg('x', 13)}</button>
+            </div>
           </div>
           <div class="recent-grid"></div>
         </div>
@@ -64,6 +74,34 @@ export class HomeView {
 
     this.recentWrap = this.el.querySelector('.recent-section')!;
     this.recentGrid = this.el.querySelector('.recent-grid')!;
+    this.searchInput = this.el.querySelector('.recent-search-input')!;
+    this.searchClearBtn = this.el.querySelector('[data-recent-clear]')!;
+
+    this.searchInput.addEventListener('input', () => {
+      this.filterQuery = this.searchInput.value;
+      this.searchClearBtn.hidden = !this.filterQuery;
+      this.render();
+    });
+    this.searchInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        if (this.filterQuery) {
+          e.preventDefault();
+          this.clearSearch();
+        } else {
+          this.searchInput.blur();
+        }
+      } else if (e.key === 'Enter') {
+        const firstMatch = this.getFilteredDocs()[0];
+        if (firstMatch) {
+          e.preventDefault();
+          this.handlers.onOpenRecent(firstMatch.id);
+        }
+      }
+    });
+    this.searchClearBtn.addEventListener('click', () => {
+      this.clearSearch();
+      this.searchInput.focus();
+    });
 
     this.el.querySelector('[data-open]')!.addEventListener('click', (e) => {
       e.stopPropagation();
@@ -90,10 +128,46 @@ export class HomeView {
     onDeleteRecent: (id: string) => void;
   };
 
+  focusSearch(): boolean {
+    if (store.recentDocs.length === 0) return false;
+    this.searchInput.scrollIntoView({ block: 'nearest' });
+    this.searchInput.focus();
+    this.searchInput.select();
+    return true;
+  }
+
+  private clearSearch(): void {
+    this.filterQuery = '';
+    this.searchInput.value = '';
+    this.searchClearBtn.hidden = true;
+    this.render();
+  }
+
+  private getFilteredDocs() {
+    const q = this.filterQuery.trim().toLowerCase();
+    if (!q) return store.recentDocs;
+    return store.recentDocs.filter((d) => d.name.toLowerCase().includes(q));
+  }
+
   render(): void {
-    const docs = store.recentDocs;
-    this.recentWrap.hidden = docs.length === 0;
+    const allDocs = store.recentDocs;
+    this.recentWrap.hidden = allDocs.length === 0;
+    if (allDocs.length === 0 && this.filterQuery) {
+      this.filterQuery = '';
+      this.searchInput.value = '';
+      this.searchClearBtn.hidden = true;
+    }
+
+    const docs = this.getFilteredDocs();
     this.recentGrid.innerHTML = '';
+
+    if (allDocs.length > 0 && docs.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'recent-empty';
+      empty.textContent = `No documents match “${this.filterQuery.trim()}”`;
+      this.recentGrid.appendChild(empty);
+      return;
+    }
 
     for (const doc of docs) {
       const card = document.createElement('div');

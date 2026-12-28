@@ -544,6 +544,17 @@ try {
 
     await page.reload({ waitUntil: 'networkidle' });
     await page.waitForSelector('.recent-card');
+
+    // Home page document search: filter, empty state, clear, and palette search
+    await page.fill('.recent-search-input', 'Contract');
+    assert.equal(await page.locator('.recent-card').count(), 1, 'Home search should filter to matching document');
+    assert.equal((await page.locator('.recent-name').first().innerText()).trim(), 'Signed Contract');
+    await page.fill('.recent-search-input', 'definitely-not-a-doc');
+    assert.equal(await page.locator('.recent-card').count(), 0);
+    await page.waitForSelector('.recent-empty');
+    await page.click('[data-recent-clear]');
+    assert.equal(await page.locator('.recent-card').count(), 2, 'Clearing Home search must restore all documents');
+
     await page.locator('.recent-card', { hasText: 'Signed Contract' }).first().click();
     await page.waitForSelector('.pdf-form-input[data-field-name="full_name"]');
     assert.equal(await page.locator('.pdf-form-input[data-field-name="full_name"]').inputValue(), 'Jane Doe');

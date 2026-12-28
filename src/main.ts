@@ -655,6 +655,7 @@ function openExternalUrl(url: string): void {
 
 const commandActions = {
   openFilePicker: () => openInput.click(),
+  openRecent: (id: string) => void openRecent(id),
   mergeFilePicker: () => mergeInput.click(),
   pasteFromClipboard: handlePasteFromClipboard,
   openSamplePdf,
@@ -822,10 +823,16 @@ window.addEventListener('keydown', (e) => {
 
   if (palette.isOpen || signatureModal.isOpen) return;
 
-  if (meta && e.key.toLowerCase() === 'f' && store.doc) {
-    e.preventDefault();
-    findBar.open();
-    return;
+  if (meta && e.key.toLowerCase() === 'f') {
+    if (store.doc) {
+      e.preventDefault();
+      findBar.open();
+      return;
+    }
+    if (homeView.focusSearch()) {
+      e.preventDefault();
+      return;
+    }
   }
 
   if (meta && e.key.toLowerCase() === 'o') {
