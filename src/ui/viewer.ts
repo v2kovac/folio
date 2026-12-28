@@ -376,6 +376,7 @@ export class DocumentViewer {
     if (fitInitialZoom && sizes.length > 0) {
       store.zoom = Math.round(this.computeFitWidth(sizes[0].width, 1.25) * 100) / 100;
     }
+    this.stack.style.setProperty('--viewer-zoom', String(store.zoom));
 
     this.hosts.clear();
     this.stack.innerHTML = '';
@@ -563,6 +564,7 @@ export class DocumentViewer {
       ? (docAnchorX - anchorHost.wrapper.offsetLeft) / Math.max(1, anchorHost.wrapper.offsetWidth)
       : 0.5;
 
+    this.stack.style.setProperty('--viewer-zoom', String(zoom));
     for (const host of this.hosts.values()) {
       host.wrapper.style.width = `${host.baseWidth * zoom}px`;
       host.wrapper.style.height = `${host.baseHeight * zoom}px`;

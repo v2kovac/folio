@@ -739,7 +739,7 @@ button:focus:not(:focus-visible) {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 24px;
+  gap: calc(20px * var(--viewer-zoom, 1));
   padding: 28px 32px 96px;
   width: max-content;
   min-width: 100%;
@@ -1839,7 +1839,6 @@ button:focus:not(:focus-visible) {
 
   /* Spacious document canvas on mobile */
   .viewer-stack {
-    gap: 12px;
     padding: 12px 10px calc(118px + env(safe-area-inset-bottom, 0px));
   }
 
