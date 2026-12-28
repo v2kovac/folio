@@ -18,7 +18,6 @@ interface PageHost {
   renderedScale: number;
   baseWidth: number;
   baseHeight: number;
-  sizeResolved: boolean;
   formLoaded: boolean;
   detectedFields: DetectedField[];
   detectedOverlayIds: Set<string>;
@@ -260,42 +259,17 @@ export class DocumentViewer {
       return;
     }
 
-    // For <=12 pages resolve all sizes in parallel; for large PDFs resolve only the target page first for instant first paint
-    const sizes: Array<{ spec: PageSpec; width: number; height: number; sizeResolved: boolean }> = [];
-    if (doc.pages.length <= 12) {
-      const resolved = await Promise.all(
-        doc.pages.map(async (spec) => {
-          const buf = doc.sourceDocs[spec.docId];
-          if (!buf) return null;
-          const size = await getPageSize(spec.docId, buf, spec.sourcePageIndex, spec.rotation);
-          return { spec, width: size.width, height: size.height, sizeResolved: true };
-        })
-      );
-      if (token !== this.rebuildToken) return;
-      for (const item of resolved) {
-        if (item) sizes.push(item);
-      }
-    } else {
-      const pivotIdx = Math.max(0, Math.min(doc.pages.length - 1, targetPageIndex));
-      const pivotSpec = doc.pages[pivotIdx];
-      const pivotBuf = pivotSpec ? doc.sourceDocs[pivotSpec.docId] : undefined;
-      const pivotSize =
-        pivotSpec && pivotBuf
-          ? await getPageSize(pivotSpec.docId, pivotBuf, pivotSpec.sourcePageIndex, pivotSpec.rotation)
-          : { width: 612, height: 792 };
-      if (token !== this.rebuildToken) return;
-      doc.pages.forEach((spec, idx) => {
-        if (!doc.sourceDocs[spec.docId]) return;
-        sizes.push({
-          spec,
-          width: pivotSize.width,
-          height: pivotSize.height,
-          sizeResolved: idx === pivotIdx,
-        });
-      });
-    }
-
+    // Resolve all page sizes in parallel upfront (~5-15ms even for 300 pages) so scrollHeight NEVER shifts while dragging the scrollbar
+    const resolved = await Promise.all(
+      doc.pages.map(async (spec) => {
+        const buf = doc.sourceDocs[spec.docId];
+        if (!buf) return null;
+        const size = await getPageSize(spec.docId, buf, spec.sourcePageIndex, spec.rotation);
+        return { spec, width: size.width, height: size.height };
+      })
+    );
     if (token !== this.rebuildToken) return;
+    const sizes = resolved.filter((x): x is { spec: PageSpec; width: number; height: number } => x !== null);
 
     // Set initial fit-width zoom BEFORE creating wrappers & starting canvas renders (no double-render race!)
     if (fitInitialZoom && sizes.length > 0) {
@@ -306,7 +280,7 @@ export class DocumentViewer {
     this.stack.innerHTML = '';
 
     for (let i = 0; i < sizes.length; i++) {
-      const { spec, width, height, sizeResolved } = sizes[i];
+      const { spec, width, height } = sizes[i];
 
       const wrapper = document.createElement('div');
       wrapper.className = 'pdf-page';
@@ -355,7 +329,6 @@ export class DocumentViewer {
         renderedScale: 0,
         baseWidth: width,
         baseHeight: height,
-        sizeResolved,
         formLoaded: false,
         detectedFields: [],
         detectedOverlayIds: new Set(),
@@ -485,28 +458,6 @@ export class DocumentViewer {
     if (!doc) return;
     const buf = doc.sourceDocs[host.pageSpec.docId];
     if (!buf) return;
-
-    if (!host.sizeResolved) {
-      host.sizeResolved = true;
-      const size = await getPageSize(
-        host.pageSpec.docId,
-        buf,
-        host.pageSpec.sourcePageIndex,
-        host.pageSpec.rotation
-      ).catch(() => null);
-      if (!this.isNearViewport(host, 450)) {
-        host.sizeResolved = false;
-        return;
-      }
-      if (size && (Math.abs(size.width - host.baseWidth) > 0.5 || Math.abs(size.height - host.baseHeight) > 0.5)) {
-        host.baseWidth = size.width;
-        host.baseHeight = size.height;
-        host.wrapper.style.width = `${size.width * store.zoom}px`;
-        host.wrapper.style.height = `${size.height * store.zoom}px`;
-        host.stage.style.width = `${size.width}px`;
-        host.stage.style.height = `${size.height}px`;
-      }
-    }
 
     if (force || Math.abs(host.renderedScale - store.zoom) > 0.005) {
       if (!force && !this.isNearViewport(host, 450)) return;

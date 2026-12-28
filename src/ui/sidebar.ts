@@ -48,17 +48,11 @@ export class PageSidebar {
           if (!page) continue;
           const buf = doc.sourceDocs[page.docId];
           const canvas = card.querySelector<HTMLCanvasElement>('.thumb-canvas');
-          const wrap = card.querySelector<HTMLElement>('.thumb-canvas-wrap');
           if (buf && canvas) {
             card.dataset.rendered = '1';
             this.thumbObserver.unobserve(card);
             void renderPageToCanvas(canvas, page.docId, buf, page.sourcePageIndex, page.rotation, 0.2)
-              .then(({ width, height }) => {
-                if (wrap && width > 0 && height > 0) {
-                  wrap.style.aspectRatio = `${width} / ${height}`;
-                }
-                card.classList.add('is-loaded');
-              })
+              .then(() => card.classList.add('is-loaded'))
               .catch(() => {
                 card.dataset.rendered = '0';
               });
@@ -90,7 +84,7 @@ export class PageSidebar {
       card.dataset.pageId = page.id;
 
       card.innerHTML = `
-        <div class="thumb-canvas-wrap"${page.rotation === 90 || page.rotation === 270 ? ' style="aspect-ratio: 792 / 612"' : ''}>
+        <div class="thumb-canvas-wrap">
           <canvas class="thumb-canvas" width="1" height="1"></canvas>
           <div class="thumb-actions">
             <button type="button" class="thumb-action-btn" data-rotate title="Rotate 90° CW">${iconSvg('rotate-cw', 12)}</button>
