@@ -26,8 +26,7 @@
     <meta name="twitter:description" content="Fast, zero-upload PDF editor, form filler, and signer with a Cmd+K command palette. Open source and 100% client-side." />
     <meta name="twitter:image" content="https://folio.serbdev.com/og.png" />
 
-    <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
-    <meta name="theme-color" content="#111113" media="(prefers-color-scheme: dark)" />
+    <meta name="theme-color" content="#ffffff" />
     <link rel="icon" type="image/svg+xml" href="./icon.svg?v=4" />
     <link rel="icon" href="./favicon.ico?v=4" sizes="32x32" />
     <link rel="icon" type="image/png" sizes="64x64" href="./favicon-64.png?v=4" />
@@ -117,6 +116,9 @@
         const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
         const theme = saved === 'light' || saved === 'dark' ? saved : (prefersDark ? 'dark' : 'light');
         document.documentElement.dataset.theme = theme;
+        document.documentElement.style.colorScheme = theme;
+        const meta = document.querySelector('meta[name="theme-color"]');
+        if (meta) meta.setAttribute('content', theme === 'dark' ? '#16161a' : '#ffffff');
       })();
     </script>
   </head>

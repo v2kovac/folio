@@ -443,6 +443,9 @@ export function getTheme(): 'light' | 'dark' {
 
 export function setTheme(theme: 'light' | 'dark'): void {
   document.documentElement.dataset.theme = theme;
+  document.documentElement.style.colorScheme = theme;
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.setAttribute('content', theme === 'dark' ? '#16161a' : '#ffffff');
   try {
     localStorage.setItem(THEME_KEY, theme);
   } catch {
