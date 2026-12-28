@@ -97,6 +97,11 @@ appEl.innerHTML = `
   </div>
 
   <div class="toast" hidden></div>
+  <div class="update-toast" role="status" hidden>
+    <span>New version ready</span>
+    <button type="button" class="update-refresh-btn" data-update-refresh>Refresh</button>
+    <button type="button" class="update-dismiss-btn" data-update-dismiss aria-label="Dismiss">${iconSvg('x', 13)}</button>
+  </div>
 
   <input id="file-open-input" type="file" accept="application/pdf,.pdf" hidden />
   <input id="file-merge-input" type="file" accept="application/pdf,.pdf" hidden />
@@ -114,6 +119,7 @@ const redoBtn = appEl.querySelector<HTMLButtonElement>('[data-redo]')!;
 const themeBtn = appEl.querySelector<HTMLButtonElement>('[data-theme-toggle]')!;
 const dropOverlayEl = appEl.querySelector<HTMLElement>('.drop-overlay')!;
 const toastEl = appEl.querySelector<HTMLElement>('.toast')!;
+const updateToastEl = appEl.querySelector<HTMLElement>('.update-toast')!;
 const openInput = document.getElementById('file-open-input') as HTMLInputElement;
 const mergeInput = document.getElementById('file-merge-input') as HTMLInputElement;
 
@@ -844,9 +850,36 @@ function syncSaveBadge(): void {
 }
 
 let lastDetect = store.detectFields;
+let updatePending = false;
+let reloadingForUpdate = false;
+
+async function applyAppUpdate(): Promise<void> {
+  if (reloadingForUpdate) return;
+  reloadingForUpdate = true;
+  try {
+    await store.flushSave(true);
+  } catch {
+    // reload anyway so user gets the fresh client
+  }
+  window.location.reload();
+}
+
+updateToastEl.querySelector('[data-update-refresh]')!.addEventListener('click', () => {
+  void applyAppUpdate();
+});
+updateToastEl.querySelector('[data-update-dismiss]')!.addEventListener('click', () => {
+  updateToastEl.hidden = true;
+});
+
 store.subscribe((kind) => {
   if (kind === 'doc') {
-    if (!store.doc) clearPdfProxyCache();
+    if (!store.doc) {
+      clearPdfProxyCache();
+      if (updatePending) {
+        void applyAppUpdate();
+        return;
+      }
+    }
     syncShell();
     sidebar.render();
     void viewer.rebuildPages({ fitInitialZoom: true }).then(() => {
@@ -914,10 +947,34 @@ if (winWithQueue.launchQueue) {
   });
 }
 
-// Register service worker for offline PWA support
+// Register service worker for offline PWA support & seamless updates across open tabs
 if ('serviceWorker' in navigator && import.meta.env.PROD) {
+  const hadController = Boolean(navigator.serviceWorker.controller);
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (!hadController || reloadingForUpdate) return;
+    updatePending = true;
+    if (!store.doc) {
+      void applyAppUpdate();
+    } else {
+      void store.flushSave(false);
+      updateToastEl.hidden = false;
+    }
+  });
+
+  let swReg: ServiceWorkerRegistration | null = null;
   window.addEventListener('load', () => {
-    navigator.serviceWorker.register('./sw.js').catch(() => {});
+    navigator.serviceWorker
+      .register('./sw.js')
+      .then((reg) => {
+        swReg = reg;
+      })
+      .catch(() => {});
+  });
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') {
+      void swReg?.update().catch(() => {});
+    }
   });
 }
 
