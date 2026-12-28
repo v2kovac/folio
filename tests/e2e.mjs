@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { spawn } from 'node:child_process';
-import { chromium } from 'playwright-core';
+import { chromium, webkit } from 'playwright-core';
 import { PDFDocument, StandardFonts } from 'pdf-lib';
 
 const PORT = 4179;
@@ -41,6 +41,7 @@ const server = spawn('npx', ['vite', 'preview', '--host', '127.0.0.1', '--port',
 });
 
 let browser;
+let wkBrowser;
 const startedAt = Date.now();
 const consoleErrors = [];
 const pageErrors = [];
@@ -902,7 +903,187 @@ try {
     await perfPage.waitForFunction(() => document.querySelectorAll('.search-highlight.is-active').length === 1, { timeout: 6000 });
     await perfPage.click('[data-find-close]');
     assert.equal(await perfPage.locator('.search-highlight').count(), 0, 'Closing Find must clear highlights');
+    // Reuse the 1,000-page book buffer for WebKit too
+    globalThis.__perfBookBytes = bookBytes;
     await perfCtx.close();
+  });
+
+  await step('WebKit (Safari/iOS engine, 390x844 mobile): first-paint compositor check, text selection, palette scroll, and 1,000-page scroll/search', async () => {
+    wkBrowser = await webkit.launch({ headless: true });
+    const wkCtx = await wkBrowser.newContext({
+      viewport: { width: 390, height: 844 },
+      deviceScaleFactor: 2,
+      hasTouch: true,
+      isMobile: true,
+    });
+    const wkPage = await wkCtx.newPage();
+    wkPage.on('pageerror', (err) => pageErrors.push(`webkit: ${err.message}`));
+    wkPage.on('console', (msg) => {
+      if (msg.type() === 'error') consoleErrors.push(`webkit: ${msg.text()}`);
+    });
+
+    await wkPage.goto(URL, { waitUntil: 'networkidle' });
+
+    // 1) Open Sample with ZERO scrolling — verify WebKit's actual composited GPU screenshot shows real non-white ink (and zero black flash!)
+    await wkPage.click('[data-sample]');
+    await wkPage.waitForFunction(() => {
+      const c = document.querySelector('.pdf-page canvas:not(.is-pending)');
+      return c && c.width > 100 && c.height > 100 && getComputedStyle(c).opacity === '1';
+    }, { timeout: 8000 });
+    await wkPage.waitForSelector('.pdf-page .pdf-text-layer span');
+
+    // Capture WebKit's ACTUAL composited framebuffer for Page 1 (catches GPU-process "blank until scroll" bugs!)
+    const p1Png = await wkPage.locator('.pdf-page').first().screenshot({ type: 'png' });
+    const p1Pixels = await wkPage.evaluate(async (b64) => {
+      const img = new Image();
+      await new Promise((res, rej) => {
+        img.onload = res;
+        img.onerror = rej;
+        img.src = `data:image/png;base64,${b64}`;
+      });
+      const c = document.createElement('canvas');
+      c.width = img.width;
+      c.height = img.height;
+      const ctx = c.getContext('2d');
+      ctx.drawImage(img, 0, 0);
+      const d = ctx.getImageData(0, 0, c.width, Math.min(350, c.height)).data;
+      let darkInk = 0;
+      let pureBlack = 0;
+      let total = 0;
+      for (let i = 0; i < d.length; i += 16) {
+        total++;
+        if (d[i] < 200 && d[i + 1] < 200 && d[i + 2] < 200) darkInk++;
+        if (d[i] < 5 && d[i + 1] < 5 && d[i + 2] < 5) pureBlack++;
+      }
+      return { darkInk, pureBlackRatio: pureBlack / Math.max(1, total) };
+    }, p1Png.toString('base64'));
+    assert.ok(p1Pixels.darkInk > 40, `WebKit composited Page 1 appears blank without scrolling (darkInk=${p1Pixels.darkInk})`);
+    assert.ok(p1Pixels.pureBlackRatio < 0.2, `WebKit Page 1 flashed black (pureBlackRatio=${p1Pixels.pureBlackRatio.toFixed(2)})`);
+
+    // 2) Verify AcroForm input + native PDF text selection in WebKit
+    await wkPage.fill('.pdf-form-input[data-field-name="full_name"]', 'WebKit User');
+    assert.equal(await wkPage.locator('.pdf-form-input[data-field-name="full_name"]').inputValue(), 'WebKit User');
+    const titleBox = await wkPage.evaluate(() => {
+      const s = Array.from(document.querySelectorAll('.pdf-page:first-child .pdf-text-layer span')).find((el) =>
+        (el.textContent || '').includes('PROJECT HANDOFF')
+      );
+      if (!s) return null;
+      const r = s.getBoundingClientRect();
+      return { x: r.left, y: r.top + r.height / 2, w: r.width };
+    });
+    assert.ok(titleBox, 'WebKit text layer must render selectable spans');
+    await wkPage.mouse.move(titleBox.x + 2, titleBox.y);
+    await wkPage.mouse.down();
+    await wkPage.mouse.move(titleBox.x + titleBox.w - 2, titleBox.y, { steps: 6 });
+    await wkPage.mouse.up();
+    const wkSel = await wkPage.evaluate(() => window.getSelection()?.toString() || '');
+    assert.ok(wkSel.includes('PROJECT HANDOFF'), `WebKit text selection failed, got "${wkSel}"`);
+    await wkPage.evaluate(() => window.getSelection()?.removeAllRanges());
+
+    // 3) Verify Command Palette scrolls smoothly in mobile WebKit
+    await wkPage.click('[data-palette-trigger]');
+    await wkPage.waitForSelector('.palette-backdrop:not([hidden])');
+    const scrolled = await wkPage.evaluate(() => {
+      const list = document.querySelector('.palette-list');
+      if (!list) return false;
+      list.scrollTop = 120;
+      return list.scrollTop > 0;
+    });
+    assert.equal(scrolled, true, 'Command palette list must scroll in mobile WebKit');
+    await wkPage.keyboard.press('Escape');
+
+    // 4) Open 1,000-page dense book in mobile WebKit: scroll eviction, zero 0x0 canvases, O(1) zoom, snappy search typing
+    await wkPage.setInputFiles('#file-open-input', {
+      name: 'webkit-book-1000.pdf',
+      mimeType: 'application/pdf',
+      buffer: globalThis.__perfBookBytes,
+    });
+    await wkPage.waitForFunction(() => {
+      if (document.querySelectorAll('.pdf-page').length !== 1000) return false;
+      const c = document.querySelector('.pdf-page canvas:not(.is-pending)');
+      return c && c.width > 100 && c.height > 100 && getComputedStyle(c).opacity === '1';
+    }, { timeout: 10000 });
+
+    for (const targetIdx of [120, 480, 920]) {
+      await wkPage.evaluate((idx) => {
+        const sc = document.querySelector('.viewer-scroll');
+        const p = document.querySelectorAll('.pdf-page')[idx];
+        if (sc && p) sc.scrollTop = p.offsetTop;
+      }, targetIdx);
+      await wkPage.waitForFunction((idx) => {
+        const c = document.querySelectorAll('.pdf-page')[idx]?.querySelector('canvas:not(.is-pending)');
+        return c && c.width > 100 && c.height > 100 && getComputedStyle(c).opacity === '1';
+      }, targetIdx, { timeout: 8000 });
+      const st = await wkPage.evaluate(() => {
+        const canvases = Array.from(document.querySelectorAll('.pdf-page canvas, .thumb-card canvas'));
+        return {
+          canvases: canvases.length,
+          zeroCanvases: canvases.filter((c) => c.width === 0 || c.height === 0).length,
+          stages: document.querySelectorAll('.pdf-stage').length,
+          textPages: Array.from(document.querySelectorAll('.pdf-text-layer')).filter((el) => el.childElementCount > 0).length,
+        };
+      });
+      assert.equal(st.zeroCanvases, 0, `WebKit must never leave 0x0 canvases in DOM at page ${targetIdx + 1}`);
+      assert.ok(st.canvases <= 20, `WebKit canvas count exceeded bound: ${st.canvases}`);
+      assert.ok(st.stages <= 20, `WebKit mounted stage count exceeded bound: ${st.stages}`);
+      assert.ok(st.textPages <= 20, `WebKit text layer count exceeded bound: ${st.textPages}`);
+    }
+
+    // Verify composited WebKit screenshot on page 921 isn't black or blank!
+    const p921Png = await wkPage.locator('.pdf-page').nth(920).screenshot({ type: 'png' });
+    const p921Px = await wkPage.evaluate(async (b64) => {
+      const img = new Image();
+      await new Promise((res, rej) => {
+        img.onload = res;
+        img.onerror = rej;
+        img.src = `data:image/png;base64,${b64}`;
+      });
+      const c = document.createElement('canvas');
+      c.width = img.width;
+      c.height = img.height;
+      const ctx = c.getContext('2d');
+      ctx.drawImage(img, 0, 0);
+      const d = ctx.getImageData(0, 0, c.width, Math.min(350, c.height)).data;
+      let darkInk = 0;
+      let pureBlack = 0;
+      let total = 0;
+      for (let i = 0; i < d.length; i += 16) {
+        total++;
+        if (d[i] < 200 && d[i + 1] < 200 && d[i + 2] < 200) darkInk++;
+        if (d[i] < 5 && d[i + 1] < 5 && d[i + 2] < 5) pureBlack++;
+      }
+      return { darkInk, pureBlackRatio: pureBlack / Math.max(1, total) };
+    }, p921Png.toString('base64'));
+    assert.ok(p921Px.darkInk > 40, `WebKit page 921 appeared blank after jump scroll (darkInk=${p921Px.darkInk})`);
+    assert.ok(p921Px.pureBlackRatio < 0.2, `WebKit page 921 flashed black (pureBlackRatio=${p921Px.pureBlackRatio.toFixed(2)})`);
+
+    // Search typing latency & highlight accuracy in mobile WebKit
+    await wkPage.click('[data-find-trigger]');
+    await wkPage.waitForSelector('.find-bar:not([hidden])');
+    let maxWkKeyMs = 0;
+    for (const ch of 'philology') {
+      const ms = await wkPage.evaluate(
+        (c) =>
+          new Promise((resolve) => {
+            const input = document.querySelector('.find-input');
+            const t0 = performance.now();
+            input.value += c;
+            input.dispatchEvent(new Event('input', { bubbles: true }));
+            requestAnimationFrame(() => resolve(performance.now() - t0));
+          }),
+        ch
+      );
+      if (ms > maxWkKeyMs) maxWkKeyMs = ms;
+      await wkPage.waitForTimeout(160);
+    }
+    assert.ok(maxWkKeyMs < 50, `WebKit search typing lagged (${maxWkKeyMs.toFixed(1)}ms max keystroke->frame)`);
+    await wkPage.waitForFunction(() => document.querySelectorAll('.search-highlight.is-active').length === 1, { timeout: 8000 });
+    await wkPage.click('[data-find-close]');
+    assert.equal(await wkPage.locator('.search-highlight').count(), 0);
+
+    await wkCtx.close();
+    await wkBrowser.close();
+    wkBrowser = null;
   });
 
   const workerCount = await page.evaluate(() => window.__workerCount);
@@ -913,6 +1094,7 @@ try {
 
   console.log(`\nALL E2E CHECKS PASSED in ${((Date.now() - startedAt) / 1000).toFixed(1)}s`);
 } finally {
+  if (wkBrowser) await wkBrowser.close();
   if (browser) await browser.close();
   server.kill('SIGTERM');
 }
