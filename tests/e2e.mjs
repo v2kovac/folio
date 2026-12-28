@@ -409,6 +409,126 @@ try {
     await tab2.close();
   });
 
+  await step('Transition from previous IndexedDB schema (v1 held open in old tab + multi-doc + v2)', async () => {
+    // Build a tiny real PDF with one AcroForm field to seed into an older folio-db
+    const legacyPdf = await PDFDocument.create();
+    const lp = legacyPdf.addPage([612, 792]);
+    const lf = legacyPdf.getForm().createTextField('legacy_name');
+    lf.addToPage(lp, { x: 72, y: 680, width: 200, height: 24 });
+    lf.setFontSize(11);
+    const legacyBytes = Array.from(await legacyPdf.save());
+
+    // Case 1: v1 DB with 3 docs, held OPEN in another tab with NO onversionchange (simulating an old client)
+    const v1Ctx = await browser.newContext({ viewport: { width: 1280, height: 860 } });
+    await v1Ctx.route(`${URL}__seed`, (route) =>
+      route.fulfill({ status: 200, contentType: 'text/html', body: '<!doctype html><html><body>seed</body></html>' })
+    );
+    const oldTab = await v1Ctx.newPage();
+    await oldTab.goto(`${URL}__seed`);
+    await oldTab.evaluate((bytes) => new Promise((resolve, reject) => {
+      const req = indexedDB.open('folio-db', 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        db.createObjectStore('documents', { keyPath: 'id' }).createIndex('updatedAt', 'updatedAt');
+        db.createObjectStore('signatures', { keyPath: 'id' }).createIndex('createdAt', 'createdAt');
+      };
+      req.onsuccess = () => {
+        const db = req.result;
+        window.__heldV1Db = db; // Keep open with no onversionchange
+        const tx = db.transaction('documents', 'readwrite');
+        const store = tx.objectStore('documents');
+        const buf = new Uint8Array(bytes).buffer;
+        for (let i = 1; i <= 3; i++) {
+          store.put({
+            id: `legacy_${i}`,
+            name: `Legacy Doc ${i}`,
+            createdAt: Date.now() - i * 10000,
+            updatedAt: Date.now() - i * 10000,
+            thumbnailDataUrl: '',
+            sourceDocs: { [`src_${i}`]: buf.slice(0) },
+            pages: [{ id: `pg_${i}`, docId: `src_${i}`, sourcePageIndex: 0, rotation: 0 }],
+            formValues: i === 1 ? { legacy_name: 'Legacy User' } : {},
+            overlays: [],
+          });
+        }
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      };
+      req.onerror = () => reject(req.error);
+    }), legacyBytes);
+
+    const newTab = await v1Ctx.newPage();
+    newTab.on('pageerror', (err) => pageErrors.push(`v1-upgrade: ${err.message}`));
+    newTab.on('console', (msg) => {
+      if (msg.type() === 'error') consoleErrors.push(`v1-upgrade: ${msg.text()}`);
+    });
+    await newTab.goto(URL, { waitUntil: 'networkidle' });
+    await newTab.waitForSelector('.recent-card', { timeout: 5000 });
+    const names = await newTab.locator('.recent-name').allInnerTexts();
+    assert.deepEqual(names, ['Legacy Doc 1', 'Legacy Doc 2', 'Legacy Doc 3'], 'All 3 legacy v1 docs must load');
+
+    // Open Legacy Doc 1 and confirm it stays open with saved form data intact
+    await newTab.locator('.recent-card', { hasText: 'Legacy Doc 1' }).first().click();
+    await newTab.waitForSelector('.pdf-form-input[data-field-name="legacy_name"]', { timeout: 5000 });
+    assert.equal(await newTab.locator('.pdf-form-input[data-field-name="legacy_name"]').inputValue(), 'Legacy User');
+    await newTab.waitForTimeout(200);
+    assert.equal(await newTab.locator('.editor-shell').isVisible(), true, 'Opened legacy doc must stay open');
+
+    // Return Home, open a new Sample Form, and verify it saves promptly (never stuck Saving...)
+    await newTab.click('[data-home]');
+    await newTab.waitForSelector('.recent-card');
+    await newTab.click('[data-sample]');
+    await newTab.waitForSelector('.pdf-page');
+    await newTab.waitForFunction(() => document.querySelector('[data-save-badge]')?.textContent === 'Saved', { timeout: 5000 });
+    await v1Ctx.close();
+
+    // Case 2: Existing v2 DB (from earlier v26) opens cleanly without VersionError
+    const v2Ctx = await browser.newContext({ viewport: { width: 1280, height: 860 } });
+    await v2Ctx.route(`${URL}__seed`, (route) =>
+      route.fulfill({ status: 200, contentType: 'text/html', body: '<!doctype html><html><body>seed</body></html>' })
+    );
+    const v2Seed = await v2Ctx.newPage();
+    await v2Seed.goto(`${URL}__seed`);
+    await v2Seed.evaluate((bytes) => new Promise((resolve, reject) => {
+      const req = indexedDB.open('folio-db', 2);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        db.createObjectStore('documents', { keyPath: 'id' }).createIndex('updatedAt', 'updatedAt');
+        db.createObjectStore('summaries', { keyPath: 'id' }).createIndex('updatedAt', 'updatedAt');
+        db.createObjectStore('signatures', { keyPath: 'id' }).createIndex('createdAt', 'createdAt');
+      };
+      req.onsuccess = () => {
+        const db = req.result;
+        const tx = db.transaction('documents', 'readwrite');
+        const buf = new Uint8Array(bytes).buffer;
+        tx.objectStore('documents').put({
+          id: 'v2_doc',
+          name: 'Existing V2 Doc',
+          createdAt: Date.now() - 5000,
+          updatedAt: Date.now() - 5000,
+          thumbnailDataUrl: '',
+          sourceDocs: { src_v2: buf },
+          pages: [{ id: 'pg_v2', docId: 'src_v2', sourcePageIndex: 0, rotation: 0 }],
+          formValues: {},
+          overlays: [],
+        });
+        tx.oncomplete = () => { db.close(); resolve(); };
+        tx.onerror = () => reject(tx.error);
+      };
+      req.onerror = () => reject(req.error);
+    }), legacyBytes);
+
+    const v2App = await v2Ctx.newPage();
+    v2App.on('pageerror', (err) => pageErrors.push(`v2-upgrade: ${err.message}`));
+    v2App.on('console', (msg) => {
+      if (msg.type() === 'error') consoleErrors.push(`v2-upgrade: ${msg.text()}`);
+    });
+    await v2App.goto(URL, { waitUntil: 'networkidle' });
+    await v2App.waitForSelector('.recent-card', { timeout: 5000 });
+    assert.equal(await v2App.locator('.recent-name').first().textContent(), 'Existing V2 Doc');
+    await v2Ctx.close();
+  });
+
   assert.deepEqual(pageErrors, [], `Uncaught page errors: ${pageErrors.join('; ')}`);
   assert.deepEqual(consoleErrors, [], `Console errors: ${consoleErrors.join('; ')}`);
 
