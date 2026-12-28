@@ -1444,9 +1444,18 @@ try {
       return r.width > r.height;
     }, { timeout: 8000 });
 
+    await wkPage.waitForSelector('.sidebar .thumb-card.is-loaded', { timeout: 5000 });
     await wkPage.click('[data-sidebar-toggle]');
     const sbClosedCards = await wkPage.locator('.sidebar .thumb-card').count();
     assert.equal(sbClosedCards, 0, `Closed sidebar must release mounted cards, got ${sbClosedCards}`);
+
+    // Reopening sidebar on mobile must immediately restore cached thumbnails synchronously (zero popping in/out!)
+    await wkPage.click('[data-sidebar-toggle]');
+    const cachedThumbsOnReopen = await wkPage.evaluate(() =>
+      document.querySelectorAll('.sidebar .thumb-card.is-loaded canvas.thumb-canvas:not(.is-pending)').length
+    );
+    assert.ok(cachedThumbsOnReopen >= 1, `Expected cached sidebar thumbnails on reopen without waiting, got ${cachedThumbsOnReopen}`);
+    await wkPage.click('[data-sidebar-toggle]');
 
     // Uniform column width guard: rotating Page 200/201 to landscape must keep EVERY page the EXACT same
     // width at Fit Width (zero horizontal scroll wobble, zero shift on portrait siblings, landscape stays landscape!).

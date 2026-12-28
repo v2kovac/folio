@@ -259,7 +259,7 @@ export class SignatureModal {
       panel.hidden = panel.dataset.panel !== tab;
     });
     if (tab === 'type') {
-      requestAnimationFrame(() => this.typeInput.focus());
+      requestAnimationFrame(() => this.typeInput.focus({ preventScroll: true }));
     }
   }
 

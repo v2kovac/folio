@@ -96,7 +96,7 @@ export class FindBar {
     } else if (this.input.value.trim()) {
       this.callbacks.onQueryChange(this.input.value);
     }
-    this.input.focus();
+    this.input.focus({ preventScroll: true });
     this.input.select();
   }
 

@@ -24,6 +24,7 @@ const lowQueue: WorkerJob[] = [];
 let inFlightCount = 0;
 
 const docCache = new Map<string, Promise<LoadedDocInfo>>();
+const allPageSizesCache = new Map<string, Promise<{ widths: Float32Array; heights: Float32Array }>>();
 const renderTokens = new WeakMap<HTMLCanvasElement, number>();
 let activePriorityRenders = 0;
 
@@ -172,15 +173,34 @@ export function loadPdfDocument(doc: DocRecord, srcId: string): Promise<LoadedDo
 export function clearPdfProxyCache(docId?: string): void {
   if (docId) {
     docCache.delete(docId);
+    allPageSizesCache.delete(docId);
     if (sharedWorker) {
       void callWorker('closeDoc', { docId }, { priority: false }).catch(() => {});
     }
   } else {
     docCache.clear();
+    allPageSizesCache.clear();
     if (sharedWorker) {
       void callWorker('closeDoc', {}, { priority: false }).catch(() => {});
     }
   }
+}
+
+export function getAllPageSizes(
+  doc: DocRecord,
+  srcId: string,
+  priority = false
+): Promise<{ widths: Float32Array; heights: Float32Array }> {
+  const existing = allPageSizesCache.get(srcId);
+  if (existing) return existing;
+  const promise = loadPdfDocument(doc, srcId)
+    .then(() => callWorker<{ widths: Float32Array; heights: Float32Array }>('getAllPageSizes', { docId: srcId }, { priority }))
+    .catch((err) => {
+      allPageSizesCache.delete(srcId);
+      throw err;
+    });
+  allPageSizesCache.set(srcId, promise);
+  return promise;
 }
 
 export async function getPageSize(
@@ -237,7 +257,7 @@ export async function renderPageToCanvas(
   pageIndex: number,
   extraRotation: Rotation,
   cssScale: number,
-  options: { priority?: boolean; draft?: boolean; onAttach?: () => void; renderAnnotations?: boolean } = {}
+  options: { priority?: boolean; draft?: boolean; maxPixels?: number; onAttach?: () => void; renderAnnotations?: boolean } = {}
 ): Promise<{ width: number; height: number; baseWidth: number; baseHeight: number; completed: boolean }> {
   const token = (renderTokens.get(canvas) ?? 0) + 1;
   renderTokens.set(canvas, token);
@@ -253,7 +273,7 @@ export async function renderPageToCanvas(
     const dpr = isDraft ? 1 : Math.min(window.devicePixelRatio || 1, 2);
     // Draft scrub renders cap at ~240K pixels (~2ms in PDFium WASM) for smooth live scrollbar dragging;
     // full renders cap per-page megapixels so high zoom on iOS WebKit stays under GPU memory limits.
-    const maxPixels = isDraft ? 240_000 : window.innerWidth <= 768 ? 2_500_000 : 6_000_000;
+    const maxPixels = options.maxPixels ?? (isDraft ? 240_000 : window.innerWidth <= 768 ? 2_500_000 : 6_000_000);
 
     const res = await callWorker<WorkerRenderResult | null>(
       'renderPage',

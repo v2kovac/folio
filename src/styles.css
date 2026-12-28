@@ -818,6 +818,7 @@ button:focus:not(:focus-visible) {
   height: auto;
   object-fit: contain;
   background: #ffffff;
+  pointer-events: none;
 }
 
 .thumb-canvas.is-pending {
@@ -947,27 +948,36 @@ button:focus:not(:focus-visible) {
 
 .scroll-page-badge {
   position: fixed;
-  top: 64px;
-  right: 20px;
+  top: 58px;
+  left: 50%;
+  transform: translateX(-50%);
   z-index: 25;
-  padding: 5px 10px;
+  padding: 4px 11px;
   border-radius: 999px;
-  background: var(--bg-elevated);
+  background: rgba(24, 24, 27, 0.82);
   backdrop-filter: blur(12px);
   -webkit-backdrop-filter: blur(12px);
-  border: 1px solid var(--border);
+  border: 1px solid rgba(255, 255, 255, 0.1);
   box-shadow: var(--shadow-sm);
-  color: var(--text);
-  font-size: 12px;
+  color: #f4f4f5;
+  font-size: 11.5px;
   font-weight: 500;
+  letter-spacing: 0.01em;
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
   pointer-events: none;
   opacity: 0;
-  transition: opacity 0.16s ease;
+  transition: opacity 0.2s ease;
 }
 
 .scroll-page-badge.is-visible {
   opacity: 1;
+}
+
+/* Hide scroll page pill whenever Find bar or toast is open so they never collide */
+body:has(.find-bar:not([hidden])) .scroll-page-badge,
+body:has(.toast.is-visible) .scroll-page-badge {
+  opacity: 0;
 }
 
 .pdf-canvas {
@@ -2216,14 +2226,7 @@ button:focus:not(:focus-visible) {
   }
 
   .scroll-page-badge {
-    top: auto;
-    right: auto;
-    left: 10px;
-    bottom: calc(70px + env(safe-area-inset-bottom, 0px));
-  }
-
-  .is-toolbar-hidden .scroll-page-badge {
-    bottom: calc(16px + env(safe-area-inset-bottom, 0px));
+    top: calc(56px + env(safe-area-inset-top, 0px));
   }
 
   .mobile-zoom-pill .icon-btn {

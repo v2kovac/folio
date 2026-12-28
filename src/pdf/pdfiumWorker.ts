@@ -471,6 +471,24 @@ function handleGetPageSize(
   };
 }
 
+function handleGetAllPageSizes(
+  m: WrappedPdfiumModule,
+  docId: string
+): { widths: Float32Array; heights: Float32Array } {
+  const entry = docs.get(docId);
+  if (!entry) throw new Error(`Document not loaded: ${docId}`);
+  const n = entry.numPages;
+  const widths = new Float32Array(n);
+  const heights = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const ok = m.FPDF_GetPageSizeByIndexF(entry.docPtr, i, scratchF32Rect);
+    const dv = new DataView(heapU8(m).buffer);
+    widths[i] = ok ? dv.getFloat32(scratchF32Rect, true) : 612;
+    heights[i] = ok ? dv.getFloat32(scratchF32Rect + 4, true) : 792;
+  }
+  return { widths, heights };
+}
+
 async function handleRenderPage(
   m: WrappedPdfiumModule,
   docId: string,
@@ -1547,6 +1565,9 @@ self.onmessage = async (event: MessageEvent) => {
         payload.extraRotation as Rotation
       );
       self.postMessage({ id, ok: true, result: res });
+    } else if (type === 'getAllPageSizes') {
+      const res = handleGetAllPageSizes(m, payload.docId as string);
+      self.postMessage({ id, ok: true, result: res }, { transfer: [res.widths.buffer, res.heights.buffer] });
     } else if (type === 'renderPage') {
       const res = await handleRenderPage(
         m,

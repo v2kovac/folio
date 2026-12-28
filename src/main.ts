@@ -737,7 +737,7 @@ const commandActions = {
     syncThemeIcon();
   },
   promptRename: () => {
-    docTitleInput.focus();
+    docTitleInput.focus({ preventScroll: true });
     docTitleInput.select();
   },
   jumpToPage: (index: number) => viewer.scrollToPage(index),
@@ -1295,6 +1295,21 @@ window.addEventListener('popstate', () => {
       syncingFromPopstate = false;
     }
   })();
+});
+
+// Prevent iOS Safari / PWA from panning the fixed layout viewport when the virtual keyboard opens/dismisses
+const pinOuterViewport = () => {
+  if (window.scrollX !== 0 || window.scrollY !== 0) {
+    window.scrollTo(0, 0);
+  }
+};
+window.visualViewport?.addEventListener('scroll', pinOuterViewport);
+window.visualViewport?.addEventListener('resize', pinOuterViewport);
+document.addEventListener('focusin', () => requestAnimationFrame(pinOuterViewport));
+document.addEventListener('focusout', () => {
+  pinOuterViewport();
+  requestAnimationFrame(pinOuterViewport);
+  window.setTimeout(pinOuterViewport, 80);
 });
 
 // Boot (prewarm PDF worker + load requested ?doc=<id> immediately in parallel with init)

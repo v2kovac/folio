@@ -17,6 +17,7 @@ export class PageSidebar {
   private onMergeClick: () => void;
   private dragFromIndex: number | null = null;
   private mountedCards = new Map<number, HTMLDivElement>();
+  private thumbCache = new Map<string, HTMLCanvasElement>();
   private mountedStart = 0;
   private mountedEnd = -1;
   private lastDocId: string | null = null;
@@ -137,14 +138,79 @@ export class PageSidebar {
     this.windowEl.style.setProperty('--sb-bottom', '0px');
   }
 
+  private clearThumbCache(): void {
+    for (const c of this.thumbCache.values()) {
+      c.width = 0;
+      c.height = 0;
+    }
+    this.thumbCache.clear();
+  }
+
+  private getThumbCacheKey(docId: string, sourcePageIndex: number, rotation: number): string {
+    return `${docId}:${sourcePageIndex}:${rotation}`;
+  }
+
+  private stashThumbCache(key: string, src: HTMLCanvasElement): void {
+    if (src.width < 4 || src.height < 4) return;
+    const existing = this.thumbCache.get(key);
+    let copy: HTMLCanvasElement;
+    if (existing) {
+      this.thumbCache.delete(key);
+      copy = existing;
+    } else {
+      copy = document.createElement('canvas');
+    }
+    copy.width = src.width;
+    copy.height = src.height;
+    const ctx = copy.getContext('2d', { alpha: false });
+    if (!ctx) return;
+    ctx.drawImage(src, 0, 0);
+    this.thumbCache.set(key, copy);
+
+    const maxThumbs = window.innerWidth <= 768 ? 80 : 140;
+    while (this.thumbCache.size > maxThumbs) {
+      const oldest = this.thumbCache.keys().next().value;
+      if (oldest === undefined) break;
+      const old = this.thumbCache.get(oldest);
+      if (old) {
+        old.width = 0;
+        old.height = 0;
+      }
+      this.thumbCache.delete(oldest);
+    }
+  }
+
   private createCard(index: number): HTMLDivElement {
     const doc = store.doc!;
     const page = doc.pages[index];
     const card = this.getTemplateCard(doc.pages.length > 1).cloneNode(true) as HTMLDivElement;
+    card.draggable = window.innerWidth > 768;
     if (index === store.currentPageIndex) card.classList.add('is-active');
     card.dataset.index = String(index);
     card.dataset.pageId = page.id;
     card.lastElementChild!.textContent = String(index + 1);
+
+    // Paint synchronously from in-memory thumbnail cache so thumbnails never pop in/out when scrolling or reopening sidebar
+    const cacheKey = this.getThumbCacheKey(page.docId, page.sourcePageIndex, page.rotation);
+    const cached = this.thumbCache.get(cacheKey);
+    if (cached && cached.width > 4) {
+      this.thumbCache.delete(cacheKey);
+      this.thumbCache.set(cacheKey, cached);
+      const wrap = card.querySelector<HTMLElement>('.thumb-canvas-wrap');
+      if (wrap) {
+        const canvas = document.createElement('canvas');
+        canvas.className = 'thumb-canvas';
+        canvas.width = cached.width;
+        canvas.height = cached.height;
+        const ctx = canvas.getContext('2d', { alpha: false });
+        if (ctx) {
+          ctx.drawImage(cached, 0, 0);
+          wrap.prepend(canvas);
+          card.dataset.rendered = '1';
+          card.classList.add('is-loaded');
+        }
+      }
+    }
     return card;
   }
 
@@ -176,10 +242,14 @@ export class PageSidebar {
 
     const viewTop = scrollTopOverride ?? this.listEl.scrollTop;
     const viewH = Math.max(400, this.listEl.clientHeight);
-    const firstVis = Math.max(0, Math.floor(viewTop / SLOT_HEIGHT));
-    const lastVis = Math.min(total - 1, Math.ceil((viewTop + viewH) / SLOT_HEIGHT));
-    const nextStart = Math.max(0, firstVis - BUFFER_CARDS);
-    const nextEnd = Math.min(total - 1, lastVis + BUFFER_CARDS);
+    let nextStart = 0;
+    let nextEnd = total - 1;
+    if (total > 40) {
+      const firstVis = Math.max(0, Math.floor(viewTop / SLOT_HEIGHT));
+      const lastVis = Math.min(total - 1, Math.ceil((viewTop + viewH) / SLOT_HEIGHT));
+      nextStart = Math.max(0, firstVis - BUFFER_CARDS);
+      nextEnd = Math.min(total - 1, lastVis + BUFFER_CARDS);
+    }
 
     if (!force && nextStart === this.mountedStart && nextEnd === this.mountedEnd) {
       this.updateSpacers(total);
@@ -268,8 +338,12 @@ export class PageSidebar {
       card.dataset.rendered = '1';
       const canvas = document.createElement('canvas');
       canvas.className = 'thumb-canvas is-pending';
+      const cacheKey = this.getThumbCacheKey(page.docId, page.sourcePageIndex, page.rotation);
 
-      void renderPageToCanvas(canvas, doc, page.docId, page.sourcePageIndex, page.rotation, 0.2, {
+      // Cap thumbnails strictly to ~60K pixels (~1ms in PDFium WASM even for huge 2400x3200 scanned PDFs!)
+      void renderPageToCanvas(canvas, doc, page.docId, page.sourcePageIndex, page.rotation, 0.35, {
+        draft: true,
+        maxPixels: 60_000,
         onAttach: () => {
           if (token === this.renderToken && card.dataset.rendered === '1' && card.isConnected) {
             wrap.prepend(canvas);
@@ -281,6 +355,7 @@ export class PageSidebar {
             if (!canvas.isConnected) wrap.prepend(canvas);
             canvas.classList.remove('is-pending');
             card.classList.add('is-loaded');
+            this.stashThumbCache(cacheKey, canvas);
           } else {
             canvas.width = 0;
             canvas.height = 0;
@@ -370,6 +445,7 @@ export class PageSidebar {
     const doc = store.doc;
     const sameDoc = Boolean(doc && this.lastDocId === doc.id);
     const prevScrollTop = sameDoc ? this.listEl.scrollTop : 0;
+    if (!sameDoc) this.clearThumbCache();
     this.lastDocId = doc?.id ?? null;
 
     this.clearMounted();

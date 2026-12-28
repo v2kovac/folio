@@ -101,7 +101,7 @@ export class HomeView {
     });
     this.searchClearBtn.addEventListener('click', () => {
       this.clearSearch();
-      this.searchInput.focus();
+      this.searchInput.focus({ preventScroll: true });
     });
 
     this.el.querySelector('[data-open]')!.addEventListener('click', (e) => {
