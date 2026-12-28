@@ -928,19 +928,31 @@ try {
 
     await wkPage.goto(URL, { waitUntil: 'networkidle' });
 
-    // 1) Open Sample with ZERO scrolling — verify BOTH visible pages (Page 1 AND Page 2 on mobile 390x844) paint immediately with zero blank Page 2!
-    const tSampleOpen = Date.now();
-    await wkPage.click('[data-sample]');
-    await wkPage.waitForFunction(() => {
-      const pages = Array.from(document.querySelectorAll('.pdf-page'));
-      if (pages.length < 2) return false;
-      return pages.slice(0, 2).every((p) => {
-        const c = p.querySelector('canvas:not(.is-pending)');
-        return c && c.width > 100 && c.height > 100 && getComputedStyle(c).opacity === '1';
+    // 1) Open Sample with ZERO scrolling — verify BOTH visible pages (Page 1 AND Page 2 on mobile 390x844) are painted
+    //    the exact frame the editor reveals (0ms blank Page 2 gap!), and verify WebKit's actual composited GPU screenshot
+    const sampleTiming = await wkPage.evaluate(async () => {
+      const t0 = performance.now();
+      document.querySelector('[data-sample]').click();
+      let tReveal = -1, tP1 = -1, tP2 = -1;
+      await new Promise((resolve) => {
+        const tick = () => {
+          const homeHidden = document.querySelector('.home-view')?.hidden;
+          const pages = document.querySelectorAll('.pdf-page');
+          const p1 = pages[0]?.querySelector('canvas:not(.is-pending)');
+          const p2 = pages[1]?.querySelector('canvas:not(.is-pending)');
+          const now = performance.now() - t0;
+          if (homeHidden && tReveal < 0) tReveal = now;
+          if (p1 && p1.width > 100 && getComputedStyle(p1).opacity === '1' && tP1 < 0) tP1 = now;
+          if (p2 && p2.width > 100 && getComputedStyle(p2).opacity === '1' && tP2 < 0) tP2 = now;
+          if (tReveal >= 0 && tP1 >= 0 && tP2 >= 0) resolve();
+          else requestAnimationFrame(tick);
+        };
+        requestAnimationFrame(tick);
       });
-    }, { timeout: 8000 });
-    const sampleBothMs = Date.now() - tSampleOpen;
-    assert.ok(sampleBothMs < (process.env.CI ? 3000 : 1200), `WebKit Sample took ${sampleBothMs}ms to paint BOTH visible pages`);
+      return { tReveal: Math.round(tReveal), tP1: Math.round(tP1), tP2: Math.round(tP2), p2Gap: Math.round(tP2 - tReveal) };
+    });
+    assert.ok(sampleTiming.p2Gap <= 34, `Visible Page 2 stayed blank ${sampleTiming.p2Gap}ms after reveal (${JSON.stringify(sampleTiming)})`);
+    assert.ok(sampleTiming.tP2 < (process.env.CI ? 6000 : 1000), `WebKit Sample took ${sampleTiming.tP2}ms to paint both visible pages`);
     await wkPage.waitForSelector('.pdf-page .pdf-text-layer span');
 
     // Capture WebKit's ACTUAL composited framebuffer for Page 1 (catches GPU-process "blank until scroll" bugs!)
