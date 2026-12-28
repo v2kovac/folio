@@ -99,10 +99,13 @@ function overlapsAny(candidate: Box, existing: Box[], threshold = 0.28): boolean
 
 function extractGeometry(
   ops: { fnArray: number[]; argsArray: unknown[] },
-  vpTransform: number[]
-): { segments: HSegment[]; rects: Box[] } {
+  vpTransform: number[],
+  pageW: number,
+  pageH: number
+): { segments: HSegment[]; rects: Box[]; imageBoxes: Box[] } {
   const segments: HSegment[] = [];
   const rects: Box[] = [];
+  const imageBoxes: Box[] = [];
 
   let ctm = [1, 0, 0, 1, 0, 0];
   const stack: number[][] = [];
@@ -127,6 +130,35 @@ function extractGeometry(
       ctm = stack.pop() ?? [1, 0, 0, 1, 0, 0];
     } else if (fn === OPS.transform && Array.isArray(args) && args.length === 6) {
       ctm = mulMatrix(ctm, args as number[]);
+    } else if (
+      fn === OPS.paintImageXObject ||
+      fn === OPS.paintInlineImageXObject ||
+      fn === OPS.paintImageMaskXObject ||
+      fn === OPS.paintImageMaskXObjectRepeat
+    ) {
+      const fullMat = mulMatrix(vpTransform, ctm);
+      const corners = [
+        applyMatrix(fullMat, 0, 0),
+        applyMatrix(fullMat, 1, 0),
+        applyMatrix(fullMat, 0, 1),
+        applyMatrix(fullMat, 1, 1),
+      ];
+      let minX = Infinity;
+      let minY = Infinity;
+      let maxX = -Infinity;
+      let maxY = -Infinity;
+      for (const [px, py] of corners) {
+        if (px < minX) minX = px;
+        if (py < minY) minY = py;
+        if (px > maxX) maxX = px;
+        if (py > maxY) maxY = py;
+      }
+      const w = maxX - minX;
+      const h = maxY - minY;
+      // Track embedded graphics/logos (skip full-page scanned background images so scanned forms still detect)
+      if (w >= 8 && h >= 8 && !(w > pageW * 0.82 && h > pageH * 0.82)) {
+        imageBoxes.push({ x: minX, y: minY, w, h });
+      }
     } else if (fn === OPS.constructPath && Array.isArray(args) && args.length >= 2) {
       const paintOp = args[0] as number;
       if (!PAINT_OPS.has(paintOp)) continue;
@@ -240,7 +272,7 @@ function extractGeometry(
     }
   }
 
-  return { segments, rects };
+  return { segments, rects, imageBoxes };
 }
 
 function mergeHorizontalSegments(segments: HSegment[]): HSegment[] {
@@ -257,11 +289,16 @@ function mergeHorizontalSegments(segments: HSegment[]): HSegment[] {
   return merged;
 }
 
+export interface DetectionResult {
+  fields: DetectedField[];
+  isFormLike: boolean;
+}
+
 export async function detectFillableFields(
   page: PDFPageProxy,
   extraRotation: Rotation,
   acroFields: FormFieldInfo[]
-): Promise<DetectedField[]> {
+): Promise<DetectionResult> {
   const totalRotation = (page.rotate + extraRotation) % 360;
   const vp = page.getViewport({ scale: 1, rotation: totalRotation });
   const pageW = vp.width;
@@ -299,7 +336,12 @@ export async function detectFillableFields(
     placeholder?: string;
   }> = [];
 
-  const tryAdd = (kind: DetectedField['kind'], box: Box, fontSize: number, placeholder?: string) => {
+  const { segments, rects, imageBoxes } = extractGeometry(opList, vp.transform, pageW, pageH);
+  let strongFormSignals = 0;
+
+  const tryAdd = (kind: DetectedField['kind'], box: Box, fontSize: number, placeholder?: string, strong = false) => {
+    // Skip extreme header/footer margin zones (logos, page numbers, copyright rules)
+    if (box.y < pageH * 0.04 || box.y + box.h > pageH * 0.96) return;
     // Clamp inside page bounds
     const x = Math.max(4, Math.min(pageW - 10, box.x));
     const y = Math.max(4, Math.min(pageH - 10, box.y));
@@ -308,11 +350,11 @@ export async function detectFillableFields(
     if (w < 9 || h < 9) return;
     const clamped: Box = { x, y, w, h };
     if (overlapsAny(clamped, occupied, 0.25)) return;
+    if (overlapsAny(clamped, imageBoxes, 0.25)) return;
     occupied.push(clamped);
     results.push({ kind, box: clamped, fontSize, placeholder });
+    if (strong) strongFormSignals++;
   };
-
-  const { segments, rects } = extractGeometry(opList, vp.transform);
 
   // Pass 1: Drawn rectangles (checkboxes, single-line text boxes, multi-line/signature boxes)
   // Process smaller boxes first so inner cells win over outer container frames
@@ -325,7 +367,7 @@ export async function detectFillableFields(
     if (r.w >= 9 && r.w <= 22 && r.h >= 9 && r.h <= 22) {
       const ratio = r.w / r.h;
       if (ratio >= 0.72 && ratio <= 1.38 && cov < 0.15) {
-        tryAdd('checkbox', r, 12);
+        tryAdd('checkbox', r, 12, undefined, true);
       }
       continue;
     }
@@ -369,7 +411,7 @@ export async function detectFillableFields(
       const by = run.y + run.h - bh - 1;
       // Skip if non-underscore text is already stamped over this blank
       if (textHorizontalCoverage(bx, bx + bw, by, by + bh, runs, run) >= 0.18) continue;
-      tryAdd('text', { x: bx, y: by, w: bw, h: bh }, Math.min(14, Math.max(10, run.fontSize)));
+      tryAdd('text', { x: bx, y: by, w: bw, h: bh }, Math.min(14, Math.max(10, run.fontSize)), undefined, true);
     }
   }
 
@@ -399,7 +441,15 @@ export async function detectFillableFields(
     const stripBot = seg.y - 2;
     const hCov = textHorizontalCoverage(seg.x1, seg.x2, stripTop, stripBot, runs);
     if (hCov < 0.16) {
-      tryAdd('text', { x: seg.x1 + 1, y: seg.y - 17, w: w - 2, h: 16 }, 11);
+      // A line preceded by a short text label on the same baseline (e.g. "Name: _____") is a strong form signal
+      const hasLeftLabel = runs.some(
+        (r) =>
+          r.x + r.w <= seg.x1 + 4 &&
+          seg.x1 - (r.x + r.w) <= 28 &&
+          Math.abs(r.y + r.h - seg.y) <= 8 &&
+          r.str.trim().length >= 2
+      );
+      tryAdd('text', { x: seg.x1 + 1, y: seg.y - 17, w: w - 2, h: 16 }, 11, undefined, hasLeftLabel);
     }
   }
 
@@ -441,7 +491,7 @@ export async function detectFillableFields(
     const by = run.y + run.h - bh + 2;
     const box: Box = { x: startX, y: by, w: Math.min(availW, 220), h: bh };
     if (textCoverage(box, runs, false) < 0.05) {
-      tryAdd('text', box, Math.min(13, Math.max(10, run.fontSize)));
+      tryAdd('text', box, Math.min(13, Math.max(10, run.fontSize)), undefined, true);
     }
   }
 
@@ -453,7 +503,7 @@ export async function detectFillableFields(
     return a.box.x - b.box.x;
   });
 
-  return results.map((r, idx) => ({
+  const fields = results.map((r, idx) => ({
     id: `det_${idx}_${Math.round(r.box.x)}_${Math.round(r.box.y)}`,
     kind: r.kind,
     x: r.box.x / pageW,
@@ -463,4 +513,9 @@ export async function detectFillableFields(
     fontSize: r.fontSize,
     placeholder: r.placeholder,
   }));
+
+  return {
+    fields,
+    isFormLike: acroFields.length >= 2 || strongFormSignals >= 2,
+  };
 }

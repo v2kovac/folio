@@ -877,6 +877,13 @@ button:focus:not(:focus-visible) {
   height: 86%;
 }
 
+/* On non-form pages (sheet music, articles, slides), keep detected hints invisible until hovered or tapped */
+.pdf-detected-layer:not(.is-form-like) .detected-input:not(:focus):not(:hover),
+.pdf-detected-layer:not(.is-form-like) .detected-checkbox:not(:focus):not(:hover):not(.is-checked) {
+  border-color: transparent;
+  background: transparent;
+}
+
 .sidebar-backdrop {
   display: none;
 }

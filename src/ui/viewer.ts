@@ -660,14 +660,15 @@ export class DocumentViewer {
     ).catch(() => [] as FormFieldInfo[]);
     this.renderFormFields(host, fields);
 
-    const detected = await extractDetectedFields(
+    const { fields: detected, isFormLike } = await extractDetectedFields(
       host.pageSpec.docId,
       buf,
       host.pageSpec.sourcePageIndex,
       host.pageSpec.rotation,
       fields
-    ).catch(() => [] as DetectedField[]);
+    ).catch(() => ({ fields: [] as DetectedField[], isFormLike: false }));
     host.detectedFields = detected;
+    host.detectedLayer.classList.toggle('is-form-like', isFormLike);
     host.detectedOverlayIds = new Set(detected.map((d) => `${host.pageSpec.id}__${d.id}`));
     this.renderDetectedFields(host);
     this.renderPageOverlays(host);

@@ -1,8 +1,8 @@
 import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import type { PDFDocumentProxy, RenderTask } from 'pdfjs-dist/types/src/display/api';
-import type { DetectedField, DocRecord, FormFieldInfo, Rotation } from '../types';
-import { detectFillableFields } from './detector';
+import type { DocRecord, FormFieldInfo, Rotation } from '../types';
+import { detectFillableFields, type DetectionResult } from './detector';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
@@ -259,7 +259,7 @@ export async function extractDetectedFields(
   pageIndex: number,
   extraRotation: Rotation,
   acroFields: FormFieldInfo[]
-): Promise<DetectedField[]> {
+): Promise<DetectionResult> {
   const pdf = await loadPdfProxy(docId, buffer);
   const page = await pdf.getPage(pageIndex + 1);
   return detectFillableFields(page, extraRotation, acroFields);
