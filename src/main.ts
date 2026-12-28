@@ -580,6 +580,17 @@ async function handlePasteFromClipboard(): Promise<void> {
   }
 }
 
+function openExternalUrl(url: string): void {
+  // On mobile/iOS, window.open('_blank') spawns an orphaned about:blank tab when Universal Links hands off to native apps (e.g. GitHub)
+  const isMobile = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent);
+  if (isMobile) {
+    void store.flushSave(false);
+    window.location.assign(url);
+  } else {
+    window.open(url, '_blank', 'noopener,noreferrer');
+  }
+}
+
 const commandActions = {
   openFilePicker: () => openInput.click(),
   mergeFilePicker: () => mergeInput.click(),
@@ -601,17 +612,13 @@ const commandActions = {
   jumpToPage: (index: number) => viewer.scrollToPage(index),
   likeDev: () => {
     showToast('Thanks for the ★! Opening GitHub…');
-    window.open('https://github.com/v2kovac/folio', '_blank', 'noopener,noreferrer');
+    openExternalUrl('https://github.com/v2kovac/folio');
   },
   reportIssue: () => {
     const body = encodeURIComponent(
       `### What happened?\n\n\n### Environment\n- Viewport: ${window.innerWidth}x${window.innerHeight}\n- User Agent: ${navigator.userAgent}\n`
     );
-    window.open(
-      `https://github.com/v2kovac/folio/issues/new?body=${body}`,
-      '_blank',
-      'noopener,noreferrer'
-    );
+    openExternalUrl(`https://github.com/v2kovac/folio/issues/new?body=${body}`);
   },
 };
 
