@@ -234,6 +234,7 @@ function stepDocumentSearch(delta: 1 | -1): void {
 
 const findBar = new FindBar({
   onInputActivity: () => {
+    viewer.pauseBackgroundWork(500);
     if (searchAbort) {
       searchAbort.abort();
       searchAbort = null;
@@ -968,6 +969,7 @@ window.addEventListener('keydown', (e) => {
 
 // React to store changes cleanly
 let lastZoom = store.zoom;
+let awaitingFirstPaint = false;
 function syncShell(): void {
   const hasDoc = Boolean(store.doc);
   appEl.classList.toggle('has-doc', hasDoc);
@@ -975,7 +977,14 @@ function syncShell(): void {
     el.hidden = !hasDoc;
   });
   editorShellEl.hidden = !hasDoc;
-  homeView.el.hidden = hasDoc;
+  if (hasDoc && awaitingFirstPaint) {
+    // Keep Home covering (or stack hidden) until Page 1 finishes painting so there is zero blank-white flash on cold open
+    viewer.el.classList.add('is-opening');
+  } else {
+    viewer.el.classList.remove('is-opening');
+    homeView.el.classList.remove('is-covering');
+    homeView.el.hidden = hasDoc;
+  }
   toolDockEl.hidden = !(hasDoc && store.toolbarOpen);
   appEl.classList.toggle('is-toolbar-hidden', !store.toolbarOpen);
   appEl.querySelector('[data-toolbar-toggle]')?.setAttribute('aria-pressed', String(store.toolbarOpen));
@@ -1057,23 +1066,45 @@ store.subscribe((kind) => {
     findBar.close(true);
     clearSearchIndexCache();
     if (!store.doc) {
+      awaitingFirstPaint = false;
       clearPdfProxyCache();
       if (updatePending) {
         void applyAppUpdate();
         return;
       }
+    } else {
+      awaitingFirstPaint = true;
+      if (!homeView.el.hidden) {
+        homeView.el.classList.add('is-covering');
+      }
     }
     syncShell();
     sidebar.render(true);
-    void viewer.rebuildPages({ fitInitialZoom: true, onZoomReady: () => { lastZoom = store.zoom; } }).then(() => {
-      if (store.doc) {
-        lastZoom = store.zoom;
-        syncShell();
-        sidebar.startThumbnails();
-        const firstCanvas = viewer.getFirstPageCanvas();
-        store.flushInitialSave(firstCanvas ? snapshotCanvasThumbnail(firstCanvas) : undefined);
-      }
-    });
+    const finishFirstPaint = () => {
+      if (!awaitingFirstPaint) return;
+      awaitingFirstPaint = false;
+      viewer.el.classList.remove('is-opening');
+      homeView.el.classList.remove('is-covering');
+      homeView.el.hidden = Boolean(store.doc);
+    };
+    void viewer
+      .rebuildPages({
+        fitInitialZoom: true,
+        onZoomReady: () => {
+          lastZoom = store.zoom;
+        },
+        onFirstPaint: finishFirstPaint,
+      })
+      .then(() => {
+        finishFirstPaint();
+        if (store.doc) {
+          lastZoom = store.zoom;
+          syncShell();
+          sidebar.startThumbnails();
+          const firstCanvas = viewer.getFirstPageCanvas();
+          store.flushInitialSave(firstCanvas ? snapshotCanvasThumbnail(firstCanvas) : undefined);
+        }
+      });
     homeView.render();
   } else if (kind === 'pages') {
     syncShell();

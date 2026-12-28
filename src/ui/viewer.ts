@@ -46,6 +46,7 @@ export class DocumentViewer {
   private scrollRenderTimer: number | null = null;
   private zoomRenderTimer: number | null = null;
   private lastScrollRenderAt = 0;
+  private backgroundPausedUntil = 0;
   private searchMatchesByPage = new Map<string, Array<{ matchIdx: number; match: SearchMatch }>>();
   private activeSearchIndex = -1;
   private searchRenderToken = 0;
@@ -98,6 +99,26 @@ export class DocumentViewer {
       },
       { passive: true }
     );
+  }
+
+  /** Pause off-screen buffer rendering & form/text background work while user is actively typing in Find. */
+  pauseBackgroundWork(ms = 450): void {
+    this.backgroundPausedUntil = Math.max(this.backgroundPausedUntil, performance.now() + ms);
+    for (const h of this.renderedHosts) {
+      if (h.pendingCanvas && !this.isNearViewport(h, 120)) {
+        cancelPageRender(h.pendingCanvas);
+        h.pendingCanvas.width = 0;
+        h.pendingCanvas.height = 0;
+        h.pendingCanvas.remove();
+        h.pendingCanvas = null;
+        h.pendingScale = 0;
+        if (!h.canvas) this.renderedHosts.delete(h);
+      }
+    }
+  }
+
+  private isBackgroundPaused(): boolean {
+    return performance.now() < this.backgroundPausedUntil;
   }
 
   private getPreRenderMargin(): number {
@@ -172,11 +193,12 @@ export class DocumentViewer {
     }
 
     // Paint all currently visible canvases first with worker priority, then pre-render buffer canvases sequentially
-    // (skipping any buffer page that already scrolled away). Only run text/form layers when scrolling settles.
+    // (skipping any buffer page that already scrolled away or while user is actively typing in Find).
     const visibleCanvasJobs = onScreen.map((h) => this.ensureCanvasRendered(h, true));
     void Promise.all(visibleCanvasJobs).then(async () => {
-      if (loadForms) {
+      if (loadForms && !this.isBackgroundPaused()) {
         for (const h of onScreen) {
+          if (this.isBackgroundPaused()) break;
           if (this.isNearViewport(h, 120)) {
             void this.ensureTextLayerLoaded(h);
             void this.ensureFormsLoaded(h);
@@ -184,6 +206,7 @@ export class DocumentViewer {
         }
       }
       for (const h of buffered) {
+        if (this.isBackgroundPaused()) break;
         if (!this.isNearViewport(h, this.getPreRenderMargin())) continue;
         await this.ensureCanvasRendered(h, false);
       }
@@ -468,8 +491,10 @@ export class DocumentViewer {
     this.renderVisiblePages();
   }
 
-  async rebuildPages(options: { preservePage?: boolean; fitInitialZoom?: boolean; onZoomReady?: () => void } = {}): Promise<void> {
-    const { preservePage = false, fitInitialZoom = false, onZoomReady } = options;
+  async rebuildPages(
+    options: { preservePage?: boolean; fitInitialZoom?: boolean; onZoomReady?: () => void; onFirstPaint?: () => void } = {}
+  ): Promise<void> {
+    const { preservePage = false, fitInitialZoom = false, onZoomReady, onFirstPaint } = options;
     const token = ++this.rebuildToken;
     const targetPageIndex = store.currentPageIndex;
 
@@ -675,14 +700,27 @@ export class DocumentViewer {
       visibleHosts.push(this.hostList[Math.min(targetPageIndex, this.hostList.length - 1)]);
     }
 
-    for (const vh of visibleHosts) {
-      await this.ensureCanvasRendered(vh, true);
-      if (token !== this.rebuildToken) return;
-      void this.ensureTextLayerLoaded(vh);
-      void this.ensureFormsLoaded(vh);
+    let revealed = false;
+    const revealOnce = () => {
+      if (revealed) return;
+      revealed = true;
+      onFirstPaint?.();
+    };
+
+    try {
+      for (let i = 0; i < visibleHosts.length; i++) {
+        const vh = visibleHosts[i];
+        await this.ensureCanvasRendered(vh, true);
+        if (token !== this.rebuildToken) return;
+        if (i === 0) revealOnce();
+        void this.ensureTextLayerLoaded(vh);
+        void this.ensureFormsLoaded(vh);
+      }
+    } finally {
+      revealOnce();
     }
     for (const bh of bufferHosts) {
-      if (token !== this.rebuildToken) return;
+      if (token !== this.rebuildToken || this.isBackgroundPaused()) return;
       if (!this.isNearViewport(bh, this.getPreRenderMargin())) continue;
       await this.ensureCanvasRendered(bh, false);
     }

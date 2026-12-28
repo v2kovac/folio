@@ -89,6 +89,7 @@ export class FindBar {
   open(initialQuery?: string): void {
     this._isOpen = true;
     this.el.hidden = false;
+    this.callbacks.onInputActivity?.();
     if (typeof initialQuery === 'string') {
       this.input.value = initialQuery;
       this.callbacks.onQueryChange(initialQuery);

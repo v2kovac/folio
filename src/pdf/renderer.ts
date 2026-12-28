@@ -18,21 +18,14 @@ let workerWarmed = false;
 export function prewarmPdfWorker(): void {
   if (workerWarmed || typeof window === 'undefined') return;
   workerWarmed = true;
-  // Boot one reusable PDF.js Web Worker right after first paint so PDF opens have zero worker-boot latency
-  const warm = () => {
+  // Boot one reusable PDF.js Web Worker on the very first frame after paint (zero 80-250ms Safari idle delay)
+  requestAnimationFrame(() => {
     try {
       void getSharedWorker().promise.catch(() => {});
     } catch {
       // ignore
     }
-  };
-  const ric = (window as unknown as { requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => void })
-    .requestIdleCallback;
-  if (typeof ric === 'function') {
-    ric(warm, { timeout: 250 });
-  } else {
-    setTimeout(warm, 80);
-  }
+  });
 }
 
 const docCache = new Map<string, Promise<PDFDocumentProxy>>();

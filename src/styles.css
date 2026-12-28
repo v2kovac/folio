@@ -354,7 +354,19 @@ button:focus:not(:focus-visible) {
 }
 
 /* Workspace */
+.home-view.is-covering {
+  position: absolute;
+  inset: 0;
+  z-index: 30;
+  background: var(--bg);
+}
+
+.viewer-scroll.is-opening .viewer-stack {
+  opacity: 0;
+}
+
 .workspace {
+  position: relative;
   flex: 1;
   min-height: 0;
   min-width: 0;
