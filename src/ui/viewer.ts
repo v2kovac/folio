@@ -2615,7 +2615,7 @@ export class DocumentViewer {
       edit.innerHTML = iconSvg('pencil', 13);
       edit.addEventListener('click', () => {
         const ed = hostEl.querySelector<HTMLElement>('.overlay-text-edit');
-        if (ed) {
+        if (ed && (!ed.isContentEditable || document.activeElement !== ed)) {
           ed.contentEditable = 'true';
           ed.classList.add('is-editing');
           ed.focus({ preventScroll: true });

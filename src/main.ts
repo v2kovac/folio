@@ -1313,19 +1313,21 @@ window.addEventListener('popstate', () => {
   })();
 });
 
-// Prevent iOS Safari / PWA from panning the fixed layout viewport when the virtual keyboard opens/dismisses
-const pinOuterViewport = () => {
-  if (window.scrollX !== 0 || window.scrollY !== 0) {
-    window.scrollTo(0, 0);
-  }
-};
-window.visualViewport?.addEventListener('scroll', pinOuterViewport);
-window.visualViewport?.addEventListener('resize', pinOuterViewport);
-document.addEventListener('focusin', () => requestAnimationFrame(pinOuterViewport));
+// Clean up any stale outer window scroll once the iOS virtual keyboard finishes dismissing
+// (never fight visualViewport while an input/contentEditable is focused, which causes an iOS tug-of-war loop).
 document.addEventListener('focusout', () => {
-  pinOuterViewport();
-  requestAnimationFrame(pinOuterViewport);
-  window.setTimeout(pinOuterViewport, 80);
+  requestAnimationFrame(() => {
+    const active = document.activeElement as HTMLElement | null;
+    const stillTyping =
+      active &&
+      (active.tagName === 'INPUT' ||
+        active.tagName === 'TEXTAREA' ||
+        active.tagName === 'SELECT' ||
+        active.isContentEditable);
+    if (!stillTyping && (window.scrollX !== 0 || window.scrollY !== 0)) {
+      window.scrollTo(0, 0);
+    }
+  });
 });
 
 // Boot (prewarm PDF worker + load requested ?doc=<id> immediately in parallel with init)
