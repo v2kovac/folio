@@ -7,6 +7,22 @@ import { exportDocument } from './exporter';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
+let workerWarmed = false;
+export function prewarmPdfWorker(): void {
+  if (workerWarmed || typeof window === 'undefined') return;
+  workerWarmed = true;
+  // Fetch worker script into HTTP/SW cache during idle time so first PDF open is instant
+  const warm = () => {
+    void fetch(pdfWorkerUrl, { credentials: 'same-origin' }).catch(() => {});
+  };
+  const ric = (window as unknown as { requestIdleCallback?: (cb: () => void) => void }).requestIdleCallback;
+  if (typeof ric === 'function') {
+    ric(warm);
+  } else {
+    setTimeout(warm, 600);
+  }
+}
+
 const docCache = new Map<string, Promise<PDFDocumentProxy>>();
 const activeRenders = new WeakMap<HTMLCanvasElement, RenderTask>();
 const renderTokens = new WeakMap<HTMLCanvasElement, number>();

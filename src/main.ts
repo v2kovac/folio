@@ -1,7 +1,7 @@
 import './styles.css';
 import { store, uid } from './state';
 import { getTheme, toggleTheme } from './storage';
-import { clearPdfProxyCache, generateThumbnail, loadPdfProxy } from './pdf/renderer';
+import { clearPdfProxyCache, loadPdfProxy, prewarmPdfWorker } from './pdf/renderer';
 import { PDFDocument } from 'pdf-lib';
 import { exportDocument } from './pdf/exporter';
 import { createSamplePdf } from './pdf/sample';
@@ -205,14 +205,13 @@ async function openPdfBuffer(name: string, buffer: ArrayBuffer): Promise<void> {
       sourcePageIndex: i,
       rotation: 0,
     }));
-    const thumbnailDataUrl = await generateThumbnail(srcId, buffer, 0, 0).catch(() => '');
     const now = Date.now();
     const record: DocRecord = {
       id: uid('doc'),
       name: name.replace(/\.pdf$/i, '') || 'Untitled',
       createdAt: now,
       updatedAt: now,
-      thumbnailDataUrl,
+      thumbnailDataUrl: '',
       sourceDocs: { [srcId]: buffer },
       pages,
       formValues: {},
@@ -922,4 +921,5 @@ document.addEventListener('gesturechange', (e) => e.preventDefault(), { passive:
 void store.init().then(() => {
   syncShell();
   homeView.render();
+  prewarmPdfWorker();
 });

@@ -17,6 +17,7 @@ interface PageHost {
   renderedScale: number;
   baseWidth: number;
   baseHeight: number;
+  sizeResolved: boolean;
   formLoaded: boolean;
   detectedFields: DetectedField[];
   detectedOverlayIds: Set<string>;
@@ -97,7 +98,21 @@ export class DocumentViewer {
     });
     if (bestIdx >= 0) {
       store.setCurrentPage(bestIdx);
+      this.evictDistantCanvases(bestIdx);
     }
+  }
+
+  private evictDistantCanvases(centerIndex: number): void {
+    const doc = store.doc;
+    if (!doc || doc.pages.length <= 12) return;
+    doc.pages.forEach((p, idx) => {
+      if (Math.abs(idx - centerIndex) <= 5) return;
+      const host = this.hosts.get(p.id);
+      if (!host || host.renderedScale === 0) return;
+      host.renderedScale = 0;
+      host.canvas.width = 1;
+      host.canvas.height = 1;
+    });
   }
 
   getFitWidthScale(): number {
@@ -243,14 +258,39 @@ export class DocumentViewer {
       return;
     }
 
-    // Resolve all page sizes BEFORE mutating DOM so rapid rotations/edits never interleave or duplicate pages
-    const sizes: Array<{ spec: PageSpec; width: number; height: number }> = [];
-    for (const spec of doc.pages) {
-      const buf = doc.sourceDocs[spec.docId];
-      if (!buf) continue;
-      const size = await getPageSize(spec.docId, buf, spec.sourcePageIndex, spec.rotation);
+    // For <=12 pages resolve all sizes in parallel; for large PDFs resolve only the target page first for instant first paint
+    const sizes: Array<{ spec: PageSpec; width: number; height: number; sizeResolved: boolean }> = [];
+    if (doc.pages.length <= 12) {
+      const resolved = await Promise.all(
+        doc.pages.map(async (spec) => {
+          const buf = doc.sourceDocs[spec.docId];
+          if (!buf) return null;
+          const size = await getPageSize(spec.docId, buf, spec.sourcePageIndex, spec.rotation);
+          return { spec, width: size.width, height: size.height, sizeResolved: true };
+        })
+      );
       if (token !== this.rebuildToken) return;
-      sizes.push({ spec, width: size.width, height: size.height });
+      for (const item of resolved) {
+        if (item) sizes.push(item);
+      }
+    } else {
+      const pivotIdx = Math.max(0, Math.min(doc.pages.length - 1, targetPageIndex));
+      const pivotSpec = doc.pages[pivotIdx];
+      const pivotBuf = pivotSpec ? doc.sourceDocs[pivotSpec.docId] : undefined;
+      const pivotSize =
+        pivotSpec && pivotBuf
+          ? await getPageSize(pivotSpec.docId, pivotBuf, pivotSpec.sourcePageIndex, pivotSpec.rotation)
+          : { width: 612, height: 792 };
+      if (token !== this.rebuildToken) return;
+      doc.pages.forEach((spec, idx) => {
+        if (!doc.sourceDocs[spec.docId]) return;
+        sizes.push({
+          spec,
+          width: pivotSize.width,
+          height: pivotSize.height,
+          sizeResolved: idx === pivotIdx,
+        });
+      });
     }
 
     if (token !== this.rebuildToken) return;
@@ -274,7 +314,7 @@ export class DocumentViewer {
     this.stack.innerHTML = '';
 
     for (let i = 0; i < sizes.length; i++) {
-      const { spec, width, height } = sizes[i];
+      const { spec, width, height, sizeResolved } = sizes[i];
 
       const wrapper = document.createElement('div');
       wrapper.className = 'pdf-page';
@@ -284,6 +324,8 @@ export class DocumentViewer {
 
       const canvas = document.createElement('canvas');
       canvas.className = 'pdf-canvas';
+      canvas.width = 1;
+      canvas.height = 1;
 
       const formLayer = document.createElement('div');
       formLayer.className = 'pdf-form-layer';
@@ -311,6 +353,7 @@ export class DocumentViewer {
         renderedScale: 0,
         baseWidth: width,
         baseHeight: height,
+        sizeResolved,
         formLoaded: false,
         detectedFields: [],
         detectedOverlayIds: new Set(),
@@ -390,6 +433,22 @@ export class DocumentViewer {
     if (!doc) return;
     const buf = doc.sourceDocs[host.pageSpec.docId];
     if (!buf) return;
+
+    if (!host.sizeResolved) {
+      host.sizeResolved = true;
+      const size = await getPageSize(
+        host.pageSpec.docId,
+        buf,
+        host.pageSpec.sourcePageIndex,
+        host.pageSpec.rotation
+      ).catch(() => null);
+      if (size && (Math.abs(size.width - host.baseWidth) > 0.5 || Math.abs(size.height - host.baseHeight) > 0.5)) {
+        host.baseWidth = size.width;
+        host.baseHeight = size.height;
+        host.wrapper.style.width = `${size.width * store.zoom}px`;
+        host.wrapper.style.height = `${size.height * store.zoom}px`;
+      }
+    }
 
     if (force || Math.abs(host.renderedScale - store.zoom) > 0.005) {
       host.renderedScale = store.zoom;
@@ -1151,11 +1210,34 @@ export class DocumentViewer {
           handle.addEventListener('pointerup', finishResize);
           handle.addEventListener('pointercancel', finishResize);
         });
+        const pill = this.buildSelectionPill(ov, el);
         el.appendChild(handle);
-        el.appendChild(this.buildSelectionPill(ov, el));
+        el.appendChild(pill);
+        host.overlayLayer.appendChild(el);
+        this.clampPillIntoView(pill);
+      } else {
+        host.overlayLayer.appendChild(el);
       }
+    }
+  }
 
-      host.overlayLayer.appendChild(el);
+  private clampPillIntoView(pill: HTMLDivElement): void {
+    const viewRect = this.el.getBoundingClientRect();
+    if (viewRect.width === 0) return;
+    const pad = 10;
+    let pRect = pill.getBoundingClientRect();
+    if (pRect.top < viewRect.top + 8 && !pill.classList.contains('is-below')) {
+      pill.classList.add('is-below');
+      pRect = pill.getBoundingClientRect();
+    }
+    let shift = 0;
+    if (pRect.left < viewRect.left + pad) {
+      shift = viewRect.left + pad - pRect.left;
+    } else if (pRect.right > viewRect.right - pad) {
+      shift = viewRect.right - pad - pRect.right;
+    }
+    if (Math.abs(shift) > 0.5) {
+      pill.style.transform = `translateX(calc(-50% + ${Math.round(shift)}px))`;
     }
   }
 

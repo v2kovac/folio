@@ -8,6 +8,8 @@ export class PageSidebar {
   private onJumpToPage: (index: number) => void;
   private onMergeClick: () => void;
   private dragFromIndex: number | null = null;
+  private thumbObserver: IntersectionObserver;
+  private lastActiveIndex = -1;
 
   constructor(onJumpToPage: (index: number) => void, onMergeClick: () => void) {
     this.onJumpToPage = onJumpToPage;
@@ -31,10 +33,39 @@ export class PageSidebar {
 
     this.listEl = this.el.querySelector('.sidebar-list')!;
     this.el.querySelector('[data-merge]')!.addEventListener('click', () => this.onMergeClick());
+
+    // Render sidebar thumbnails lazily as they enter view so 100-page PDFs never jam the PDF worker
+    this.thumbObserver = new IntersectionObserver(
+      (entries) => {
+        const doc = store.doc;
+        if (!doc) return;
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue;
+          const card = entry.target as HTMLElement;
+          if (card.dataset.rendered === '1') continue;
+          const idx = Number(card.dataset.index);
+          const page = doc.pages[idx];
+          if (!page) continue;
+          const buf = doc.sourceDocs[page.docId];
+          const canvas = card.querySelector<HTMLCanvasElement>('.thumb-canvas');
+          if (buf && canvas) {
+            card.dataset.rendered = '1';
+            this.thumbObserver.unobserve(card);
+            void renderPageToCanvas(canvas, page.docId, buf, page.sourcePageIndex, page.rotation, 0.2)
+              .then(() => card.classList.add('is-loaded'))
+              .catch(() => {
+                card.dataset.rendered = '0';
+              });
+          }
+        }
+      },
+      { root: this.listEl, rootMargin: '240px 0px' }
+    );
   }
 
   render(): void {
     const doc = store.doc;
+    this.thumbObserver.disconnect();
     this.el.classList.toggle('is-collapsed', !store.sidebarOpen || !doc);
     if (!doc) {
       this.listEl.innerHTML = '';
@@ -52,11 +83,9 @@ export class PageSidebar {
       card.dataset.index = String(index);
       card.dataset.pageId = page.id;
 
-      const overlayCount = doc.overlays.filter((o) => o.pageId === page.id).length;
-
       card.innerHTML = `
         <div class="thumb-canvas-wrap">
-          <canvas class="thumb-canvas"></canvas>
+          <canvas class="thumb-canvas" width="1" height="1"></canvas>
           <div class="thumb-actions">
             <button type="button" class="thumb-action-btn" data-rotate title="Rotate 90° CW">${iconSvg('rotate-cw', 12)}</button>
             ${
@@ -65,16 +94,9 @@ export class PageSidebar {
                 : ''
             }
           </div>
-          ${overlayCount > 0 ? `<span class="thumb-badge">${overlayCount}</span>` : ''}
         </div>
         <div class="thumb-label">${index + 1}</div>
       `;
-
-      const canvas = card.querySelector<HTMLCanvasElement>('.thumb-canvas')!;
-      const buf = doc.sourceDocs[page.docId];
-      if (buf) {
-        void renderPageToCanvas(canvas, page.docId, buf, page.sourcePageIndex, page.rotation, 0.2).catch(() => {});
-      }
 
       card.addEventListener('click', (e) => {
         if ((e.target as HTMLElement).closest('button')) return;
@@ -123,31 +145,21 @@ export class PageSidebar {
       });
 
       this.listEl.appendChild(card);
+      this.thumbObserver.observe(card);
     });
   }
 
   syncActive(): void {
     const doc = store.doc;
     this.el.classList.toggle('is-collapsed', !store.sidebarOpen || !doc);
+    const activeChanged = this.lastActiveIndex !== store.currentPageIndex;
+    this.lastActiveIndex = store.currentPageIndex;
     this.listEl.querySelectorAll<HTMLElement>('.thumb-card').forEach((card) => {
       const idx = Number(card.dataset.index);
-      card.classList.toggle('is-active', idx === store.currentPageIndex);
-      if (!doc) return;
-      const pageId = card.dataset.pageId;
-      if (!pageId) return;
-      const count = doc.overlays.filter((o) => o.pageId === pageId).length;
-      const wrap = card.querySelector<HTMLElement>('.thumb-canvas-wrap');
-      if (!wrap) return;
-      let badge = wrap.querySelector<HTMLElement>('.thumb-badge');
-      if (count > 0) {
-        if (!badge) {
-          badge = document.createElement('span');
-          badge.className = 'thumb-badge';
-          wrap.appendChild(badge);
-        }
-        badge.textContent = String(count);
-      } else if (badge) {
-        badge.remove();
+      const active = idx === store.currentPageIndex;
+      card.classList.toggle('is-active', active);
+      if (active && activeChanged && store.sidebarOpen) {
+        card.scrollIntoView({ block: 'nearest' });
       }
     });
   }

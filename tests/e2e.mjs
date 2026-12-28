@@ -178,8 +178,11 @@ try {
 
     // Text tool — also verify clicking Bold in floating pill while actively typing works on the first click!
     await runCommand('Add Text', 'Add Text');
-    await page.mouse.click(box.x + box.width * 0.2, box.y + box.height * 0.14);
+    await page.mouse.click(box.x + 12, box.y + box.height * 0.14);
     await page.keyboard.type('Approved Note');
+    const pillBox = await p1.locator('.overlay-item.is-text .overlay-pill').boundingBox();
+    const viewerBox = await page.locator('.viewer-scroll').boundingBox();
+    assert.ok(pillBox && viewerBox && pillBox.x >= viewerBox.x, `Selection pill must clamp inside viewport, got pill.x=${pillBox?.x} vs viewer.x=${viewerBox?.x}`);
     await p1.locator('.overlay-item.is-text .pill-btn[title="Toggle bold"]').click();
     assert.equal(
       await p1.locator('.overlay-item.is-text .overlay-text-edit').evaluate((el) => el.style.fontWeight),
@@ -189,9 +192,9 @@ try {
     await page.mouse.click(box.x + 10, box.y + 10);
     assert.equal(await p1.locator('.overlay-item.is-text').count(), 1);
     assert.equal(
-      await page.locator('.thumb-card').first().locator('.thumb-badge').textContent(),
-      '1',
-      'Sidebar thumbnail edit badge must update live as overlays are added'
+      await page.locator('.thumb-badge').count(),
+      0,
+      'Sidebar thumbnails should not show confusing unlabeled purple badge counts'
     );
 
     // Date tool

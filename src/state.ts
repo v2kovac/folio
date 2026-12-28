@@ -59,6 +59,7 @@ class AppStore {
   private listeners = new Set<Listener>();
   private saveTimer: number | null = null;
   private inFlightSave: Promise<void> | null = null;
+  private thumbDirty = false;
 
   subscribe(fn: Listener): () => void {
     this.listeners.add(fn);
@@ -144,6 +145,9 @@ class AppStore {
       this.doc.overlays[idx] = item;
     }
     this.doc.updatedAt = Date.now();
+    if (!item || item.pageId === this.doc.pages[0]?.id) {
+      this.thumbDirty = true;
+    }
     this.scheduleSave();
     this.emit('ui');
   }
@@ -156,10 +160,11 @@ class AppStore {
     this.selectedOverlayId = null;
     this.currentPageIndex = 0;
     this.tool = 'select';
+    this.thumbDirty = !doc.thumbnailDataUrl;
     this.saveStatus = saveImmediately ? 'saving' : 'saved';
     this.emit('doc');
     if (saveImmediately) {
-      await this.persistNow();
+      void this.persistNow(true);
     }
   }
 
@@ -171,12 +176,13 @@ class AppStore {
   }
 
   async closeDocument(): Promise<void> {
-    await this.flushSave();
+    await this.flushSave(true);
     this.doc = null;
     this.undoStack = [];
     this.redoStack = [];
     this.selectedOverlayId = null;
     this.currentPageIndex = 0;
+    this.thumbDirty = false;
     this.saveStatus = 'idle';
     await this.refreshRecent();
     this.emit('doc');
@@ -229,6 +235,7 @@ class AppStore {
       this.selectedOverlayId = null;
     }
     this.currentPageIndex = Math.min(this.currentPageIndex, Math.max(0, this.doc.pages.length - 1));
+    this.thumbDirty = true;
     this.scheduleSave();
     if (pagesChanged) this.emit('pages');
     else if (formsChanged) this.emit('forms');
@@ -247,6 +254,7 @@ class AppStore {
     this.doc.overlays = next.overlays;
     this.doc.updatedAt = Date.now();
     this.currentPageIndex = Math.min(this.currentPageIndex, Math.max(0, this.doc.pages.length - 1));
+    this.thumbDirty = true;
     this.scheduleSave();
     if (pagesChanged) this.emit('pages');
     else if (formsChanged) this.emit('forms');
@@ -262,6 +270,7 @@ class AppStore {
     if (select) {
       this.selectedOverlayId = item.id;
     }
+    if (item.pageId === this.doc.pages[0]?.id) this.thumbDirty = true;
     this.scheduleSave();
     this.emit('overlays');
     this.emit('ui');
@@ -274,6 +283,7 @@ class AppStore {
     if (recordUndo) this.pushUndoSnapshot();
     this.doc.overlays[idx] = { ...this.doc.overlays[idx], ...patch } as OverlayItem;
     this.doc.updatedAt = Date.now();
+    if (this.doc.overlays[idx].pageId === this.doc.pages[0]?.id) this.thumbDirty = true;
     this.scheduleSave();
     this.emit('overlays');
   }
@@ -284,12 +294,13 @@ class AppStore {
 
   deleteOverlay(id: string): void {
     if (!this.doc) return;
-    const exists = this.doc.overlays.some((o) => o.id === id);
-    if (!exists) return;
+    const target = this.doc.overlays.find((o) => o.id === id);
+    if (!target) return;
     this.pushUndoSnapshot();
     this.doc.overlays = this.doc.overlays.filter((o) => o.id !== id);
     if (this.selectedOverlayId === id) this.selectedOverlayId = null;
     this.doc.updatedAt = Date.now();
+    if (target.pageId === this.doc.pages[0]?.id) this.thumbDirty = true;
     this.scheduleSave();
     this.emit('overlays');
     this.emit('ui');
@@ -326,6 +337,7 @@ class AppStore {
       this.selectedOverlayId = null;
     }
     this.doc.updatedAt = Date.now();
+    if (pageId === this.doc.pages[0]?.id) this.thumbDirty = true;
     this.scheduleSave();
     this.emit('overlays');
     this.emit('ui');
@@ -337,6 +349,7 @@ class AppStore {
     this.pushUndoSnapshot();
     this.doc.formValues[fieldName] = value;
     this.doc.updatedAt = Date.now();
+    this.thumbDirty = true;
     this.scheduleSave();
     this.emit('ui');
   }
@@ -386,6 +399,7 @@ class AppStore {
     }
 
     this.doc.updatedAt = Date.now();
+    if (pageIndex === 0) this.thumbDirty = true;
     this.scheduleSave();
     this.emit('pages');
     this.emit('ui');
@@ -402,6 +416,7 @@ class AppStore {
       this.currentPageIndex = this.doc.pages.length - 1;
     }
     this.doc.updatedAt = Date.now();
+    if (pageIndex === 0) this.thumbDirty = true;
     this.scheduleSave();
     this.emit('pages');
     this.emit('ui');
@@ -435,6 +450,7 @@ class AppStore {
     this.doc.pages.splice(toIndex, 0, moved);
     this.currentPageIndex = toIndex;
     this.doc.updatedAt = Date.now();
+    if (fromIndex === 0 || toIndex === 0) this.thumbDirty = true;
     this.scheduleSave();
     this.emit('pages');
     this.emit('ui');
@@ -492,30 +508,41 @@ class AppStore {
     }
     this.saveTimer = window.setTimeout(() => {
       this.saveTimer = null;
-      void this.persistNow();
-    }, 350);
+      void this.persistNow(false);
+    }, 400);
   }
 
-  async flushSave(): Promise<void> {
+  async flushSave(includeThumbnail = false): Promise<void> {
     if (this.saveTimer !== null) {
       window.clearTimeout(this.saveTimer);
       this.saveTimer = null;
-      await this.persistNow();
+      await this.persistNow(includeThumbnail);
     } else if (this.inFlightSave) {
       await this.inFlightSave;
+      if (includeThumbnail && this.thumbDirty && this.doc) {
+        await this.persistNow(true);
+      }
+    } else if (includeThumbnail && this.thumbDirty && this.doc) {
+      await this.persistNow(true);
     }
   }
 
-  private persistNow(): Promise<void> {
+  private persistNow(refreshThumb = false): Promise<void> {
     if (!this.doc) return Promise.resolve();
     const targetDoc = this.doc;
+    const isLargeDoc = targetDoc.pages.length > 15;
+    // For small docs keep live thumbnail always fresh; for big docs avoid heavy pdf-lib export on every keystroke
+    const shouldThumb = this.thumbDirty && (refreshThumb || !isLargeDoc || !targetDoc.thumbnailDataUrl);
+    if (shouldThumb) this.thumbDirty = false;
     const prev = this.inFlightSave ?? Promise.resolve();
     const run = prev
       .catch(() => {})
       .then(async () => {
         try {
-          const thumb = await generateLiveThumbnail(targetDoc).catch(() => targetDoc.thumbnailDataUrl);
-          if (thumb) targetDoc.thumbnailDataUrl = thumb;
+          if (shouldThumb) {
+            const thumb = await generateLiveThumbnail(targetDoc).catch(() => targetDoc.thumbnailDataUrl);
+            if (thumb) targetDoc.thumbnailDataUrl = thumb;
+          }
           await saveDocument(targetDoc);
           this.saveStatus = 'saved';
           this.recentDocs = await listDocuments();

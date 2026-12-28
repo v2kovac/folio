@@ -1,22 +1,51 @@
 import type { DocRecord, DocSummary, SavedSignature } from './types';
 
 const DB_NAME = 'folio-db';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const STORE_DOCS = 'documents';
+const STORE_SUMMARIES = 'summaries';
 const STORE_SIGS = 'signatures';
 const THEME_KEY = 'folio-theme';
 
 let dbPromise: Promise<IDBDatabase> | null = null;
 
+function toSummary(doc: DocRecord): DocSummary {
+  return {
+    id: doc.id,
+    name: doc.name,
+    createdAt: doc.createdAt,
+    updatedAt: doc.updatedAt,
+    pageCount: doc.pages.length,
+    editCount: doc.overlays.length + Object.keys(doc.formValues).length,
+    thumbnailDataUrl: doc.thumbnailDataUrl,
+  };
+}
+
 function openDb(): Promise<IDBDatabase> {
   if (dbPromise) return dbPromise;
   dbPromise = new Promise((resolve, reject) => {
     const req = indexedDB.open(DB_NAME, DB_VERSION);
-    req.onupgradeneeded = () => {
+    req.onupgradeneeded = (ev) => {
       const db = req.result;
+      const tx = req.transaction!;
       if (!db.objectStoreNames.contains(STORE_DOCS)) {
         const store = db.createObjectStore(STORE_DOCS, { keyPath: 'id' });
         store.createIndex('updatedAt', 'updatedAt', { unique: false });
+      }
+      if (!db.objectStoreNames.contains(STORE_SUMMARIES)) {
+        const sumStore = db.createObjectStore(STORE_SUMMARIES, { keyPath: 'id' });
+        sumStore.createIndex('updatedAt', 'updatedAt', { unique: false });
+        // Backfill lightweight summaries from any existing v1 documents seamlessly
+        if (ev.oldVersion > 0 && db.objectStoreNames.contains(STORE_DOCS)) {
+          const docsStore = tx.objectStore(STORE_DOCS);
+          const cursorReq = docsStore.openCursor();
+          cursorReq.onsuccess = () => {
+            const cursor = cursorReq.result;
+            if (!cursor) return;
+            sumStore.put(toSummary(cursor.value as DocRecord));
+            cursor.continue();
+          };
+        }
       }
       if (!db.objectStoreNames.contains(STORE_SIGS)) {
         const store = db.createObjectStore(STORE_SIGS, { keyPath: 'id' });
@@ -38,8 +67,9 @@ function reqToPromise<T>(req: IDBRequest<T>): Promise<T> {
 
 export async function saveDocument(doc: DocRecord): Promise<void> {
   const db = await openDb();
-  const tx = db.transaction(STORE_DOCS, 'readwrite');
+  const tx = db.transaction([STORE_DOCS, STORE_SUMMARIES], 'readwrite');
   tx.objectStore(STORE_DOCS).put(doc);
+  tx.objectStore(STORE_SUMMARIES).put(toSummary(doc));
   await new Promise<void>((resolve, reject) => {
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
@@ -55,8 +85,9 @@ export async function loadDocument(id: string): Promise<DocRecord | null> {
 
 export async function deleteDocument(id: string): Promise<void> {
   const db = await openDb();
-  const tx = db.transaction(STORE_DOCS, 'readwrite');
+  const tx = db.transaction([STORE_DOCS, STORE_SUMMARIES], 'readwrite');
   tx.objectStore(STORE_DOCS).delete(id);
+  tx.objectStore(STORE_SUMMARIES).delete(id);
   await new Promise<void>((resolve, reject) => {
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
@@ -65,19 +96,9 @@ export async function deleteDocument(id: string): Promise<void> {
 
 export async function listDocuments(): Promise<DocSummary[]> {
   const db = await openDb();
-  const tx = db.transaction(STORE_DOCS, 'readonly');
-  const all = await reqToPromise<DocRecord[]>(tx.objectStore(STORE_DOCS).getAll());
-  return all
-    .map((doc) => ({
-      id: doc.id,
-      name: doc.name,
-      createdAt: doc.createdAt,
-      updatedAt: doc.updatedAt,
-      pageCount: doc.pages.length,
-      editCount: doc.overlays.length + Object.keys(doc.formValues).length,
-      thumbnailDataUrl: doc.thumbnailDataUrl,
-    }))
-    .sort((a, b) => b.updatedAt - a.updatedAt);
+  const tx = db.transaction(STORE_SUMMARIES, 'readonly');
+  const all = await reqToPromise<DocSummary[]>(tx.objectStore(STORE_SUMMARIES).getAll());
+  return all.sort((a, b) => b.updatedAt - a.updatedAt);
 }
 
 export async function listSignatures(): Promise<SavedSignature[]> {
