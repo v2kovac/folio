@@ -581,14 +581,36 @@ async function handlePasteFromClipboard(): Promise<void> {
 }
 
 function openExternalUrl(url: string): void {
-  // On mobile/iOS, window.open('_blank') spawns an orphaned about:blank tab when Universal Links hands off to native apps (e.g. GitHub)
   const isMobile = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent);
-  if (isMobile) {
-    void store.flushSave(false);
-    window.location.assign(url);
-  } else {
+  if (!isMobile) {
     window.open(url, '_blank', 'noopener,noreferrer');
+    return;
   }
+
+  // Open without 'noopener' on mobile so we keep a handle to clean up any orphaned about:blank
+  // tab left behind when iOS/Android Universal Links hands off github.com to the native GitHub app.
+  const win = window.open(url, '_blank');
+  if (!win) {
+    window.location.assign(url);
+    return;
+  }
+
+  const cleanupOrphan = () => {
+    try {
+      if (!win.closed && win.location.href === 'about:blank') {
+        win.close();
+      }
+    } catch {
+      // Cross-origin means github.com actually loaded in that tab — leave it alone
+    }
+    document.removeEventListener('visibilitychange', onReturn);
+    window.removeEventListener('focus', cleanupOrphan);
+  };
+  const onReturn = () => {
+    if (document.visibilityState === 'visible') cleanupOrphan();
+  };
+  document.addEventListener('visibilitychange', onReturn);
+  window.addEventListener('focus', cleanupOrphan);
 }
 
 const commandActions = {
