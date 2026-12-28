@@ -154,7 +154,6 @@ editorShellEl.append(sidebarBackdrop, sidebar.el, viewer.el);
 
 const homeView = new HomeView({
   onOpenPicker: () => openInput.click(),
-  onPaste: () => void handlePasteFromClipboard(),
   onTrySample: () => void openSamplePdf(),
   onOpenRecent: (id) => void openRecent(id),
   onDeleteRecent: (id) => void store.removeRecent(id),

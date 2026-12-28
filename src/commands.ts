@@ -37,12 +37,13 @@ export function buildCommands(actions: CommandActions): CommandItem[] {
     },
     {
       id: 'file.paste',
-      title: 'Paste from Clipboard',
-      subtitle: 'Open a copied PDF, or paste an image or text onto the page',
-      category: 'File',
-      keywords: ['paste', 'clipboard', 'import', 'image', 'screenshot', 'text', 'pdf'],
+      title: 'Paste Image or Text onto Page',
+      subtitle: 'Paste a screenshot, image, or text from your clipboard',
+      category: 'Edit',
+      keywords: ['paste', 'clipboard', 'image', 'screenshot', 'text'],
       shortcut: '⌘V',
       icon: 'clipboard-paste',
+      when: hasDoc,
       run: () => actions.pasteFromClipboard(),
     },
     {
