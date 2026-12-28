@@ -576,6 +576,7 @@ try {
 
     await page.locator('.recent-card', { hasText: 'Signed Contract' }).first().click();
     await page.waitForSelector('.pdf-form-input[data-field-name="full_name"]');
+    await page.waitForFunction(() => document.querySelectorAll('.pdf-preview-img').length === 0);
     assert.equal(await page.locator('.pdf-form-input[data-field-name="full_name"]').inputValue(), 'Jane Doe');
     assert.ok((await page.locator('.pdf-page').first().locator('.overlay-item').count()) >= 5);
 

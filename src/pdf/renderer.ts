@@ -209,11 +209,36 @@ export function renderTextLayer(
 
     const totalRotation = (page.rotate + extraRotation) % 360;
     const viewport = page.getViewport({ scale: 1, rotation: totalRotation });
+    const textContent = await page.getTextContent();
+    if (cancelled) return;
+
+    // Enrich TextLayer styles with the PDF's actual loaded FontFace (e.g. embedded book serif fonts)
+    // so character-level selection highlights align pixel-for-pixel instead of drifting on generic system serif
+    if (textContent.styles) {
+      for (const [fontName, style] of Object.entries(textContent.styles)) {
+        if (!style) continue;
+        let sysLoaded = '';
+        if (page.commonObjs.has(fontName)) {
+          try {
+            const fo = page.commonObjs.get(fontName) as { systemFontInfo?: { loadedName?: string } } | null;
+            if (fo?.systemFontInfo?.loadedName) sysLoaded = fo.systemFontInfo.loadedName;
+          } catch {
+            // ignore
+          }
+        }
+        const parts: string[] = [];
+        if (sysLoaded) parts.push(`"${sysLoaded}"`);
+        if (fontName) parts.push(`"${fontName}"`);
+        parts.push(style.fontFamily || 'sans-serif');
+        style.fontFamily = parts.join(', ');
+      }
+    }
+
     container.innerHTML = '';
     container.style.setProperty('--total-scale-factor', '1');
 
     const textLayer = new pdfjsLib.TextLayer({
-      textContentSource: page.streamTextContent(),
+      textContentSource: textContent,
       container,
       viewport,
     });

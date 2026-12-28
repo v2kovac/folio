@@ -491,10 +491,46 @@ export class DocumentViewer {
     this.renderVisiblePages();
   }
 
+  /** Show Page 1's cached Home thumbnail immediately on frame 0 while a large recent PDF loads from IndexedDB. */
+  showLoadingPreview(thumbnailDataUrl: string): void {
+    const baseW = 612;
+    const baseH = 792;
+    const zoom = Math.round(this.computeFitWidth(baseW, 1.25) * 100) / 100;
+    this.stack.style.setProperty('--viewer-zoom', String(zoom));
+
+    const wrapper = document.createElement('div');
+    wrapper.className = 'pdf-page is-preview-placeholder';
+    wrapper.style.setProperty('--base-w', `${baseW}px`);
+    wrapper.style.setProperty('--base-h', `${baseH}px`);
+
+    if (thumbnailDataUrl) {
+      const img = document.createElement('img');
+      img.className = 'pdf-preview-img';
+      img.src = thumbnailDataUrl;
+      img.alt = '';
+      img.decoding = 'sync';
+      img.onload = () => {
+        if (!wrapper.isConnected || img.naturalWidth < 10) return;
+        const aspectH = Math.round((img.naturalHeight / img.naturalWidth) * baseW);
+        wrapper.style.setProperty('--base-h', `${aspectH}px`);
+      };
+      wrapper.appendChild(img);
+    }
+
+    this.stack.replaceChildren(wrapper);
+    this.el.scrollTop = 0;
+  }
+
   async rebuildPages(
-    options: { preservePage?: boolean; fitInitialZoom?: boolean; onZoomReady?: () => void; onFirstPaint?: () => void } = {}
+    options: {
+      preservePage?: boolean;
+      fitInitialZoom?: boolean;
+      previewDataUrl?: string;
+      onZoomReady?: () => void;
+      onFirstPaint?: () => void;
+    } = {}
   ): Promise<void> {
-    const { preservePage = false, fitInitialZoom = false, onZoomReady, onFirstPaint } = options;
+    const { preservePage = false, fitInitialZoom = false, previewDataUrl, onZoomReady, onFirstPaint } = options;
     const token = ++this.rebuildToken;
     const targetPageIndex = store.currentPageIndex;
 
@@ -511,17 +547,19 @@ export class DocumentViewer {
       return;
     }
 
-    // Resolve the active window (up to 32 pages around targetPageIndex + page 0) immediately (~3-8ms) so opening a
-    // 4,000-page book NEVER blocks on 4,000 sequential worker IPC calls. Any remaining pages inherit page 0's dimensions
-    // and refine lazily on first render if a page has a different aspect ratio.
+    // Resolve ONLY the immediate visible window (all pages if <= 12, otherwise just page 0 + active page + 1 neighbor)
+    // so opening a 4,000-page book starts painting Page 1 after 2 worker IPC calls instead of 32!
     const validPages = doc.pages.filter((spec) => Boolean(doc.sourceDocs[spec.docId]));
     if (validPages.length === 0) return;
 
     const eagerIndices = new Set<number>([0]);
     const center = Math.max(0, Math.min(validPages.length - 1, targetPageIndex));
-    const eagerStart = Math.max(0, center - 6);
-    const eagerEnd = Math.min(validPages.length - 1, Math.max(31, center + 16));
-    for (let i = eagerStart; i <= eagerEnd; i++) eagerIndices.add(i);
+    if (validPages.length <= 12) {
+      for (let i = 0; i < validPages.length; i++) eagerIndices.add(i);
+    } else {
+      eagerIndices.add(center);
+      if (center + 1 < validPages.length) eagerIndices.add(center + 1);
+    }
 
     const resolvedMap = new Map<number, { width: number; height: number }>();
     await Promise.all(
@@ -595,6 +633,14 @@ export class DocumentViewer {
       wrapper.dataset.pageId = spec.id;
       wrapper.style.setProperty('--base-w', `${width}px`);
       wrapper.style.setProperty('--base-h', `${height}px`);
+      if (i === 0 && previewDataUrl) {
+        const previewImg = document.createElement('img');
+        previewImg.className = 'pdf-preview-img';
+        previewImg.src = previewDataUrl;
+        previewImg.alt = '';
+        previewImg.decoding = 'sync';
+        wrapper.appendChild(previewImg);
+      }
 
       // Canonical 1:1 PDF-point stage (mounted lazily on active pages so 4,000-page books have ~10 DOM layers, not 4,000)
       const stage = document.createElement('div');
@@ -1066,6 +1112,7 @@ export class DocumentViewer {
           oldCanvas.height = 0;
           oldCanvas.remove();
         }
+        host.wrapper.querySelector('.pdf-preview-img')?.remove();
         this.mountStage(host);
       } else if (host.pendingCanvas === nextCanvas) {
         nextCanvas.width = 0;

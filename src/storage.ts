@@ -189,11 +189,29 @@ export async function saveDocument(doc: DocRecord): Promise<void> {
   await putSummary(toSummary(doc));
 }
 
-export async function loadDocument(id: string): Promise<DocRecord | null> {
+let prefetchedDoc: { id: string; promise: Promise<DocRecord | null> } | null = null;
+
+export function prefetchDocument(id: string): void {
+  if (prefetchedDoc?.id === id) return;
+  const promise = loadDocumentRaw(id).catch(() => null);
+  prefetchedDoc = { id, promise };
+}
+
+async function loadDocumentRaw(id: string): Promise<DocRecord | null> {
   const db = await openDb();
   const tx = db.transaction(STORE_DOCS, 'readonly');
   const result = await reqToPromise<DocRecord | undefined>(tx.objectStore(STORE_DOCS).get(id));
   return result ?? null;
+}
+
+export async function loadDocument(id: string): Promise<DocRecord | null> {
+  if (prefetchedDoc?.id === id) {
+    const p = prefetchedDoc.promise;
+    prefetchedDoc = null;
+    const hit = await p;
+    if (hit) return hit;
+  }
+  return loadDocumentRaw(id);
 }
 
 export async function deleteDocument(id: string): Promise<void> {

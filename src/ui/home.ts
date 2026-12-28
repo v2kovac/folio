@@ -1,4 +1,5 @@
 import { store } from '../state';
+import { prefetchDocument } from '../storage';
 import { iconSvg } from '../icons';
 
 function timeAgo(ts: number): string {
@@ -191,6 +192,11 @@ export class HomeView {
         </div>
       `;
 
+      // Start reading IndexedDB the moment finger/pointer touches the card (~100ms head start before click fires!)
+      card.addEventListener('pointerdown', (e) => {
+        if ((e.target as HTMLElement).closest('[data-del]')) return;
+        prefetchDocument(doc.id);
+      });
       card.addEventListener('click', (e) => {
         if ((e.target as HTMLElement).closest('[data-del]')) return;
         this.handlers.onOpenRecent(doc.id);
