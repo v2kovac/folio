@@ -1024,7 +1024,7 @@ if ('serviceWorker' in navigator && import.meta.env.PROD) {
   let swReg: ServiceWorkerRegistration | null = null;
   window.addEventListener('load', () => {
     navigator.serviceWorker
-      .register('./sw.js')
+      .register('./sw.js', { updateViaCache: 'none' })
       .then((reg) => {
         swReg = reg;
       })
