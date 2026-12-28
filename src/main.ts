@@ -165,6 +165,9 @@ const homeView = new HomeView({
   onDeleteRecent: (id) => void store.removeRecent(id),
   onOpenPalette: () => palette.open(),
 });
+if (new URLSearchParams(window.location.search).has('doc')) {
+  homeView.el.hidden = true;
+}
 workspaceEl.appendChild(homeView.el);
 
 // Build floating bottom tool dock
@@ -1036,9 +1039,10 @@ window.addEventListener('popstate', () => {
   })();
 });
 
-// Boot
-void store.init().then(async () => {
+// Boot (load requested ?doc=<id> immediately in parallel with init so reloads never wait on Recent listing)
+void (async () => {
   const initialDocId = getDocIdFromUrl();
+  const initPromise = store.init();
   if (initialDocId) {
     openingDocument = true;
     const ok = await store.openRecentById(initialDocId).finally(() => {
@@ -1046,7 +1050,8 @@ void store.init().then(async () => {
     });
     if (!ok) syncUrlWithDoc(null, true);
   }
+  await initPromise;
   syncShell();
   homeView.render();
   prewarmPdfWorker();
-});
+})();
