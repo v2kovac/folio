@@ -91,7 +91,7 @@ export class CommandPalette {
       { passive: false }
     );
 
-    // Dismiss mobile keyboard smoothly when dragging the list & prevent iOS boundary overscroll chaining
+    // Dismiss mobile keyboard smoothly when dragging the list without ever intercepting native iOS scroll
     let listTouchStartY = 0;
     this.listEl.addEventListener(
       'touchstart',
@@ -107,16 +107,11 @@ export class CommandPalette {
       (e) => {
         if (e.touches.length !== 1) return;
         const dy = e.touches[0].clientY - listTouchStartY;
-        const maxScroll = this.listEl.scrollHeight - this.listEl.clientHeight;
-        if (maxScroll <= 0 || (dy > 0 && this.listEl.scrollTop <= 0) || (dy < 0 && this.listEl.scrollTop >= maxScroll - 1)) {
-          e.preventDefault();
-          return;
-        }
-        if (Math.abs(dy) > 10 && document.activeElement === this.input) {
+        if (Math.abs(dy) > 12 && document.activeElement === this.input) {
           this.input.blur();
         }
       },
-      { passive: false }
+      { passive: true }
     );
 
     this.input.addEventListener('input', () => {
@@ -192,6 +187,11 @@ export class CommandPalette {
     this.backdrop.style.bottom = 'auto';
     if (window.scrollY !== 0 || window.scrollX !== 0) {
       window.scrollTo(0, 0);
+    }
+    // Re-clamp list scrollTop when the iOS keyboard dismisses and the list expands
+    const maxScroll = Math.max(0, this.listEl.scrollHeight - this.listEl.clientHeight);
+    if (this.listEl.scrollTop > maxScroll) {
+      this.listEl.scrollTop = maxScroll;
     }
   }
 
