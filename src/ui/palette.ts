@@ -35,6 +35,8 @@ export class CommandPalette {
   private input: HTMLInputElement;
   private listEl: HTMLDivElement;
   private getCommands: () => CommandItem[];
+  private onSearchInDoc?: (query: string) => void;
+  private canSearchInDoc?: () => boolean;
   private filtered: CommandItem[] = [];
   private activeIndex = 0;
   private _isOpen = false;
@@ -45,8 +47,13 @@ export class CommandPalette {
     return this._isOpen;
   }
 
-  constructor(getCommands: () => CommandItem[]) {
+  constructor(
+    getCommands: () => CommandItem[],
+    options?: { onSearchInDoc?: (query: string) => void; canSearchInDoc?: () => boolean }
+  ) {
     this.getCommands = getCommands;
+    this.onSearchInDoc = options?.onSearchInDoc;
+    this.canSearchInDoc = options?.canSearchInDoc;
 
     this.backdrop = document.createElement('div');
     this.backdrop.className = 'modal-backdrop palette-backdrop';
@@ -241,15 +248,34 @@ export class CommandPalette {
     if (!query) {
       this.filtered = available;
     } else {
-      this.filtered = available
+      const scored = available
         .map((cmd) => {
           const haystack = `${cmd.title} ${cmd.category} ${cmd.subtitle ?? ''} ${cmd.keywords.join(' ')}`;
           const score = Math.max(fuzzyScore(query, cmd.title) * 1.4, fuzzyScore(query, haystack));
           return { cmd, score };
         })
         .filter((x) => x.score > 0)
-        .sort((a, b) => b.score - a.score)
-        .map((x) => x.cmd);
+        .sort((a, b) => b.score - a.score);
+
+      const bestScore = scored[0]?.score ?? 0;
+      this.filtered = scored.map((x) => x.cmd);
+
+      // When a PDF is open, offer searching the typed text in the PDF (put it first when no command matches directly)
+      if (this.onSearchInDoc && this.canSearchInDoc?.()) {
+        const searchInDoc = this.onSearchInDoc;
+        const findCmd: CommandItem = {
+          id: 'dynamic.find-in-doc',
+          title: `Find “${query}” in PDF`,
+          subtitle: 'Search document text for this phrase',
+          category: 'View',
+          keywords: [],
+          shortcut: '⌘F',
+          icon: 'search',
+          run: () => searchInDoc(query),
+        };
+        if (bestScore < 260) this.filtered.unshift(findCmd);
+        else this.filtered.push(findCmd);
+      }
     }
 
     this.listEl.innerHTML = '';

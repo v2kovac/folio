@@ -10,6 +10,7 @@ export interface CommandActions {
   sharePdf: () => Promise<void>;
   copyPageImage: () => Promise<void>;
   openSignatureModal: () => void;
+  openFind: () => void;
   fitWidth: () => void;
   toggleTheme: () => void;
   promptRename: () => void;
@@ -358,6 +359,17 @@ export function buildCommands(actions: CommandActions): CommandItem[] {
     },
 
     // View
+    {
+      id: 'view.find',
+      title: 'Find in Document',
+      subtitle: 'Search text across all pages of this PDF',
+      category: 'View',
+      keywords: ['search', 'find', 'text', 'locate', 'word', 'phrase', 'lookup'],
+      shortcut: '⌘F',
+      icon: 'search',
+      when: hasDoc,
+      run: () => actions.openFind(),
+    },
     {
       id: 'view.zoom-in',
       title: 'Zoom In',

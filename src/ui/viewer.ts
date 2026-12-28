@@ -1,5 +1,6 @@
 import { store, uid } from '../state';
 import { extractDetectedFields, extractFormFields, getPageSize, renderPageToCanvas } from '../pdf/renderer';
+import type { SearchMatch } from '../pdf/search';
 import type { DetectedField, FormFieldInfo, OverlayItem, PageSpec, TextOverlay } from '../types';
 import { iconSvg } from '../icons';
 
@@ -11,6 +12,7 @@ interface PageHost {
   wrapper: HTMLDivElement;
   canvas: HTMLCanvasElement;
   stage: HTMLDivElement;
+  searchLayer: HTMLDivElement;
   formLayer: HTMLDivElement;
   detectedLayer: HTMLDivElement;
   overlayLayer: HTMLDivElement;
@@ -33,6 +35,8 @@ export class DocumentViewer {
   private scrollRenderTimer: number | null = null;
   private zoomRenderTimer: number | null = null;
   private lastScrollRenderAt = 0;
+  private searchMatches: SearchMatch[] = [];
+  private activeSearchIndex = -1;
   private pendingZoomAnchor: {
     startClientX: number;
     startClientY: number;
@@ -148,14 +152,15 @@ export class DocumentViewer {
 
   private evictDistantCanvases(centerIndex: number): void {
     const doc = store.doc;
-    if (!doc || doc.pages.length <= 16) return;
+    if (!doc) return;
+    const keepRadius = window.innerWidth <= 768 ? 3 : 5;
     doc.pages.forEach((p, idx) => {
-      if (Math.abs(idx - centerIndex) <= 6) return;
+      if (Math.abs(idx - centerIndex) <= keepRadius) return;
       const host = this.hosts.get(p.id);
       if (!host || host.renderedScale === 0) return;
       host.renderedScale = 0;
-      host.canvas.width = 1;
-      host.canvas.height = 1;
+      host.canvas.width = 0;
+      host.canvas.height = 0;
     });
   }
 
@@ -427,6 +432,9 @@ export class DocumentViewer {
       stage.style.height = `${height}px`;
       stage.style.transform = `scale(${store.zoom})`;
 
+      const searchLayer = document.createElement('div');
+      searchLayer.className = 'pdf-search-layer';
+
       const formLayer = document.createElement('div');
       formLayer.className = 'pdf-form-layer';
 
@@ -439,7 +447,7 @@ export class DocumentViewer {
       const draftLayer = document.createElement('div');
       draftLayer.className = 'pdf-draft-layer';
 
-      stage.append(formLayer, detectedLayer, overlayLayer, draftLayer);
+      stage.append(searchLayer, formLayer, detectedLayer, overlayLayer, draftLayer);
       wrapper.append(canvas, stage);
       this.stack.appendChild(wrapper);
 
@@ -448,6 +456,7 @@ export class DocumentViewer {
         wrapper,
         canvas,
         stage,
+        searchLayer,
         formLayer,
         detectedLayer,
         overlayLayer,
@@ -474,6 +483,7 @@ export class DocumentViewer {
     }
 
     this.syncCursorClass();
+    this.renderSearchHighlights();
 
     // Paint ALL currently on-screen pages first with exclusive worker access, then forms + 1.5x viewport pre-render buffer
     const margin = this.getPreRenderMargin();
@@ -618,6 +628,60 @@ export class DocumentViewer {
     for (const host of this.hosts.values()) {
       this.syncDetectedValues(host);
       this.renderPageOverlays(host);
+    }
+  }
+
+  setSearchMatches(matches: SearchMatch[], activeIndex: number, scrollToActive = true): void {
+    this.searchMatches = matches;
+    this.activeSearchIndex = matches.length > 0 ? Math.max(0, Math.min(matches.length - 1, activeIndex)) : -1;
+    this.renderSearchHighlights();
+    if (scrollToActive && this.activeSearchIndex >= 0) {
+      const active = matches[this.activeSearchIndex];
+      const host = this.hosts.get(active.pageId);
+      if (host && active.rects.length > 0) {
+        const firstRect = active.rects[0];
+        const targetY =
+          host.wrapper.offsetTop +
+          firstRect.y * host.wrapper.offsetHeight -
+          Math.max(80, this.el.clientHeight * 0.34);
+        this.el.scrollTop = Math.max(0, targetY);
+        if (this.el.scrollWidth > this.el.clientWidth + 2) {
+          const targetX =
+            host.wrapper.offsetLeft +
+            firstRect.x * host.wrapper.offsetWidth -
+            this.el.clientWidth * 0.25;
+          this.el.scrollLeft = Math.max(0, targetX);
+        }
+        store.setCurrentPage(active.pageIndex);
+        this.renderVisiblePages();
+      }
+    }
+  }
+
+  private renderSearchHighlights(): void {
+    const byPage = new Map<string, Array<{ matchIdx: number; rects: SearchMatch['rects'] }>>();
+    this.searchMatches.forEach((m, idx) => {
+      const list = byPage.get(m.pageId);
+      if (list) list.push({ matchIdx: idx, rects: m.rects });
+      else byPage.set(m.pageId, [{ matchIdx: idx, rects: m.rects }]);
+    });
+
+    for (const [pageId, host] of this.hosts) {
+      host.searchLayer.innerHTML = '';
+      const pageMatches = byPage.get(pageId);
+      if (!pageMatches) continue;
+      for (const pm of pageMatches) {
+        const isActive = pm.matchIdx === this.activeSearchIndex;
+        for (const r of pm.rects) {
+          const mark = document.createElement('div');
+          mark.className = `search-highlight${isActive ? ' is-active' : ''}`;
+          mark.style.left = `${r.x * 100}%`;
+          mark.style.top = `${r.y * 100}%`;
+          mark.style.width = `${r.w * 100}%`;
+          mark.style.height = `${r.h * 100}%`;
+          host.searchLayer.appendChild(mark);
+        }
+      }
     }
   }
 

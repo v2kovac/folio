@@ -2,9 +2,11 @@ import './styles.css';
 import { store, uid } from './state';
 import { getTheme, toggleTheme } from './storage';
 import { clearPdfProxyCache, loadPdfProxy, prewarmPdfWorker, snapshotCanvasThumbnail } from './pdf/renderer';
+import { clearSearchIndexCache, searchDocumentText, type SearchMatch } from './pdf/search';
 import { buildCommands } from './commands';
 import { iconSvg } from './icons';
 import { CommandPalette } from './ui/palette';
+import { FindBar } from './ui/findBar';
 import { SignatureModal } from './ui/signatureModal';
 import { PageSidebar } from './ui/sidebar';
 import { DocumentViewer } from './ui/viewer';
@@ -49,9 +51,12 @@ appEl.innerHTML = `
     </div>
 
     <div class="topbar-center">
-      <button type="button" class="palette-trigger" data-palette-trigger>
-        ${iconSvg('search', 14)}
-        <span>Search actions…</span>
+      <button type="button" class="icon-btn doc-only find-trigger" data-find-trigger title="Find in PDF (⌘F)" aria-label="Find in PDF" hidden>
+        ${iconSvg('search', 15)}
+      </button>
+      <button type="button" class="palette-trigger" data-palette-trigger title="Command palette (⌘K)" aria-label="Command palette">
+        ${iconSvg('command', 14)}
+        <span>Actions…</span>
         <kbd class="kbd">⌘K</kbd>
       </button>
     </div>
@@ -156,7 +161,56 @@ sidebarBackdrop.hidden = true;
 sidebarBackdrop.addEventListener('click', () => {
   if (store.sidebarOpen) store.toggleSidebar();
 });
-editorShellEl.append(sidebarBackdrop, sidebar.el, viewer.el);
+let searchToken = 0;
+let searchMatches: SearchMatch[] = [];
+let activeSearchIndex = -1;
+
+async function runDocumentSearch(query: string): Promise<void> {
+  const token = ++searchToken;
+  const doc = store.doc;
+  const clean = query.trim();
+  if (!doc || !clean) {
+    searchMatches = [];
+    activeSearchIndex = -1;
+    findBar.setMatchStatus(0, 0, query);
+    viewer.setSearchMatches([], -1, false);
+    return;
+  }
+  const matches = await searchDocumentText(doc, clean);
+  if (token !== searchToken || store.doc !== doc) return;
+  searchMatches = matches;
+  if (matches.length === 0) {
+    activeSearchIndex = -1;
+    findBar.setMatchStatus(0, 0, clean);
+    viewer.setSearchMatches([], -1, false);
+    return;
+  }
+  // Start at the first match on or after the current page for natural navigation
+  const fromCurrent = matches.findIndex((m) => m.pageIndex >= store.currentPageIndex);
+  activeSearchIndex = fromCurrent >= 0 ? fromCurrent : 0;
+  findBar.setMatchStatus(activeSearchIndex, matches.length, clean);
+  viewer.setSearchMatches(matches, activeSearchIndex, true);
+}
+
+function stepDocumentSearch(delta: 1 | -1): void {
+  if (searchMatches.length === 0) return;
+  activeSearchIndex = (activeSearchIndex + delta + searchMatches.length) % searchMatches.length;
+  findBar.setMatchStatus(activeSearchIndex, searchMatches.length, findBar.query);
+  viewer.setSearchMatches(searchMatches, activeSearchIndex, true);
+}
+
+const findBar = new FindBar({
+  onQueryChange: (q) => void runDocumentSearch(q),
+  onStep: (delta) => stepDocumentSearch(delta),
+  onClose: () => {
+    searchToken++;
+    searchMatches = [];
+    activeSearchIndex = -1;
+    viewer.setSearchMatches([], -1, false);
+  },
+});
+
+editorShellEl.append(sidebarBackdrop, sidebar.el, viewer.el, findBar.el);
 
 const homeView = new HomeView({
   onOpenPicker: () => openInput.click(),
@@ -608,6 +662,9 @@ const commandActions = {
   sharePdf: handleSharePdf,
   copyPageImage: handleCopyPageImage,
   openSignatureModal: openSignatureStudio,
+  openFind: () => {
+    if (store.doc) findBar.open();
+  },
   fitWidth: () => store.setZoom(viewer.getFitWidthScale()),
   toggleTheme: () => {
     toggleTheme();
@@ -630,7 +687,12 @@ const commandActions = {
   },
 };
 
-const palette = new CommandPalette(() => buildCommands(commandActions));
+const palette = new CommandPalette(() => buildCommands(commandActions), {
+  canSearchInDoc: () => Boolean(store.doc),
+  onSearchInDoc: (query) => {
+    if (store.doc) findBar.open(query);
+  },
+});
 
 // Wire header controls
 appEl.querySelector('[data-home]')!.addEventListener('click', () => {
@@ -638,6 +700,11 @@ appEl.querySelector('[data-home]')!.addEventListener('click', () => {
 });
 appEl.querySelector('[data-sidebar-toggle]')!.addEventListener('click', () => store.toggleSidebar());
 appEl.querySelector('[data-toolbar-toggle]')!.addEventListener('click', () => store.toggleToolbar());
+appEl.querySelector('[data-find-trigger]')!.addEventListener('click', () => {
+  if (!store.doc) return;
+  if (findBar.isOpen) findBar.close();
+  else findBar.open();
+});
 appEl.querySelector('[data-palette-trigger]')!.addEventListener('click', () => palette.open());
 appEl.querySelector('[data-zoom-out]')!.addEventListener('click', () => store.setZoom(store.zoom - 0.15));
 appEl.querySelector('[data-zoom-in]')!.addEventListener('click', () => store.setZoom(store.zoom + 0.15));
@@ -755,6 +822,12 @@ window.addEventListener('keydown', (e) => {
 
   if (palette.isOpen || signatureModal.isOpen) return;
 
+  if (meta && e.key.toLowerCase() === 'f' && store.doc) {
+    e.preventDefault();
+    findBar.open();
+    return;
+  }
+
   if (meta && e.key.toLowerCase() === 'o') {
     e.preventDefault();
     openInput.click();
@@ -813,8 +886,13 @@ window.addEventListener('keydown', (e) => {
   if (isTyping || meta || e.altKey) return;
 
   if (e.key === 'Escape') {
-    if (store.tool !== 'select') store.setTool('select');
-    else store.selectOverlay(null);
+    if (findBar.isOpen) {
+      findBar.close();
+    } else if (store.tool !== 'select') {
+      store.setTool('select');
+    } else {
+      store.selectOverlay(null);
+    }
     return;
   }
 
@@ -842,6 +920,7 @@ window.addEventListener('keydown', (e) => {
 let lastZoom = store.zoom;
 function syncShell(): void {
   const hasDoc = Boolean(store.doc);
+  appEl.classList.toggle('has-doc', hasDoc);
   appEl.querySelectorAll<HTMLElement>('.doc-only').forEach((el) => {
     el.hidden = !hasDoc;
   });
@@ -925,6 +1004,8 @@ function syncUrlWithDoc(docId: string | null, replace = false): void {
 store.subscribe((kind) => {
   if (kind === 'doc') {
     syncUrlWithDoc(store.doc?.id ?? null);
+    findBar.close(true);
+    clearSearchIndexCache();
     if (!store.doc) {
       clearPdfProxyCache();
       if (updatePending) {
@@ -948,7 +1029,12 @@ store.subscribe((kind) => {
     syncShell();
     sidebar.render(true);
     void viewer.rebuildPages({ preservePage: true }).then(() => {
-      if (store.doc) sidebar.startThumbnails();
+      if (store.doc) {
+        sidebar.startThumbnails();
+        if (findBar.isOpen && findBar.query.trim()) {
+          void runDocumentSearch(findBar.query);
+        }
+      }
     });
   } else if (kind === 'forms') {
     viewer.syncFormValues();

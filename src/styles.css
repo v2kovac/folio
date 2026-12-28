@@ -192,6 +192,24 @@ button:focus:not(:focus-visible) {
   color: var(--accent);
 }
 
+.topbar-center {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.find-trigger {
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: var(--text-muted);
+}
+
+.find-trigger:hover {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
 .palette-trigger {
   display: inline-flex;
   align-items: center;
@@ -202,7 +220,7 @@ button:focus:not(:focus-visible) {
   border: 1px solid var(--border);
   background: var(--bg-subtle);
   color: var(--text-muted);
-  min-width: 230px;
+  min-width: 196px;
   justify-content: space-between;
   transition: border-color 0.12s, background 0.12s;
 }
@@ -546,11 +564,78 @@ button:focus:not(:focus-visible) {
 
 /* Editor Shell */
 .editor-shell {
+  position: relative;
   flex: 1;
   min-height: 0;
   min-width: 0;
   width: 100%;
   display: flex;
+}
+
+/* Floating Find in PDF Bar */
+.find-bar {
+  position: absolute;
+  top: 12px;
+  right: 18px;
+  z-index: 46;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 7px 5px 11px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  border-radius: 11px;
+  box-shadow: var(--shadow-lg);
+  width: min(340px, calc(100% - 36px));
+}
+
+.find-bar[hidden] {
+  display: none;
+}
+
+.find-icon {
+  color: var(--text-muted);
+  display: inline-flex;
+  flex-shrink: 0;
+}
+
+.find-input {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  outline: none;
+  color: var(--text);
+  font-size: 13.5px;
+  padding: 3px 0;
+}
+
+.find-input::-webkit-search-cancel-button {
+  -webkit-appearance: none;
+}
+
+.find-count {
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+  white-space: nowrap;
+  padding: 0 4px;
+}
+
+.find-count.is-empty {
+  color: var(--danger);
+}
+
+.find-nav {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  flex-shrink: 0;
+}
+
+.find-btn {
+  width: 28px;
+  height: 28px;
 }
 
 /* Sidebar */
@@ -769,12 +854,29 @@ button:focus:not(:focus-visible) {
   pointer-events: none;
 }
 
+.pdf-search-layer,
 .pdf-form-layer,
 .pdf-detected-layer,
 .pdf-overlay-layer,
 .pdf-draft-layer {
   position: absolute;
   inset: 0;
+}
+
+.pdf-search-layer {
+  pointer-events: none;
+}
+
+.search-highlight {
+  position: absolute;
+  background: rgba(250, 204, 21, 0.42);
+  border-radius: 2px;
+  mix-blend-mode: multiply;
+}
+
+.search-highlight.is-active {
+  background: rgba(249, 115, 22, 0.52);
+  box-shadow: 0 0 0 1.5px rgba(234, 88, 12, 0.85);
 }
 
 .pdf-form-layer {
@@ -1742,6 +1844,30 @@ button:focus:not(:focus-visible) {
 
   .topbar-center {
     flex-shrink: 0;
+    gap: 4px;
+  }
+
+  .find-trigger {
+    width: 36px;
+    height: 36px;
+    border-radius: 9px;
+  }
+
+  .find-bar {
+    top: 8px;
+    left: 10px;
+    right: 10px;
+    width: auto;
+    padding: 6px 8px 6px 12px;
+  }
+
+  .find-input {
+    font-size: 16px;
+  }
+
+  .find-btn {
+    width: 34px;
+    height: 34px;
   }
 
   .topbar-right {
@@ -1776,7 +1902,7 @@ button:focus:not(:focus-visible) {
   .zoom-group,
   .toolbar-toggle-btn,
   .history-group [data-redo],
-  [data-theme-toggle] {
+  #app.has-doc [data-theme-toggle] {
     display: none !important;
   }
 

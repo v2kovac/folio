@@ -469,6 +469,26 @@ try {
     await runCommand('Toggle Light / Dark', 'Toggle Light / Dark Mode');
     const themeAfter = await page.evaluate(() => document.documentElement.dataset.theme);
     assert.notEqual(themeBefore, themeAfter, 'Theme should flip');
+
+    // Find in PDF: open via topbar icon, search across both pages, step to next match, Esc clears highlights
+    await page.click('[data-find-trigger]');
+    await page.waitForSelector('.find-bar:not([hidden])');
+    await page.fill('.find-input', 'Folio');
+    await page.waitForFunction(() => document.querySelectorAll('.search-highlight').length >= 3);
+    assert.ok((await page.locator('[data-find-count]').innerText()).startsWith('1 / '), 'Find should show 1 / N match count');
+    await page.click('[data-find-next]');
+    assert.ok((await page.locator('[data-find-count]').innerText()).startsWith('2 / '), 'Next button should advance to match 2');
+    await page.keyboard.press('Escape');
+    await page.waitForSelector('.find-bar[hidden]', { state: 'attached' });
+    assert.equal(await page.locator('.search-highlight').count(), 0, 'Closing Find must clear search highlights');
+
+    // Command palette fallback: typing PDF text ("Handoff") and pressing Enter opens Find directly
+    await openPalette();
+    await page.fill('.palette-input', 'Handoff');
+    await page.keyboard.press('Enter');
+    await page.waitForSelector('.find-bar:not([hidden])');
+    await page.waitForFunction(() => document.querySelectorAll('.search-highlight.is-active').length === 1);
+    await page.click('[data-find-close]');
   });
 
   await step('Rename Document, Export PDF & Flattened PDF, verify valid PDF bytes', async () => {
@@ -681,8 +701,11 @@ try {
     const mobPage = await mobCtx.newPage();
     mobPage.on('pageerror', (err) => pageErrors.push(`mobile: ${err.message}`));
     await mobPage.goto(URL, { waitUntil: 'networkidle' });
+    assert.equal(await mobPage.locator('[data-theme-toggle]').isVisible(), true, 'Theme toggle should be visible on mobile Home screen');
     await mobPage.click('[data-sample]');
     await mobPage.waitForSelector('.pdf-form-input');
+    assert.equal(await mobPage.locator('[data-theme-toggle]').isVisible(), false, 'Theme toggle should hide inside open doc on mobile to keep topbar clean');
+    assert.equal(await mobPage.locator('[data-find-trigger]').isVisible(), true, 'Find button should be visible inside open doc on mobile');
 
     const p2 = mobPage.locator('.pdf-page').nth(1);
     await p2.scrollIntoViewIfNeeded();

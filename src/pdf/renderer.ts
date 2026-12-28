@@ -121,7 +121,12 @@ export async function renderPageToCanvas(
   const totalRotation = (page.rotate + extraRotation) % 360;
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
   const cssViewport = page.getViewport({ scale: cssScale, rotation: totalRotation });
-  const renderViewport = page.getViewport({ scale: cssScale * dpr, rotation: totalRotation });
+  // Cap per-page backing-store megapixels so high zoom on iOS WebKit never hits GPU canvas memory limits
+  const maxPixels = window.innerWidth <= 768 ? 4_000_000 : 8_000_000;
+  const rawW = cssViewport.width * dpr;
+  const rawH = cssViewport.height * dpr;
+  const pixelScale = rawW * rawH > maxPixels ? Math.sqrt(maxPixels / (rawW * rawH)) : 1;
+  const renderViewport = page.getViewport({ scale: cssScale * dpr * pixelScale, rotation: totalRotation });
 
   const targetW = Math.max(1, Math.floor(renderViewport.width));
   const targetH = Math.max(1, Math.floor(renderViewport.height));
