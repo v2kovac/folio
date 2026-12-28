@@ -1057,31 +1057,27 @@ try {
     assert.ok(p921Px.darkInk > 40, `WebKit page 921 appeared blank after jump scroll (darkInk=${p921Px.darkInk})`);
     assert.ok(p921Px.pureBlackRatio < 0.2, `WebKit page 921 flashed black (pureBlackRatio=${p921Px.pureBlackRatio.toFixed(2)})`);
 
-    // Search typing latency & highlight accuracy in mobile WebKit
+    // Search typing latency & highlight accuracy in mobile WebKit (measure in-page at true 150ms cadence without IPC jitter)
     await wkPage.click('[data-find-trigger]');
     await wkPage.waitForSelector('.find-bar:not([hidden])');
-    // Wait one frame for Find bar open paint before measuring per-keystroke latency
     await wkPage.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
-    const wkKeys = [];
-    for (const ch of 'philology') {
-      const sample = await wkPage.evaluate(
-        (c) =>
-          new Promise((resolve) => {
-            const input = document.querySelector('.find-input');
-            const t0 = performance.now();
-            input.value += c;
-            input.dispatchEvent(new Event('input', { bubbles: true }));
-            const syncMs = performance.now() - t0;
-            requestAnimationFrame(() => resolve({ c, syncMs: Math.round(syncMs * 10) / 10, rafMs: Math.round((performance.now() - t0) * 10) / 10 }));
-          }),
-        ch
-      );
-      wkKeys.push(sample);
-      await wkPage.waitForTimeout(160);
-    }
+    const wkKeys = await wkPage.evaluate(async () => {
+      const input = document.querySelector('.find-input');
+      const samples = [];
+      for (const c of 'philology') {
+        const t0 = performance.now();
+        input.value += c;
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        const syncMs = performance.now() - t0;
+        const rafMs = await new Promise((resolve) => requestAnimationFrame(() => resolve(performance.now() - t0)));
+        samples.push({ c, syncMs: Math.round(syncMs * 10) / 10, rafMs: Math.round(rafMs * 10) / 10 });
+        await new Promise((r) => setTimeout(r, 150));
+      }
+      return samples;
+    });
     const maxSyncMs = Math.max(...wkKeys.map((k) => k.syncMs));
     const maxWkKeyMs = Math.max(...wkKeys.map((k) => k.rafMs));
-    const wkKeyBudget = process.env.CI ? 140 : 50;
+    const wkKeyBudget = process.env.CI ? 90 : 50;
     assert.ok(maxSyncMs < 16, `WebKit sync input handler blocked main thread (${maxSyncMs}ms, keys=${JSON.stringify(wkKeys)})`);
     assert.ok(maxWkKeyMs < wkKeyBudget, `WebKit search typing lagged (${maxWkKeyMs.toFixed(1)}ms max keystroke->frame, budget < ${wkKeyBudget}ms, keys=${JSON.stringify(wkKeys)})`);
     await wkPage.waitForFunction(() => document.querySelectorAll('.search-highlight.is-active').length === 1, { timeout: 8000 });
