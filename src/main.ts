@@ -1118,6 +1118,11 @@ store.subscribe((kind) => {
       homeView.el.classList.remove('is-covering');
       homeView.el.hidden = Boolean(store.doc);
     };
+    const snapshotInitialSave = () => {
+      if (!store.doc) return;
+      const firstCanvas = viewer.getFirstPageCanvas();
+      store.flushInitialSave(firstCanvas ? snapshotCanvasThumbnail(firstCanvas) : undefined);
+    };
     void viewer
       .rebuildPages({
         fitInitialZoom: true,
@@ -1125,7 +1130,11 @@ store.subscribe((kind) => {
         onZoomReady: () => {
           lastZoom = store.zoom;
         },
-        onFirstPaint: finishFirstPaint,
+        onFirstPaint: () => {
+          finishFirstPaint();
+          // Snapshot Page 1's live canvas immediately while it's still mounted (before user scrolls & evicts Page 1!)
+          snapshotInitialSave();
+        },
       })
       .then(() => {
         finishFirstPaint();
@@ -1133,8 +1142,7 @@ store.subscribe((kind) => {
           lastZoom = store.zoom;
           syncShell();
           sidebar.startThumbnails();
-          const firstCanvas = viewer.getFirstPageCanvas();
-          store.flushInitialSave(firstCanvas ? snapshotCanvasThumbnail(firstCanvas) : undefined);
+          snapshotInitialSave();
         }
       });
     homeView.render();
