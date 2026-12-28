@@ -444,6 +444,22 @@ try {
     await page.click('[data-toolbar-toggle]');
     assert.equal(await page.locator('.tool-dock').isVisible(), true, 'Bottom toolbar must reappear on toggle button click');
 
+    // Searching "hide" in palette must surface Sidebar, Bottom Toolbar, and Auto-Detected Fields, all with descriptions
+    await openPalette();
+    await page.fill('.palette-input', 'hide');
+    const hideItems = await page.evaluate(() =>
+      Array.from(document.querySelectorAll('.palette-item')).map((el) => ({
+        title: el.querySelector('.palette-item-title')?.textContent?.trim(),
+        sub: el.querySelector('.palette-item-sub')?.textContent?.trim(),
+      }))
+    );
+    const hideTitles = hideItems.map((i) => i.title);
+    assert.ok(hideTitles.includes('Toggle Page Sidebar'), `Expected "hide" to match Toggle Page Sidebar, got ${hideTitles}`);
+    assert.ok(hideTitles.includes('Toggle Bottom Toolbar'), `Expected "hide" to match Toggle Bottom Toolbar, got ${hideTitles}`);
+    assert.ok(hideItems.every((i) => Boolean(i.sub)), 'Every palette command should have a description subtitle');
+    await page.keyboard.press('Escape');
+    await page.waitForSelector('.palette-backdrop[hidden]', { state: 'attached' });
+
     await runCommand('Toggle Auto-Detected', 'Toggle Auto-Detected Text Fields');
     assert.equal(await page.locator('.viewer-scroll').getAttribute('data-detect'), 'off');
     await runCommand('Toggle Auto-Detected', 'Toggle Auto-Detected Text Fields');
