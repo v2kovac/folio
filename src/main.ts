@@ -201,7 +201,9 @@ function syncThemeIcon(): void {
 }
 syncThemeIcon();
 
+let openingDocument = false;
 async function openPdfBuffer(name: string, buffer: ArrayBuffer): Promise<void> {
+  openingDocument = true;
   try {
     const srcId = uid('src');
     const pdf = await loadPdfProxy(srcId, buffer);
@@ -228,6 +230,8 @@ async function openPdfBuffer(name: string, buffer: ArrayBuffer): Promise<void> {
   } catch (err) {
     console.error(err);
     showToast('Could not open that PDF file');
+  } finally {
+    openingDocument = false;
   }
 }
 
@@ -259,8 +263,13 @@ async function openSamplePdf(): Promise<void> {
 }
 
 async function openRecent(id: string): Promise<void> {
-  const ok = await store.openRecentById(id);
-  if (!ok) showToast('Document not found');
+  openingDocument = true;
+  try {
+    const ok = await store.openRecentById(id);
+    if (!ok) showToast('Document not found');
+  } finally {
+    openingDocument = false;
+  }
 }
 
 async function tryCopyPdfToClipboard(blobPromise: Promise<Blob>): Promise<boolean> {
@@ -947,13 +956,16 @@ if (winWithQueue.launchQueue) {
   });
 }
 
-// Register service worker for offline PWA support & seamless updates across open tabs
+// Register service worker for offline PWA support & seamless updates across long-lived open tabs
 if ('serviceWorker' in navigator && import.meta.env.PROD) {
   const hadController = Boolean(navigator.serviceWorker.controller);
+  const bootedAt = Date.now();
   navigator.serviceWorker.addEventListener('controllerchange', () => {
     if (!hadController || reloadingForUpdate) return;
+    // A freshly loaded tab already fetched the latest network-first index.html; ignore immediate SW claim on boot
+    if (Date.now() - bootedAt < 8000) return;
     updatePending = true;
-    if (!store.doc) {
+    if (!store.doc && !openingDocument) {
       void applyAppUpdate();
     } else {
       void store.flushSave(false);
