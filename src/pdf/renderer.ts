@@ -119,7 +119,7 @@ export async function renderPageToCanvas(
   if (renderTokens.get(canvas) !== token) return { width: 0, height: 0 };
 
   const totalRotation = (page.rotate + extraRotation) % 360;
-  const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
   const cssViewport = page.getViewport({ scale: cssScale, rotation: totalRotation });
   const renderViewport = page.getViewport({ scale: cssScale * dpr, rotation: totalRotation });
 
@@ -241,6 +241,21 @@ export async function extractDetectedFields(
   const pdf = await loadPdfProxy(docId, buffer);
   const page = await pdf.getPage(pageIndex + 1);
   return detectFillableFields(page, extraRotation, acroFields);
+}
+
+export function snapshotCanvasThumbnail(source: HTMLCanvasElement): string {
+  if (source.width < 10 || source.height < 10) return '';
+  const targetW = 420;
+  const targetH = Math.max(1, Math.round((source.height / source.width) * targetW));
+  const canvas = document.createElement('canvas');
+  canvas.width = targetW;
+  canvas.height = targetH;
+  const ctx = canvas.getContext('2d', { alpha: false });
+  if (!ctx) return '';
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, targetW, targetH);
+  ctx.drawImage(source, 0, 0, targetW, targetH);
+  return canvas.toDataURL('image/jpeg', 0.82);
 }
 
 export async function generateThumbnail(

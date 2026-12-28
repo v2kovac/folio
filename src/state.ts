@@ -192,10 +192,14 @@ class AppStore {
     this.emit('doc');
   }
 
-  flushInitialSave(): void {
+  flushInitialSave(precomputedThumb?: string): void {
     if (!this.pendingInitialSave || !this.doc) return;
     this.pendingInitialSave = false;
-    void this.persistNow(true);
+    if (precomputedThumb && !this.doc.thumbnailDataUrl) {
+      this.doc.thumbnailDataUrl = precomputedThumb;
+      this.thumbDirty = false;
+    }
+    void this.persistNow(false);
   }
 
   async openRecentById(id: string): Promise<boolean> {

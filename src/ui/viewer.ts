@@ -31,6 +31,7 @@ export class DocumentViewer {
   private rebuildToken = 0;
   private scrollRaf: number | null = null;
   private scrollRenderTimer: number | null = null;
+  private lastScrollRenderAt = 0;
   private pendingZoomAnchor: { clientX: number; clientY: number } | null = null;
 
   constructor(onNeedSignature: () => void) {
@@ -57,16 +58,27 @@ export class DocumentViewer {
           this.scrollRaf = requestAnimationFrame(() => {
             this.scrollRaf = null;
             this.syncActivePageFromScroll();
+            // Render pages DURING scrolling (leading throttle) so iOS momentum scrolling never stalls on blank pages
+            const now = performance.now();
+            if (now - this.lastScrollRenderAt >= 80) {
+              this.lastScrollRenderAt = now;
+              this.renderVisiblePages();
+            }
           });
         }
         if (this.scrollRenderTimer !== null) window.clearTimeout(this.scrollRenderTimer);
         this.scrollRenderTimer = window.setTimeout(() => {
           this.scrollRenderTimer = null;
+          this.lastScrollRenderAt = performance.now();
           this.renderVisiblePages();
-        }, 60);
+        }, 90);
       },
       { passive: true }
     );
+  }
+
+  private getPreRenderMargin(): number {
+    return Math.max(900, Math.round(this.el.clientHeight * 1.5));
   }
 
   private isNearViewport(host: PageHost, margin = 300): boolean {
@@ -78,11 +90,30 @@ export class DocumentViewer {
   }
 
   private renderVisiblePages(): void {
+    const margin = this.getPreRenderMargin();
+    const onScreen: PageHost[] = [];
+    const buffered: PageHost[] = [];
     for (const host of this.hosts.values()) {
-      if (this.isNearViewport(host, 250)) {
-        void this.ensureRendered(host);
+      if (this.isNearViewport(host, 120)) {
+        onScreen.push(host);
+      } else if (this.isNearViewport(host, margin)) {
+        buffered.push(host);
       }
     }
+    // Paint all currently visible canvases first, then load forms & pre-render buffer pages behind them
+    const visibleCanvasJobs = onScreen.map((h) => this.ensureCanvasRendered(h, true));
+    void Promise.all(visibleCanvasJobs).then(() => {
+      for (const h of onScreen) void this.ensureFormsLoaded(h);
+      for (const h of buffered) void this.ensureRendered(h);
+    });
+  }
+
+  getFirstPageCanvas(): HTMLCanvasElement | null {
+    const firstId = store.doc?.pages[0]?.id;
+    if (!firstId) return null;
+    const host = this.hosts.get(firstId);
+    if (!host || host.renderedScale <= 0 || host.canvas.width <= 10) return null;
+    return host.canvas;
   }
 
   private syncActivePageFromScroll(): void {
@@ -111,9 +142,9 @@ export class DocumentViewer {
 
   private evictDistantCanvases(centerIndex: number): void {
     const doc = store.doc;
-    if (!doc || doc.pages.length <= 12) return;
+    if (!doc || doc.pages.length <= 16) return;
     doc.pages.forEach((p, idx) => {
-      if (Math.abs(idx - centerIndex) <= 5) return;
+      if (Math.abs(idx - centerIndex) <= 6) return;
       const host = this.hosts.get(p.id);
       if (!host || host.renderedScale === 0) return;
       host.renderedScale = 0;
@@ -279,11 +310,32 @@ export class DocumentViewer {
     this.hosts.clear();
     this.stack.innerHTML = '';
 
-    let primaryHost: PageHost | null = null;
-    const neighborHosts: PageHost[] = [];
+    // Reuse already-rendered hosts when merging/reordering/deleting pages so painted canvases never flash blank
+    const prevHosts = new Map(this.hosts);
+    this.hosts.clear();
+    this.stack.innerHTML = '';
 
     for (let i = 0; i < sizes.length; i++) {
       const { spec, width, height } = sizes[i];
+      const reusable = prevHosts.get(spec.id);
+      if (
+        reusable &&
+        reusable.pageSpec.docId === spec.docId &&
+        reusable.pageSpec.sourcePageIndex === spec.sourcePageIndex &&
+        reusable.pageSpec.rotation === spec.rotation &&
+        Math.abs(reusable.baseWidth - width) < 0.5 &&
+        Math.abs(reusable.baseHeight - height) < 0.5
+      ) {
+        reusable.pageSpec = spec;
+        reusable.wrapper.style.width = `${width * store.zoom}px`;
+        reusable.wrapper.style.height = `${height * store.zoom}px`;
+        reusable.wrapper.style.setProperty('--page-zoom', String(store.zoom));
+        reusable.stage.style.transform = `scale(${store.zoom})`;
+        this.stack.appendChild(reusable.wrapper);
+        this.hosts.set(spec.id, reusable);
+        this.renderPageOverlays(reusable);
+        continue;
+      }
 
       const wrapper = document.createElement('div');
       wrapper.className = 'pdf-page';
@@ -339,12 +391,6 @@ export class DocumentViewer {
       this.hosts.set(spec.id, host);
       this.bindPageInteractions(host);
       this.renderPageOverlays(host);
-
-      if (i === targetPageIndex) {
-        primaryHost = host;
-      } else if (Math.abs(i - targetPageIndex) === 1) {
-        neighborHosts.push(host);
-      }
     }
 
     if (preservePage && targetPageIndex > 0 && targetPageIndex < sizes.length) {
@@ -358,14 +404,31 @@ export class DocumentViewer {
 
     this.syncCursorClass();
 
-    // Paint the visible target page first with exclusive access to the PDF worker before neighbor pages or thumbnails
-    if (primaryHost) {
-      await this.ensureCanvasRendered(primaryHost, true);
-      if (token !== this.rebuildToken) return;
-      void this.ensureFormsLoaded(primaryHost);
+    // Paint ALL currently on-screen pages first with exclusive worker access, then forms + 1.5x viewport pre-render buffer
+    const margin = this.getPreRenderMargin();
+    const visibleHosts: PageHost[] = [];
+    const bufferHosts: PageHost[] = [];
+    for (const host of this.hosts.values()) {
+      if (this.isNearViewport(host, 120)) {
+        visibleHosts.push(host);
+      } else if (this.isNearViewport(host, margin)) {
+        bufferHosts.push(host);
+      }
     }
-    for (const nh of neighborHosts) {
-      void this.ensureRendered(nh);
+    if (visibleHosts.length === 0 && sizes.length > 0) {
+      const fallback = this.hosts.get(sizes[Math.min(targetPageIndex, sizes.length - 1)].spec.id);
+      if (fallback) visibleHosts.push(fallback);
+    }
+
+    for (const vh of visibleHosts) {
+      await this.ensureCanvasRendered(vh, true);
+      if (token !== this.rebuildToken) return;
+    }
+    for (const vh of visibleHosts) {
+      void this.ensureFormsLoaded(vh);
+    }
+    for (const bh of bufferHosts) {
+      void this.ensureRendered(bh);
     }
   }
 
@@ -475,7 +538,8 @@ export class DocumentViewer {
     if (!buf) return;
 
     if (force || Math.abs(host.renderedScale - store.zoom) > 0.005) {
-      if (!force && !this.isNearViewport(host, 450)) return;
+      if (!force && !this.isNearViewport(host, this.getPreRenderMargin())) return;
+      if (Math.abs(host.renderedScale - store.zoom) <= 0.005) return;
       host.renderedScale = store.zoom;
       await renderPageToCanvas(
         host.canvas,
@@ -484,7 +548,9 @@ export class DocumentViewer {
         host.pageSpec.sourcePageIndex,
         host.pageSpec.rotation,
         store.zoom
-      ).catch(() => {});
+      ).catch(() => {
+        host.renderedScale = 0;
+      });
     }
   }
 

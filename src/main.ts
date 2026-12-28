@@ -1,7 +1,7 @@
 import './styles.css';
 import { store, uid } from './state';
 import { getTheme, toggleTheme } from './storage';
-import { clearPdfProxyCache, loadPdfProxy, prewarmPdfWorker } from './pdf/renderer';
+import { clearPdfProxyCache, loadPdfProxy, prewarmPdfWorker, snapshotCanvasThumbnail } from './pdf/renderer';
 import { buildCommands } from './commands';
 import { iconSvg } from './icons';
 import { CommandPalette } from './ui/palette';
@@ -239,8 +239,13 @@ async function openPdfBuffer(name: string, buffer: ArrayBuffer): Promise<void> {
 }
 
 async function openPdfFile(file: File): Promise<void> {
-  const buf = await file.arrayBuffer();
-  await openPdfBuffer(file.name, buf);
+  const slowToast = window.setTimeout(() => showToast(`Opening ${file.name}…`), 160);
+  try {
+    const buf = await file.arrayBuffer();
+    await openPdfBuffer(file.name, buf);
+  } finally {
+    window.clearTimeout(slowToast);
+  }
 }
 
 async function mergePdfFile(file: File): Promise<void> {
@@ -248,6 +253,7 @@ async function mergePdfFile(file: File): Promise<void> {
     await openPdfFile(file);
     return;
   }
+  const slowToast = window.setTimeout(() => showToast(`Merging ${file.name}…`), 160);
   try {
     const buf = await file.arrayBuffer();
     const srcId = uid('src');
@@ -257,6 +263,8 @@ async function mergePdfFile(file: File): Promise<void> {
   } catch (err) {
     console.error(err);
     showToast('Could not merge that PDF file');
+  } finally {
+    window.clearTimeout(slowToast);
   }
 }
 
@@ -931,7 +939,8 @@ store.subscribe((kind) => {
         lastZoom = store.zoom;
         syncShell();
         sidebar.startThumbnails();
-        store.flushInitialSave();
+        const firstCanvas = viewer.getFirstPageCanvas();
+        store.flushInitialSave(firstCanvas ? snapshotCanvasThumbnail(firstCanvas) : undefined);
       }
     });
     homeView.render();

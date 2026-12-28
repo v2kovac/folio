@@ -1,6 +1,6 @@
-const CACHE_NAME = 'folio-v43';
+const CACHE_NAME = 'folio-v44';
 const NAV_CACHE_KEY = './index.html';
-const NAV_TIMEOUT_MS = 700;
+const NAV_TIMEOUT_MS = 300;
 
 self.addEventListener('install', (event) => {
   self.skipWaiting();

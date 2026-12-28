@@ -25,6 +25,19 @@ function pdfjsStaticAssets(): Plugin {
           fs.cpSync(src, dest, { recursive: true });
         }
       }
+      // Preload the 1.2MB PDF.js worker in index.html so browsers download it in parallel with index.js on cold boot
+      const assetsDir = path.resolve(__dirname, 'dist/assets');
+      const indexHtmlPath = path.resolve(__dirname, 'dist/index.html');
+      if (fs.existsSync(assetsDir) && fs.existsSync(indexHtmlPath)) {
+        const workerFile = fs.readdirSync(assetsDir).find((f) => f.startsWith('pdf.worker.min-') && f.endsWith('.mjs'));
+        if (workerFile) {
+          const html = fs.readFileSync(indexHtmlPath, 'utf8');
+          const preloadTag = `    <link rel="preload" href="./assets/${workerFile}" as="script" crossorigin />\n  </head>`;
+          if (!html.includes(workerFile)) {
+            fs.writeFileSync(indexHtmlPath, html.replace('  </head>', preloadTag));
+          }
+        }
+      }
     },
     configureServer(server) {
       server.middlewares.use('/pdfjs', (req, res, next) => {

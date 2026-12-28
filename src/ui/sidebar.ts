@@ -152,7 +152,7 @@ export class PageSidebar {
   }
 
   startThumbnails(): void {
-    if (!store.doc) return;
+    if (!store.doc || !store.sidebarOpen) return;
     this.listEl.querySelectorAll<HTMLElement>('.thumb-card').forEach((card) => {
       if (card.dataset.rendered !== '1') {
         this.thumbObserver.observe(card);
@@ -162,7 +162,11 @@ export class PageSidebar {
 
   syncActive(): void {
     const doc = store.doc;
+    const wasCollapsed = this.el.classList.contains('is-collapsed');
     this.el.classList.toggle('is-collapsed', !store.sidebarOpen || !doc);
+    if (wasCollapsed && store.sidebarOpen && doc) {
+      this.startThumbnails();
+    }
     const activeChanged = this.lastActiveIndex !== store.currentPageIndex;
     this.lastActiveIndex = store.currentPageIndex;
     this.listEl.querySelectorAll<HTMLElement>('.thumb-card').forEach((card) => {
