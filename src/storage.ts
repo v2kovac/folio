@@ -441,18 +441,44 @@ export function getTheme(): 'light' | 'dark' {
   return attr === 'dark' ? 'dark' : 'light';
 }
 
-export function setTheme(theme: 'light' | 'dark'): void {
-  const color = theme === 'dark' ? '#16161a' : '#ffffff';
+function triggerIosChromeResample(topColor: string, bottomColor: string): void {
+  if (!document.body) return;
+  // iOS 26+ Safari & Home-Screen standalone PWAs ignore live <meta name="theme-color">
+  // mutations and only re-run WebKit's PageColorSampler when a position:fixed element is
+  // added/removed at the top and bottom viewport edges.
+  for (const [edge, bg] of [
+    ['top', topColor],
+    ['bottom', bottomColor],
+  ] as const) {
+    const probe = document.createElement('div');
+    probe.setAttribute('aria-hidden', 'true');
+    probe.style.cssText =
+      `position:fixed;${edge}:0;left:0;right:0;height:16px;` +
+      `z-index:2147483647;pointer-events:none;background:${bg};`;
+    document.body.appendChild(probe);
+    requestAnimationFrame(() => requestAnimationFrame(() => probe.remove()));
+  }
+}
+
+function applyThemeDom(theme: 'light' | 'dark'): void {
+  const surfaceColor = theme === 'dark' ? '#16161a' : '#ffffff';
+  const canvasColor = theme === 'dark' ? '#0e0e11' : '#f3f4f6';
   document.documentElement.dataset.theme = theme;
   document.documentElement.style.colorScheme = theme;
-  document.documentElement.style.backgroundColor = color;
-  // iOS Safari/WebKit ignores in-place setAttribute('content') on <meta name="theme-color">;
-  // removing and re-inserting the meta node forces iOS to re-sample the status bar color live.
+  document.documentElement.style.backgroundColor = surfaceColor;
+  if (document.body) {
+    document.body.style.backgroundColor = surfaceColor;
+  }
   document.querySelectorAll('meta[name="theme-color"]').forEach((el) => el.remove());
   const meta = document.createElement('meta');
   meta.name = 'theme-color';
-  meta.content = color;
+  meta.content = surfaceColor;
   document.head.appendChild(meta);
+  triggerIosChromeResample(surfaceColor, canvasColor);
+}
+
+export function setTheme(theme: 'light' | 'dark'): void {
+  applyThemeDom(theme);
   try {
     localStorage.setItem(THEME_KEY, theme);
   } catch {
@@ -464,4 +490,28 @@ export function toggleTheme(): 'light' | 'dark' {
   const next = getTheme() === 'dark' ? 'light' : 'dark';
   setTheme(next);
   return next;
+}
+
+if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+  const standalone =
+    window.matchMedia?.('(display-mode: standalone)').matches ||
+    (navigator as Navigator & { standalone?: boolean }).standalone === true;
+  if (standalone) {
+    requestAnimationFrame(() => {
+      const theme = getTheme();
+      triggerIosChromeResample(
+        theme === 'dark' ? '#16161a' : '#ffffff',
+        theme === 'dark' ? '#0e0e11' : '#f3f4f6',
+      );
+    });
+  }
+  window.matchMedia?.('(prefers-color-scheme: dark)').addEventListener?.('change', (ev) => {
+    try {
+      const saved = localStorage.getItem(THEME_KEY);
+      if (saved === 'light' || saved === 'dark') return;
+    } catch {
+      // ignore
+    }
+    applyThemeDom(ev.matches ? 'dark' : 'light');
+  });
 }
