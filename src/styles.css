@@ -1145,7 +1145,7 @@ body:has(.find-bar:not([hidden])) .scroll-page-badge:not(.is-editing) {
 }
 
 /* Native PDF text selection layer (canonical scale=1 inside .pdf-stage) */
-.pdf-text-layer.textLayer {
+.pdf-text-layer {
   text-align: initial;
   overflow: clip;
   opacity: 1;
@@ -1157,7 +1157,7 @@ body:has(.find-bar:not([hidden])) .scroll-page-badge:not(.is-editing) {
   -webkit-user-select: text;
 }
 
-.pdf-text-layer.textLayer span {
+.pdf-text-layer span {
   color: transparent;
   position: absolute;
   white-space: pre;
@@ -1165,18 +1165,18 @@ body:has(.find-bar:not([hidden])) .scroll-page-badge:not(.is-editing) {
   transform-origin: 0% 0%;
 }
 
-.pdf-text-layer.textLayer .pdf-text-br {
+.pdf-text-layer .pdf-text-br {
   position: absolute;
   font-size: 0;
   line-height: 0;
   pointer-events: none;
 }
 
-.pdf-text-layer.textLayer br::selection {
+.pdf-text-layer br::selection {
   background: transparent;
 }
 
-.pdf-text-layer.textLayer ::selection {
+.pdf-text-layer ::selection {
   background: rgba(79, 70, 229, 0.28);
 }
 

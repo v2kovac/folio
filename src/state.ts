@@ -19,7 +19,7 @@ import {
   saveDocument,
   saveSignature,
 } from './storage';
-import { generateLiveThumbnail } from './pdf/renderer';
+import { generateLiveThumbnail } from './pdf/exportCache';
 
 export type ChangeKind = 'all' | 'ui' | 'doc' | 'overlays' | 'forms' | 'pages' | 'recent' | 'save';
 
@@ -67,7 +67,7 @@ export function saveDocViewState(docId: string, state: SavedViewState): void {
   }
 }
 
-export function deleteDocViewState(docId: string): void {
+function deleteDocViewState(docId: string): void {
   try {
     if (typeof localStorage === 'undefined') return;
     const all = readAllViewStates();
@@ -125,6 +125,7 @@ class AppStore {
   private saveTimer: number | null = null;
   private inFlightSave: Promise<void> | null = null;
   private thumbDirty = false;
+  private firstPageFormFields: Set<string> | null = null;
   private pendingInitialSave = false;
 
   subscribe(fn: Listener): () => void {
@@ -253,6 +254,7 @@ class AppStore {
         : 0;
     this.tool = 'select';
     this.thumbDirty = !doc.thumbnailDataUrl;
+    this.firstPageFormFields = null;
     this.pendingInitialSave = saveImmediately;
     this.saveStatus = saveImmediately ? 'saving' : 'saved';
     this.emit('doc');
@@ -284,6 +286,7 @@ class AppStore {
     this.selectedOverlayId = null;
     this.currentPageIndex = 0;
     this.thumbDirty = false;
+    this.firstPageFormFields = null;
     this.saveStatus = 'idle';
     await this.refreshRecent();
     this.emit('doc');
@@ -454,13 +457,19 @@ class AppStore {
     this.emit('ui');
   }
 
+  registerFirstPageFormFields(fieldNames: Iterable<string>): void {
+    this.firstPageFormFields = new Set(fieldNames);
+  }
+
   setFormValue(fieldName: string, value: FormFieldValue): void {
     if (!this.doc) return;
     if (this.doc.formValues[fieldName] === value) return;
     this.pushUndoSnapshot();
     this.doc.formValues[fieldName] = value;
     this.doc.updatedAt = Date.now();
-    this.thumbDirty = true;
+    if (!this.firstPageFormFields || this.firstPageFormFields.has(fieldName)) {
+      this.thumbDirty = true;
+    }
     this.scheduleSave();
     this.emit('ui');
   }
@@ -528,7 +537,10 @@ class AppStore {
       this.currentPageIndex = this.doc.pages.length - 1;
     }
     this.doc.updatedAt = Date.now();
-    if (pageIndex === 0) this.thumbDirty = true;
+    if (pageIndex === 0) {
+      this.thumbDirty = true;
+      this.firstPageFormFields = null;
+    }
     this.scheduleSave();
     this.emit('pages');
     this.emit('ui');
@@ -562,7 +574,10 @@ class AppStore {
     this.doc.pages.splice(toIndex, 0, moved);
     this.currentPageIndex = toIndex;
     this.doc.updatedAt = Date.now();
-    if (fromIndex === 0 || toIndex === 0) this.thumbDirty = true;
+    if (fromIndex === 0 || toIndex === 0) {
+      this.thumbDirty = true;
+      this.firstPageFormFields = null;
+    }
     this.scheduleSave();
     this.emit('pages');
     this.emit('ui');

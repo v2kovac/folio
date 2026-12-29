@@ -28,7 +28,7 @@ export interface SearchMatch {
   formFieldName?: string;
 }
 
-export const MAX_SEARCH_MATCHES = 1000;
+const MAX_SEARCH_MATCHES = 1000;
 
 export function clearSearchIndexCache(): void {
   workerClearSearchCache();
@@ -256,11 +256,13 @@ export async function searchDocumentIncremental(
       batchPages.length > 0
         ? await workerSearchBatch(doc, batchPages, query, remaining).catch(() => ({
             matches: [] as SearchMatch[],
+            annotPageIds: [] as string[],
             allCached: true,
           }))
-        : { matches: [] as SearchMatch[], allCached: true };
+        : { matches: [] as SearchMatch[], annotPageIds: [] as string[], allCached: true };
     if (signal.aborted) return;
 
+    const annotPagesSet = res.annotPageIds.length > 0 ? new Set(res.annotPageIds) : null;
     const pdfCountByPage = new Map<string, number>();
     for (const m of res.matches) {
       matches.push(m);
@@ -271,7 +273,7 @@ export async function searchDocumentIncremental(
       }
     }
 
-    if (!capped && (textOverlaysByPage.size > 0 || matchingFormFieldNames.size > 0)) {
+    if (!capped && (textOverlaysByPage.size > 0 || (matchingFormFieldNames.size > 0 && annotPagesSet))) {
       for (const pageIndex of slice) {
         const spec = doc.pages[pageIndex];
         if (!spec) continue;
@@ -290,7 +292,7 @@ export async function searchDocumentIncremental(
           if (capped) break;
         }
 
-        if (matchingFormFieldNames.size > 0 && hasSourceDoc(doc, spec.docId)) {
+        if (matchingFormFieldNames.size > 0 && annotPagesSet?.has(spec.id) && hasSourceDoc(doc, spec.docId)) {
           const fields = await extractFormFields(doc, spec.docId, spec.sourcePageIndex, spec.rotation).catch(() => []);
           if (signal.aborted) return;
           for (const f of fields) {

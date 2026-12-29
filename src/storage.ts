@@ -28,7 +28,7 @@ async function getOpfsDir(): Promise<FileSystemDirectoryHandle | null> {
   }
 }
 
-export async function writeOpfsSource(srcId: string, buffer: ArrayBuffer): Promise<boolean> {
+async function writeOpfsSource(srcId: string, buffer: ArrayBuffer): Promise<boolean> {
   if (opfsWrittenKeys.has(srcId)) return true;
   const dir = await getOpfsDir();
   if (!dir) return false;
@@ -54,7 +54,7 @@ export async function writeOpfsSource(srcId: string, buffer: ArrayBuffer): Promi
   return false;
 }
 
-export async function readOpfsSource(srcId: string): Promise<ArrayBuffer | null> {
+async function readOpfsSource(srcId: string): Promise<ArrayBuffer | null> {
   const dir = await getOpfsDir();
   if (!dir) return null;
   try {
@@ -66,7 +66,7 @@ export async function readOpfsSource(srcId: string): Promise<ArrayBuffer | null>
   }
 }
 
-export async function deleteOpfsSource(srcId: string): Promise<void> {
+async function deleteOpfsSource(srcId: string): Promise<void> {
   opfsWrittenKeys.delete(srcId);
   const dir = await getOpfsDir();
   if (!dir) return;
@@ -90,7 +90,7 @@ export async function resolveSourceBuffer(doc: DocRecord, srcId: string): Promis
   return null;
 }
 
-export class StorageBlockedError extends Error {
+class StorageBlockedError extends Error {
   constructor() {
     super('Another Folio tab is blocking browser storage. Close other Folio tabs and refresh.');
     this.name = 'StorageBlockedError';
@@ -268,6 +268,8 @@ export async function saveDocument(doc: DocRecord): Promise<void> {
     const saved = await writeOpfsSource(srcId, buf);
     if (saved) {
       opfsSet.add(srcId);
+      // Drop the duplicate in-memory ArrayBuffer once safely persisted to OPFS (all readers resolve via OPFS)
+      delete doc.sourceDocs[srcId];
     } else {
       inlineSourceDocs[srcId] = buf;
     }
@@ -477,7 +479,7 @@ function applyThemeDom(theme: 'light' | 'dark'): void {
   triggerIosChromeResample(surfaceColor, canvasColor);
 }
 
-export function setTheme(theme: 'light' | 'dark'): void {
+function setTheme(theme: 'light' | 'dark'): void {
   applyThemeDom(theme);
   try {
     localStorage.setItem(THEME_KEY, theme);

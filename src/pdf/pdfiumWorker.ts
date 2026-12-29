@@ -71,7 +71,9 @@ const utf8Decoder = new TextDecoder('utf-8');
 let pdfiumMod: WrappedPdfiumModule | null = null;
 let initPromise: Promise<WrappedPdfiumModule> | null = null;
 const docs = new Map<string, LoadedDoc>();
-const pageTextCache = new Map<string, string>();
+const pageTextCache = new Map<string, { text: string; hasAnnots: boolean }>();
+// Reusable RGBA staging buffer for handleRenderPage when createImageBitmap is available (0 bytes/page GC churn on scroll)
+let renderScratch: Uint8ClampedArray<ArrayBuffer> | null = null;
 
 // Reusable tiny scratch buffers in WASM heap (allocated once at init, 0 per-call malloc overhead on hot paths)
 let scratchI32A = 0;
@@ -447,6 +449,9 @@ function closeOneDoc(m: WrappedPdfiumModule, docId: string): void {
   for (const key of Array.from(pageTextCache.keys())) {
     if (key.startsWith(prefix)) pageTextCache.delete(key);
   }
+  if (docs.size === 0) {
+    renderScratch = null;
+  }
 }
 
 function handleGetPageSize(
@@ -480,9 +485,11 @@ function handleGetAllPageSizes(
   const n = entry.numPages;
   const widths = new Float32Array(n);
   const heights = new Float32Array(n);
+  let dv = new DataView(heapU8(m).buffer);
   for (let i = 0; i < n; i++) {
     const ok = m.FPDF_GetPageSizeByIndexF(entry.docPtr, i, scratchF32Rect);
-    const dv = new DataView(heapU8(m).buffer);
+    const curBuf = heapU8(m).buffer;
+    if (dv.buffer !== curBuf) dv = new DataView(curBuf);
     widths[i] = ok ? dv.getFloat32(scratchF32Rect, true) : 612;
     heights[i] = ok ? dv.getFloat32(scratchF32Rect + 4, true) : 792;
   }
@@ -536,10 +543,20 @@ async function handleRenderPage(
     const bufPtr = m.FPDFBitmap_GetBuffer(bitmap);
     const stride = m.FPDFBitmap_GetStride(bitmap);
     const rowBytes = targetW * 4;
-    const rgba = new Uint8ClampedArray(rowBytes * targetH);
+    const totalBytes = rowBytes * targetH;
+    const canBitmap = typeof createImageBitmap === 'function' && typeof ImageData === 'function';
+    let rgba: Uint8ClampedArray<ArrayBuffer>;
+    if (canBitmap) {
+      if (!renderScratch || renderScratch.byteLength < totalBytes) {
+        renderScratch = new Uint8ClampedArray(new ArrayBuffer(totalBytes));
+      }
+      rgba = renderScratch.subarray(0, totalBytes) as Uint8ClampedArray<ArrayBuffer>;
+    } else {
+      rgba = new Uint8ClampedArray(new ArrayBuffer(totalBytes));
+    }
     const heap = heapU8(m);
     if (stride === rowBytes) {
-      rgba.set(heap.subarray(bufPtr, bufPtr + rowBytes * targetH));
+      rgba.set(heap.subarray(bufPtr, bufPtr + totalBytes));
     } else {
       for (let y = 0; y < targetH; y++) {
         const srcOff = bufPtr + y * stride;
@@ -552,7 +569,7 @@ async function handleRenderPage(
     bitmap = 0;
     m.FPDF_ClosePage(page);
 
-    if (typeof createImageBitmap === 'function' && typeof ImageData === 'function') {
+    if (canBitmap) {
       const imageBitmap = await createImageBitmap(new ImageData(rgba, targetW, targetH));
       return { bitmap: imageBitmap, targetW, targetH, width, height, baseWidth, baseHeight };
     }
@@ -1345,29 +1362,34 @@ function handleExtractDetectedFields(
   }
 }
 
-function getPageLowerTextInWorker(m: WrappedPdfiumModule, docId: string, sourcePageIndex: number): { text: string; wasCached: boolean } {
+function getPageLowerTextInWorker(
+  m: WrappedPdfiumModule,
+  docId: string,
+  sourcePageIndex: number
+): { text: string; hasAnnots: boolean; wasCached: boolean } {
   const key = `${docId}:${sourcePageIndex}`;
   const hit = pageTextCache.get(key);
-  if (hit !== undefined) return { text: hit, wasCached: true };
+  if (hit !== undefined) return { text: hit.text, hasAnnots: hit.hasAnnots, wasCached: true };
 
   const entry = docs.get(docId);
-  if (!entry) return { text: '', wasCached: true };
+  if (!entry) return { text: '', hasAnnots: false, wasCached: true };
 
   const page = m.FPDF_LoadPage(entry.docPtr, sourcePageIndex);
-  if (!page) return { text: '', wasCached: false };
+  if (!page) return { text: '', hasAnnots: false, wasCached: false };
 
   let tp = 0;
   let buf = 0;
   try {
+    const hasAnnots = m.FPDFPage_GetAnnotCount(page) > 0;
     tp = m.FPDFText_LoadPage(page);
     if (!tp) {
-      pageTextCache.set(key, '');
-      return { text: '', wasCached: false };
+      pageTextCache.set(key, { text: '', hasAnnots });
+      return { text: '', hasAnnots, wasCached: false };
     }
     const count = m.FPDFText_CountChars(tp);
     if (count <= 0) {
-      pageTextCache.set(key, '');
-      return { text: '', wasCached: false };
+      pageTextCache.set(key, { text: '', hasAnnots });
+      return { text: '', hasAnnots, wasCached: false };
     }
     buf = malloc(m, (count + 2) * 2);
     const written = m.FPDFText_GetText(tp, 0, count, buf);
@@ -1375,8 +1397,8 @@ function getPageLowerTextInWorker(m: WrappedPdfiumModule, docId: string, sourceP
       written > 1
         ? utf16Decoder.decode(heapU8(m).subarray(buf, buf + (written - 1) * 2)).toLowerCase()
         : '';
-    pageTextCache.set(key, text);
-    return { text, wasCached: false };
+    pageTextCache.set(key, { text, hasAnnots });
+    return { text, hasAnnots, wasCached: false };
   } finally {
     if (buf) free(m, buf);
     if (tp) m.FPDFText_ClosePage(tp);
@@ -1393,20 +1415,22 @@ function handleSearchBatch(
   pages: SearchBatchPage[],
   rawQuery: string,
   maxMatches: number
-): { matches: SearchBatchMatch[]; allCached: boolean } {
+): { matches: SearchBatchMatch[]; annotPageIds: string[]; allCached: boolean } {
   const query = rawQuery.trim().toLowerCase();
   if (!query || pages.length === 0 || maxMatches <= 0) {
-    return { matches: [], allCached: true };
+    return { matches: [], annotPageIds: [], allCached: true };
   }
 
   const matches: SearchBatchMatch[] = [];
+  const annotPageIds: string[] = [];
   let allCached = true;
   const hasSpaces = /\s/.test(query);
   const phraseRe = hasSpaces ? new RegExp(escapeRegExp(query).replace(/\s+/g, '\\s+'), 'g') : null;
 
   for (const p of pages) {
-    const { text, wasCached } = getPageLowerTextInWorker(m, p.docId, p.sourcePageIndex);
+    const { text, hasAnnots, wasCached } = getPageLowerTextInWorker(m, p.docId, p.sourcePageIndex);
     if (!wasCached) allCached = false;
+    if (hasAnnots) annotPageIds.push(p.pageId);
     if (!text) continue;
 
     let matchIndexInPage = 0;
@@ -1421,7 +1445,7 @@ function handleSearchBatch(
           charStart: hit.index,
           charEnd: hit.index + hit[0].length,
         });
-        if (matches.length >= maxMatches) return { matches, allCached };
+        if (matches.length >= maxMatches) return { matches, annotPageIds, allCached };
         if (hit[0].length === 0) phraseRe.lastIndex++;
       }
     } else {
@@ -1436,13 +1460,13 @@ function handleSearchBatch(
           charStart: found,
           charEnd: found + query.length,
         });
-        if (matches.length >= maxMatches) return { matches, allCached };
+        if (matches.length >= maxMatches) return { matches, annotPageIds, allCached };
         pos = found + Math.max(1, query.length);
       }
     }
   }
 
-  return { matches, allCached };
+  return { matches, annotPageIds, allCached };
 }
 
 function handleResolveSearchRects(

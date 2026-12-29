@@ -1,5 +1,6 @@
-const CACHE_NAME = 'folio-v92';
+const CACHE_NAME = 'folio-v93';
 const ASSET_CACHE = 'folio-assets-v1';
+const WASM_CACHE = 'folio-wasm-2.15.1';
 const SHARE_CACHE = 'folio-share-target';
 const NAV_CACHE_KEY = './index.html';
 const NAV_TIMEOUT_MS = 1200;
@@ -24,7 +25,7 @@ self.addEventListener('activate', (event) => {
     caches.keys().then((keys) =>
       Promise.all(
         keys
-          .filter((k) => k !== CACHE_NAME && k !== ASSET_CACHE && k !== SHARE_CACHE)
+          .filter((k) => k !== CACHE_NAME && k !== ASSET_CACHE && k !== WASM_CACHE && k !== SHARE_CACHE)
           .map((k) => caches.delete(k)),
       )
     ).then(() => self.clients.claim())
@@ -116,7 +117,25 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Immutable Vite content-hashed assets (including 4.6MB pdfium.wasm): persist across app updates in ASSET_CACHE
+  // Versioned 4.65MB PDFium WASM binary: strict cache-first, persists across app deploys with zero background refetch
+  if (url.pathname.endsWith('/pdfium.wasm')) {
+    event.respondWith(
+      caches.open(WASM_CACHE).then((cache) =>
+        cache.match(req).then((cached) => {
+          if (cached) return cached;
+          return fetch(req).then((res) => {
+            if (res && res.status === 200 && res.type === 'basic') {
+              cache.put(req, res.clone());
+            }
+            return res;
+          });
+        })
+      )
+    );
+    return;
+  }
+
+  // Immutable Vite content-hashed assets (JS/CSS): persist across app updates in ASSET_CACHE
   if (url.pathname.includes('/assets/')) {
     event.respondWith(
       caches.open(ASSET_CACHE).then((cache) =>

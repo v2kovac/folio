@@ -257,7 +257,7 @@ export async function renderPageToCanvas(
   pageIndex: number,
   extraRotation: Rotation,
   cssScale: number,
-  options: { priority?: boolean; draft?: boolean; maxPixels?: number; onAttach?: () => void; renderAnnotations?: boolean } = {}
+  options: { priority?: boolean; dpr?: number; maxPixels?: number; onAttach?: () => void; renderAnnotations?: boolean } = {}
 ): Promise<{ width: number; height: number; baseWidth: number; baseHeight: number; completed: boolean }> {
   const token = (renderTokens.get(canvas) ?? 0) + 1;
   renderTokens.set(canvas, token);
@@ -269,11 +269,9 @@ export async function renderPageToCanvas(
     await loadPdfDocument(doc, srcId);
     if (isCancelled()) return { width: 0, height: 0, baseWidth: 0, baseHeight: 0, completed: false };
 
-    const isDraft = Boolean(options.draft);
-    const dpr = isDraft ? 1 : Math.min(window.devicePixelRatio || 1, 2);
-    // Draft scrub renders cap at ~240K pixels (~2ms in PDFium WASM) for smooth live scrollbar dragging;
-    // full renders cap per-page megapixels so high zoom on iOS WebKit stays under GPU memory limits.
-    const maxPixels = options.maxPixels ?? (isDraft ? 240_000 : window.innerWidth <= 768 ? 2_500_000 : 6_000_000);
+    const dpr = options.dpr ?? Math.min(window.devicePixelRatio || 1, 2);
+    // Cap per-page megapixels so high zoom on iOS WebKit stays safely under GPU canvas memory limits.
+    const maxPixels = options.maxPixels ?? (window.innerWidth <= 768 ? 2_500_000 : 6_000_000);
 
     const res = await callWorker<WorkerRenderResult | null>(
       'renderPage',
@@ -501,7 +499,7 @@ export async function workerSearchBatch(
   pages: SearchBatchPage[],
   query: string,
   maxMatches: number
-): Promise<{ matches: SearchBatchMatch[]; allCached: boolean }> {
+): Promise<{ matches: SearchBatchMatch[]; annotPageIds: string[]; allCached: boolean }> {
   // Ensure every referenced source document in this batch is loaded in the worker
   const seenDocs = new Set<string>();
   for (const p of pages) {
@@ -510,7 +508,7 @@ export async function workerSearchBatch(
       await loadPdfDocument(doc, p.docId);
     }
   }
-  return callWorker<{ matches: SearchBatchMatch[]; allCached: boolean }>(
+  return callWorker<{ matches: SearchBatchMatch[]; annotPageIds: string[]; allCached: boolean }>(
     'searchBatch',
     { pages, query, maxMatches },
     { priority: false }
@@ -567,27 +565,4 @@ export async function generateThumbnail(
   });
   if (!res.completed || canvas.width < 10) return '';
   return canvas.toDataURL('image/jpeg', 0.82);
-}
-
-export async function generateLiveThumbnail(doc: DocRecord): Promise<string> {
-  const firstPage = doc.pages[0];
-  if (!firstPage) return '';
-
-  const hasFirstPageEdits =
-    firstPage.rotation !== 0 ||
-    Object.keys(doc.formValues).length > 0 ||
-    doc.overlays.some((o) => o.pageId === firstPage.id);
-
-  if (!hasFirstPageEdits) {
-    return generateThumbnail(doc, firstPage.docId, firstPage.sourcePageIndex, firstPage.rotation);
-  }
-
-  // Export just the current first page (flattened) so the thumbnail matches real output 1:1
-  const singlePageDoc: DocRecord = { ...doc, pages: [firstPage] };
-  const { exportDocument } = await import('./exporter');
-  const bytes = await exportDocument(singlePageDoc, { flatten: true });
-  const buf = new Uint8Array(bytes).buffer;
-  const canvas = await renderBufferPageToCanvas(buf, 0, 0.7, true);
-  if (canvas.width < 10) return '';
-  return snapshotCanvasThumbnail(canvas);
 }

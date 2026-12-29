@@ -10,8 +10,7 @@ import {
   rgb,
   type PDFPage,
 } from 'pdf-lib';
-import type { DocRecord, OverlayItem } from '../types';
-import { resolveSourceBuffer } from '../storage';
+import type { OverlayItem } from '../types';
 import { isUntouchedSingleSourceDoc, type ExportJobDoc } from './exportUtils';
 
 export { isUntouchedSingleSourceDoc, type ExportJobDoc };
@@ -263,16 +262,6 @@ export async function exportDocumentFromBuffers(
   }
 
   return outDoc.save();
-}
-
-export async function exportDocument(doc: DocRecord, options: { flatten?: boolean } = {}): Promise<Uint8Array> {
-  const sourceIds = new Set(doc.pages.map((p) => p.docId));
-  const buffers: Record<string, ArrayBuffer> = {};
-  for (const id of sourceIds) {
-    const buf = await resolveSourceBuffer(doc, id);
-    if (buf) buffers[id] = buf;
-  }
-  return exportDocumentFromBuffers(doc, buffers, options);
 }
 
 async function stampOverlay(

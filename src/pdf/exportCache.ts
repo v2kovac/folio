@@ -1,7 +1,12 @@
 import type { DocRecord } from '../types';
 import { resolveSourceBuffer } from '../storage';
 import { isUntouchedSingleSourceDoc, type ExportJobDoc } from './exportUtils';
-import { loadPdfDocument } from './renderer';
+import {
+  generateThumbnail,
+  loadPdfDocument,
+  renderBufferPageToCanvas,
+  snapshotCanvasThumbnail,
+} from './renderer';
 
 interface CachedExport {
   docId: string;
@@ -191,9 +196,11 @@ function startExportJob(doc: DocRecord, flatten: boolean, isBackground: boolean)
     // Zero-copy fast path for untouched single-source PDFs (0ms pdf-lib overhead!)
     const untouchedId = isUntouchedSingleSourceDoc(jobDoc, flatten);
     if (untouchedId) {
+      const wasInMemory = Boolean(doc.sourceDocs[untouchedId]);
       const raw = await resolveSourceBuffer(doc, untouchedId);
       if (raw && !job.cancelled && revision === rev) {
-        const bytes = new Uint8Array(raw.slice(0));
+        // OPFS reads already allocate a fresh ArrayBuffer; avoid a second 25MB copy on untouched OPFS PDFs
+        const bytes = new Uint8Array(wasInMemory ? raw.slice(0) : raw);
         cached = { docId, revision: rev, flatten, bytes };
         if (inFlight === job) inFlight = null;
         return bytes;
@@ -268,4 +275,36 @@ export async function getOrBuildExportBytes(doc: DocRecord, flatten: boolean): P
   const hit = getCachedExportBytes(doc.id, flatten);
   if (hit) return hit;
   return await startExportJob(doc, flatten, false);
+}
+
+/**
+ * Ephemeral off-thread export for single-page operations (e.g. live Page 1 thumbnail flattening)
+ * without touching the main document export cache or blocking the UI thread with pdf-lib.
+ */
+async function exportOffThreadOneShot(doc: DocRecord, flatten: boolean): Promise<Uint8Array> {
+  const jobDoc = toJobDoc(doc);
+  const { buffers } = await resolveAllBuffers(doc);
+  return await runWorkerExport(jobDoc, buffers, flatten, () => {});
+}
+
+export async function generateLiveThumbnail(doc: DocRecord): Promise<string> {
+  const firstPage = doc.pages[0];
+  if (!firstPage) return '';
+
+  const hasFirstPageEdits =
+    firstPage.rotation !== 0 ||
+    Object.keys(doc.formValues).length > 0 ||
+    doc.overlays.some((o) => o.pageId === firstPage.id);
+
+  if (!hasFirstPageEdits) {
+    return generateThumbnail(doc, firstPage.docId, firstPage.sourcePageIndex, firstPage.rotation);
+  }
+
+  // Flatten just Page 1 off the main thread via exportWorker so pdf-lib never stalls UI
+  const singlePageDoc: DocRecord = { ...doc, pages: [firstPage] };
+  const bytes = await exportOffThreadOneShot(singlePageDoc, true);
+  const buf = new Uint8Array(bytes).buffer;
+  const canvas = await renderBufferPageToCanvas(buf, 0, 0.7, true);
+  if (canvas.width < 10) return '';
+  return snapshotCanvasThumbnail(canvas);
 }
