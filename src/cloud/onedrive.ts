@@ -1,5 +1,5 @@
 import { CLOUD_CONFIG, getOAuthRedirectUri } from './config';
-import { generatePkcePair, openOAuthPopup, randomState } from './oauthPopup';
+import { openPkceOAuthPopup } from './oauthPopup';
 
 let cachedToken: { token: string; expiresAt: number } | null = null;
 
@@ -7,27 +7,25 @@ export function isOneDriveConfigured(): boolean {
   return Boolean(CLOUD_CONFIG.onedriveClientId);
 }
 
-async function getOneDriveToken(): Promise<string> {
+export async function getOneDriveToken(): Promise<string> {
   if (!isOneDriveConfigured()) throw new Error('OneDrive is not configured');
   if (cachedToken && Date.now() < cachedToken.expiresAt - 60_000) return cachedToken.token;
 
-  const { verifier, challenge } = await generatePkcePair();
-  const state = randomState();
   const redirectUri = getOAuthRedirectUri();
-  const params = new URLSearchParams({
-    client_id: CLOUD_CONFIG.onedriveClientId,
-    response_type: 'code',
-    redirect_uri: redirectUri,
-    scope: 'Files.ReadWrite openid profile',
-    code_challenge: challenge,
-    code_challenge_method: 'S256',
-    state,
+  // Opens popup synchronously before async PKCE hashing so Safari/iOS never blocks it
+  const { code, verifier } = await openPkceOAuthPopup((challenge, state) => {
+    const params = new URLSearchParams({
+      client_id: CLOUD_CONFIG.onedriveClientId,
+      response_type: 'code',
+      redirect_uri: redirectUri,
+      scope: 'Files.ReadWrite openid profile',
+      code_challenge: challenge,
+      code_challenge_method: 'S256',
+      state,
+    });
+    return `https://login.microsoftonline.com/common/oauth2/v2.0/authorize?${params}`;
   });
 
-  const code = await openOAuthPopup(
-    `https://login.microsoftonline.com/common/oauth2/v2.0/authorize?${params}`,
-    state,
-  );
   const body = new URLSearchParams({
     client_id: CLOUD_CONFIG.onedriveClientId,
     grant_type: 'authorization_code',
@@ -91,8 +89,9 @@ export async function saveToOneDrive(opts: {
   filename: string;
   bytes: Uint8Array;
   existingItemId?: string;
+  token?: string;
 }): Promise<{ itemId: string; name: string; webUrl?: string }> {
-  const token = await getOneDriveToken();
+  const token = opts.token ?? (await getOneDriveToken());
   const endpoint = opts.existingItemId
     ? `https://graph.microsoft.com/v1.0/me/drive/items/${encodeURIComponent(opts.existingItemId)}/content`
     : `https://graph.microsoft.com/v1.0/me/drive/root:/${encodeURIComponent(opts.filename)}:/content`;

@@ -1,5 +1,5 @@
 import { CLOUD_CONFIG, getOAuthRedirectUri } from './config';
-import { generatePkcePair, openOAuthPopup, randomState } from './oauthPopup';
+import { openPkceOAuthPopup } from './oauthPopup';
 
 let cachedToken: { token: string; expiresAt: number } | null = null;
 
@@ -7,24 +7,25 @@ export function isDropboxConfigured(): boolean {
   return Boolean(CLOUD_CONFIG.dropboxAppKey);
 }
 
-async function getDropboxToken(): Promise<string> {
+export async function getDropboxToken(): Promise<string> {
   if (!isDropboxConfigured()) throw new Error('Dropbox is not configured');
   if (cachedToken && Date.now() < cachedToken.expiresAt - 60_000) return cachedToken.token;
 
-  const { verifier, challenge } = await generatePkcePair();
-  const state = randomState();
   const redirectUri = getOAuthRedirectUri();
-  const params = new URLSearchParams({
-    client_id: CLOUD_CONFIG.dropboxAppKey,
-    response_type: 'code',
-    redirect_uri: redirectUri,
-    code_challenge: challenge,
-    code_challenge_method: 'S256',
-    state,
-    token_access_type: 'online',
+  // Opens popup synchronously before async PKCE hashing so Safari/iOS never blocks it
+  const { code, verifier } = await openPkceOAuthPopup((challenge, state) => {
+    const params = new URLSearchParams({
+      client_id: CLOUD_CONFIG.dropboxAppKey,
+      response_type: 'code',
+      redirect_uri: redirectUri,
+      code_challenge: challenge,
+      code_challenge_method: 'S256',
+      state,
+      token_access_type: 'online',
+    });
+    return `https://www.dropbox.com/oauth2/authorize?${params}`;
   });
 
-  const code = await openOAuthPopup(`https://www.dropbox.com/oauth2/authorize?${params}`, state);
   const body = new URLSearchParams({
     code,
     grant_type: 'authorization_code',
@@ -97,8 +98,9 @@ export async function saveToDropbox(opts: {
   filename: string;
   bytes: Uint8Array;
   existingPath?: string;
+  token?: string;
 }): Promise<{ path: string; name: string }> {
-  const token = await getDropboxToken();
+  const token = opts.token ?? (await getDropboxToken());
   const targetPath = opts.existingPath || `/${opts.filename.replace(/^\/+/, '')}`;
   const res = await fetch('https://content.dropboxapi.com/2/files/upload', {
     method: 'POST',

@@ -1,5 +1,6 @@
 import { store } from '../state';
 import { prefetchDocument } from '../storage';
+import { preloadGoogleAuth } from '../cloud/googleDrive';
 import { iconSvg } from '../icons';
 
 function timeAgo(ts: number): string {
@@ -162,6 +163,7 @@ export class HomeView {
         },
       ];
       if (this.handlers.onOpenGoogleDrive) {
+        preloadGoogleAuth();
         rows.push({
           id: 'gdrive',
           label: 'Open from Google Drive…',

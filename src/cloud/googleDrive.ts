@@ -64,6 +64,12 @@ export function isGoogleDriveConfigured(): boolean {
   return Boolean(CLOUD_CONFIG.googleClientId && CLOUD_CONFIG.googleApiKey);
 }
 
+/** Preloads Google Identity Services so requestAccessToken() runs synchronously on click (no popup blocker). */
+export function preloadGoogleAuth(): void {
+  if (!isGoogleDriveConfigured()) return;
+  void ensureGis().catch(() => {});
+}
+
 function loadScript(src: string): Promise<void> {
   return new Promise((resolve, reject) => {
     const existing = document.querySelector(`script[src="${src}"]`);
@@ -118,7 +124,10 @@ export async function getGoogleAccessToken(forceConsent = false): Promise<string
   if (!forceConsent && cachedToken && Date.now() < cachedToken.expiresAt - 60_000) {
     return cachedToken.token;
   }
-  await ensureGis();
+  // Only await script load when GIS isn't already ready (avoids microtask hop that loses iOS/Safari gesture)
+  if (!window.google?.accounts?.oauth2) {
+    await ensureGis();
+  }
   return new Promise<string>((resolve, reject) => {
     const client = window.google!.accounts!.oauth2!.initTokenClient({
       client_id: CLOUD_CONFIG.googleClientId,
@@ -135,7 +144,12 @@ export async function getGoogleAccessToken(forceConsent = false): Promise<string
         resolve(resp.access_token);
       },
       error_callback: (err) => {
-        reject(new Error(err.message || err.type || 'Google sign-in popup closed'));
+        const type = err.type || '';
+        if (type === 'popup_failed_to_open') {
+          reject(new Error('POPUP_BLOCKED'));
+          return;
+        }
+        reject(new Error(err.message || type || 'Google sign-in popup closed'));
       },
     });
     client.requestAccessToken({ prompt: forceConsent ? 'consent' : '' });
@@ -251,8 +265,9 @@ export async function saveToGoogleDrive(opts: {
   filename: string;
   bytes: Uint8Array;
   existingFileId?: string;
+  token?: string;
 }): Promise<{ fileId: string; name: string; webUrl?: string }> {
-  const token = await getGoogleAccessToken();
+  const token = opts.token ?? (await getGoogleAccessToken());
   const pdfBlob = new Blob([opts.bytes as BlobPart], { type: 'application/pdf' });
 
   if (opts.existingFileId) {

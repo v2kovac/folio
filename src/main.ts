@@ -21,18 +21,22 @@ import { ExportMenu, type ExportMenuItem } from './ui/exportMenu';
 import { CloudPickerModal } from './ui/cloudPickerModal';
 import { handleOAuthPopupCallbackIfPresent } from './cloud/oauthPopup';
 import {
+  getGoogleAccessToken,
   isGoogleDriveConfigured,
   pickFromGoogleDrive,
+  preloadGoogleAuth,
   saveToGoogleDrive,
 } from './cloud/googleDrive';
 import {
   downloadDropboxPdf,
+  getDropboxToken,
   isDropboxConfigured,
   listDropboxPdfs,
   saveToDropbox,
 } from './cloud/dropbox';
 import {
   downloadOneDrivePdf,
+  getOneDriveToken,
   isOneDriveConfigured,
   listOneDrivePdfs,
   saveToOneDrive,
@@ -439,7 +443,6 @@ async function openLocalFilePicker(): Promise<void> {
 
 async function handleOpenFromGoogleDrive(): Promise<void> {
   try {
-    showToast('Connecting to Google Drive…');
     const picked = await pickFromGoogleDrive();
     if (!picked) return;
     await openPdfBuffer(picked.name, picked.buffer, {
@@ -452,12 +455,21 @@ async function handleOpenFromGoogleDrive(): Promise<void> {
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Google Drive import failed';
-    if (!/cancel/i.test(msg)) showToast(msg);
+    if (msg === 'POPUP_BLOCKED') {
+      showToast('Google sign-in ready', {
+        label: 'Continue',
+        onClick: () => handleOpenFromGoogleDrive(),
+      });
+    } else if (!/cancel|closed/i.test(msg)) {
+      showToast(msg);
+    }
   }
 }
 
 async function handleOpenFromDropbox(): Promise<void> {
   try {
+    // Authenticate synchronously inside click gesture before opening modal
+    await getDropboxToken();
     const entriesMap = new Map<string, { name: string; path: string }>();
     const chosenPath = await cloudPickerModal.pickFromList('Open from Dropbox', async (query) => {
       const entries = await listDropboxPdfs(query);
@@ -482,6 +494,8 @@ async function handleOpenFromDropbox(): Promise<void> {
 
 async function handleOpenFromOneDrive(): Promise<void> {
   try {
+    // Authenticate synchronously inside click gesture before opening modal
+    await getOneDriveToken();
     const entriesMap = new Map<string, { name: string; webUrl?: string }>();
     const chosenId = await cloudPickerModal.pickFromList('Open from OneDrive', async (query) => {
       const entries = await listOneDrivePdfs(query);
@@ -717,10 +731,13 @@ async function handleSaveToGoogleDrive(openInGmailAfter = false): Promise<void> 
   const doc = store.doc;
   if (!doc) return;
   try {
-    showToast('Saving to Google Drive…');
+    // Acquire OAuth token FIRST (synchronously inside click gesture before async PDF export)
+    // so Safari/iOS and Chrome never block the Google sign-in popup.
+    const token = await getGoogleAccessToken();
+    showToast('Saving privately to Google Drive…');
     const { bytes, filename } = await buildExportPdf(false);
     const existingFileId = doc.cloudSource?.provider === 'google-drive' ? doc.cloudSource.id : undefined;
-    const saved = await saveToGoogleDrive({ filename, bytes, existingFileId });
+    const saved = await saveToGoogleDrive({ filename, bytes, existingFileId, token });
     doc.cloudSource = {
       provider: 'google-drive',
       id: saved.fileId,
@@ -733,19 +750,35 @@ async function handleSaveToGoogleDrive(openInGmailAfter = false): Promise<void> 
       const body = encodeURIComponent(
         saved.webUrl ? `Here is ${saved.name}:\n${saved.webUrl}` : `Attached: ${saved.name}`,
       );
-      openExternalUrl(`https://mail.google.com/mail/?view=cm&fs=1&su=${subject}&body=${body}`);
-      showToast(`Saved to Drive & opened Gmail`);
+      const gmailUrl = `https://mail.google.com/mail/?view=cm&fs=1&su=${subject}&body=${body}`;
+      const opened = window.open(gmailUrl, '_blank', 'noopener,noreferrer');
+      if (opened) {
+        showToast('Saved privately to Drive — Gmail will prompt to share');
+      } else {
+        // Safari/iOS blocks window.open after async upload; offer a 1-tap synchronous button
+        showToast('Saved privately to Drive', {
+          label: 'Open Gmail',
+          onClick: () => openExternalUrl(gmailUrl),
+        });
+      }
     } else if (saved.webUrl) {
-      showToast(`Saved ${saved.name} to Google Drive`, {
+      showToast(`Saved ${saved.name} privately to Drive`, {
         label: 'Open',
         onClick: () => openExternalUrl(saved.webUrl!),
       });
     } else {
-      showToast(`Saved ${saved.name} to Google Drive`);
+      showToast(`Saved ${saved.name} privately to Drive`);
     }
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Google Drive save failed';
-    if (!/cancel/i.test(msg)) showToast(msg);
+    if (msg === 'POPUP_BLOCKED') {
+      showToast('Google sign-in ready', {
+        label: 'Continue',
+        onClick: () => handleSaveToGoogleDrive(openInGmailAfter),
+      });
+    } else if (!/cancel|closed/i.test(msg)) {
+      showToast(msg);
+    }
   }
 }
 
@@ -753,10 +786,12 @@ async function handleSaveToDropbox(): Promise<void> {
   const doc = store.doc;
   if (!doc) return;
   try {
-    showToast('Saving to Dropbox…');
+    // Authenticate FIRST inside click gesture so Safari/iOS never blocks the OAuth popup
+    const token = await getDropboxToken();
+    showToast('Saving privately to Dropbox…');
     const { bytes, filename } = await buildExportPdf(false);
     const existingPath = doc.cloudSource?.provider === 'dropbox' ? doc.cloudSource.id : undefined;
-    const saved = await saveToDropbox({ filename, bytes, existingPath });
+    const saved = await saveToDropbox({ filename, bytes, existingPath, token });
     doc.cloudSource = { provider: 'dropbox', id: saved.path, name: saved.name };
     store.touchAndSave();
     showToast(`Saved ${saved.name} to Dropbox`);
@@ -770,10 +805,12 @@ async function handleSaveToOneDrive(): Promise<void> {
   const doc = store.doc;
   if (!doc) return;
   try {
-    showToast('Saving to OneDrive…');
+    // Authenticate FIRST inside click gesture so Safari/iOS never blocks the OAuth popup
+    const token = await getOneDriveToken();
+    showToast('Saving privately to OneDrive…');
     const { bytes, filename } = await buildExportPdf(false);
     const existingItemId = doc.cloudSource?.provider === 'onedrive' ? doc.cloudSource.id : undefined;
-    const saved = await saveToOneDrive({ filename, bytes, existingItemId });
+    const saved = await saveToOneDrive({ filename, bytes, existingItemId, token });
     doc.cloudSource = {
       provider: 'onedrive',
       id: saved.itemId,
@@ -1186,11 +1223,12 @@ const exportMenu = new ExportMenu(exportBtn, (): ExportMenuItem[] => {
   });
 
   if (isGoogleDriveConfigured()) {
+    preloadGoogleAuth();
     const isSameDrive = doc.cloudSource?.provider === 'google-drive';
     items.push({
       id: 'save-gdrive',
       label: isSameDrive ? 'Save Back to Google Drive' : 'Save to Google Drive',
-      sublabel: isSameDrive ? `Update ${doc.cloudSource!.name}` : 'Upload edited PDF to your Drive',
+      sublabel: isSameDrive ? `Update private file ${doc.cloudSource!.name}` : 'Upload privately to your Drive',
       icon: 'cloud',
       section: 'Cloud',
       run: () => handleSaveToGoogleDrive(false),
@@ -1198,7 +1236,7 @@ const exportMenu = new ExportMenu(exportBtn, (): ExportMenuItem[] => {
     items.push({
       id: 'save-gdrive-gmail',
       label: 'Save to Drive & Email in Gmail',
-      sublabel: 'Upload to Drive & compose Gmail with link',
+      sublabel: 'Private Drive file — Gmail prompts to share',
       icon: 'mail',
       section: 'Cloud',
       run: () => handleSaveToGoogleDrive(true),

@@ -50,23 +50,31 @@ export function handleOAuthPopupCallbackIfPresent(): boolean {
   }
 }
 
-export function openOAuthPopup(authUrl: string, expectedState: string): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const w = 520;
-    const h = 640;
-    const left = Math.max(0, Math.round(window.screenX + (window.outerWidth - w) / 2));
-    const top = Math.max(0, Math.round(window.screenY + (window.outerHeight - h) / 2));
-    const popup = window.open(
-      authUrl,
-      'folio_oauth',
-      `width=${w},height=${h},left=${left},top=${top},popup=yes`,
-    );
-    if (!popup) {
-      reject(new Error('Pop-up blocked — allow pop-ups for Folio to sign in'));
-      return;
-    }
+/**
+ * Opens the OAuth popup SYNCHRONOUSLY inside the click gesture (before any async crypto/PKCE await)
+ * so Safari/iOS and Chrome never block it as an unsolicited popup, then navigates it to the auth URL.
+ */
+export function openPkceOAuthPopup(
+  buildAuthUrl: (challenge: string, state: string) => string,
+): Promise<{ code: string; verifier: string }> {
+  const w = 520;
+  const h = 640;
+  const left = Math.max(0, Math.round(window.screenX + (window.outerWidth - w) / 2));
+  const top = Math.max(0, Math.round(window.screenY + (window.outerHeight - h) / 2));
+  const popup = window.open(
+    'about:blank',
+    'folio_oauth',
+    `width=${w},height=${h},left=${left},top=${top},popup=yes`,
+  );
+  if (!popup) {
+    return Promise.reject(new Error('Pop-up blocked — allow pop-ups for Folio to sign in'));
+  }
 
+  return new Promise((resolve, reject) => {
+    const state = randomState();
+    let verifier = '';
     let settled = false;
+
     const cleanup = () => {
       window.removeEventListener('message', onMessage);
       window.clearInterval(closedTimer);
@@ -81,13 +89,13 @@ export function openOAuthPopup(authUrl: string, expectedState: string): Promise<
         errorDescription?: string;
         state?: string;
       } | null;
-      if (!data || data.type !== 'folio-oauth-callback' || data.state !== expectedState) return;
+      if (!data || data.type !== 'folio-oauth-callback' || data.state !== state) return;
       settled = true;
       cleanup();
       if (data.error || !data.code) {
         reject(new Error(data.errorDescription || data.error || 'Sign-in cancelled'));
       } else {
-        resolve(data.code);
+        resolve({ code: data.code, verifier });
       }
     };
 
@@ -99,5 +107,23 @@ export function openOAuthPopup(authUrl: string, expectedState: string): Promise<
         reject(new Error('Sign-in cancelled'));
       }
     }, 350);
+
+    void generatePkcePair()
+      .then((pair) => {
+        if (settled) return;
+        verifier = pair.verifier;
+        popup.location.href = buildAuthUrl(pair.challenge, state);
+      })
+      .catch((err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        try {
+          popup.close();
+        } catch {
+          // ignore
+        }
+        reject(err);
+      });
   });
 }
