@@ -25,21 +25,28 @@ declare global {
         };
       };
       picker?: {
-        ViewId: { DOCS: string };
+        ViewId: { DOCS: string; RECENTLY_PICKED?: string };
         Action: { PICKED: string; CANCEL: string };
-        Document: { ID: string; NAME: string; URL: string };
-        Feature: { NAV_HIDDEN: string };
+        Document: { ID: string; NAME: string; URL: string; MIME_TYPE?: string };
+        DocsViewMode?: { LIST: string; GRID: string };
+        Feature: { NAV_HIDDEN: string; SUPPORT_DRIVES: string; SUPPORT_TEAM_DRIVES?: string };
         View: new (viewId: string) => { setMimeTypes: (m: string) => unknown };
         DocsView: new (viewId?: string) => {
-          setMimeTypes: (m: string) => unknown;
-          setIncludeFolders: (b: boolean) => unknown;
-          setSelectFolderEnabled: (b: boolean) => unknown;
+          setMimeTypes: (m: string) => any;
+          setIncludeFolders: (b: boolean) => any;
+          setSelectFolderEnabled: (b: boolean) => any;
+          setParent: (id: string) => any;
+          setOwnedByMe: (b: boolean) => any;
+          setMode: (mode: string) => any;
+          setLabel: (label: string) => any;
         };
         PickerBuilder: new () => {
-          setAppId: (id: string) => ReturnType<Window['google'] extends never ? never : any>;
+          setAppId: (id: string) => any;
           setOAuthToken: (token: string) => any;
           setDeveloperKey: (key: string) => any;
           setOrigin: (origin: string) => any;
+          setSize: (w: number, h: number) => any;
+          enableFeature: (feature: string) => any;
           addView: (view: unknown) => any;
           setTitle: (title: string) => any;
           setCallback: (cb: (data: Record<string, any>) => void) => any;
@@ -148,22 +155,48 @@ export async function pickFromGoogleDrive(): Promise<DrivePickedPdf | null> {
   if (!pickerApi) throw new Error('Google Picker unavailable');
 
   const picked = await new Promise<{ id: string; name: string; url?: string } | null>((resolve) => {
-    const view = new pickerApi.DocsView(pickerApi.ViewId.DOCS);
-    view.setMimeTypes('application/pdf');
-    view.setIncludeFolders(true);
+    const pdfAndFolders = 'application/pdf,application/vnd.google-apps.folder';
+    const listMode = pickerApi.DocsViewMode?.LIST;
+
+    // Tab 1: My Drive folder tree (must include folder MIME type + setParent('root') so folders open)
+    const driveTreeView = new pickerApi.DocsView(pickerApi.ViewId.DOCS)
+      .setParent('root')
+      .setIncludeFolders(true)
+      .setSelectFolderEnabled(false)
+      .setMimeTypes(pdfAndFolders);
+    if (listMode) driveTreeView.setMode(listMode);
+    if (typeof driveTreeView.setLabel === 'function') driveTreeView.setLabel('My Drive');
+
+    // Tab 2: Flat searchable list of all PDFs across folders
+    const allPdfsView = new pickerApi.DocsView(pickerApi.ViewId.DOCS)
+      .setIncludeFolders(false)
+      .setMimeTypes('application/pdf');
+    if (listMode) allPdfsView.setMode(listMode);
+    if (typeof allPdfsView.setLabel === 'function') allPdfsView.setLabel('All PDFs');
+
+    // Tab 3: Shared with me
+    const sharedView = new pickerApi.DocsView(pickerApi.ViewId.DOCS)
+      .setOwnedByMe(false)
+      .setIncludeFolders(true)
+      .setSelectFolderEnabled(false)
+      .setMimeTypes(pdfAndFolders);
+    if (listMode) sharedView.setMode(listMode);
+    if (typeof sharedView.setLabel === 'function') sharedView.setLabel('Shared');
 
     const appId = CLOUD_CONFIG.googleAppId || CLOUD_CONFIG.googleClientId.split('-')[0];
-    const picker = new pickerApi.PickerBuilder()
+    const builder = new pickerApi.PickerBuilder()
       .setAppId(appId)
       .setOAuthToken(token)
       .setDeveloperKey(CLOUD_CONFIG.googleApiKey)
       .setOrigin(window.location.origin)
       .setTitle('Select a PDF from Google Drive')
-      .addView(view)
+      .addView(driveTreeView)
+      .addView(allPdfsView)
+      .addView(sharedView)
       .setCallback((data: Record<string, any>) => {
         if (data.action === pickerApi.Action.PICKED) {
           const doc = data.docs?.[0];
-          if (doc?.id) {
+          if (doc?.id && doc.mimeType !== 'application/vnd.google-apps.folder') {
             resolve({ id: doc.id, name: doc.name || 'document.pdf', url: doc.url });
           } else {
             resolve(null);
@@ -171,9 +204,19 @@ export async function pickFromGoogleDrive(): Promise<DrivePickedPdf | null> {
         } else if (data.action === pickerApi.Action.CANCEL) {
           resolve(null);
         }
-      })
-      .build();
-    picker.setVisible(true);
+      });
+
+    if (pickerApi.Feature?.SUPPORT_DRIVES) {
+      builder.enableFeature(pickerApi.Feature.SUPPORT_DRIVES);
+    }
+    if (typeof builder.setSize === 'function') {
+      builder.setSize(
+        Math.max(320, Math.min(1051, window.innerWidth - 16)),
+        Math.max(420, Math.min(650, window.innerHeight - 24)),
+      );
+    }
+
+    builder.build().setVisible(true);
   });
 
   if (!picked) return null;
