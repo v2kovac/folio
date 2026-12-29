@@ -1,4 +1,4 @@
-const CACHE_NAME = 'folio-v89';
+const CACHE_NAME = 'folio-v90';
 const ASSET_CACHE = 'folio-assets-v1';
 const SHARE_CACHE = 'folio-share-target';
 const NAV_CACHE_KEY = './index.html';

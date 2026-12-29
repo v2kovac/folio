@@ -13,7 +13,9 @@ export const CLOUD_CONFIG = {
     '991044788785',
   dropboxAppKey:
     (import.meta.env.VITE_DROPBOX_APP_KEY as string | undefined) || 'n38uyk7mnb7oa46',
-  onedriveClientId: (import.meta.env.VITE_ONEDRIVE_CLIENT_ID as string | undefined) || '',
+  onedriveClientId:
+    (import.meta.env.VITE_ONEDRIVE_CLIENT_ID as string | undefined) ||
+    'c0092c3b-66d8-4dc2-a89e-e5135dbbff95',
 };
 
 export function getOAuthRedirectUri(): string {
