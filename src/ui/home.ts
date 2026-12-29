@@ -22,6 +22,19 @@ export class HomeView {
   private searchClearBtn: HTMLButtonElement;
   private filterQuery = '';
 
+  private handlers: {
+    onOpenPicker: () => void;
+    onOpenGoogleDrive?: () => void;
+    onOpenDropbox?: () => void;
+    onOpenOneDrive?: () => void;
+    onOpenUrl: () => void;
+    onOpenRecent: (id: string) => void;
+    onDeleteRecent: (id: string) => void;
+  };
+  private openMenuEl: HTMLDivElement;
+  private openMenuBtn: HTMLButtonElement;
+  private openMenuVisible = false;
+
   constructor(handlers: {
     onOpenPicker: () => void;
     onTrySample: () => void;
@@ -33,26 +46,6 @@ export class HomeView {
     onDeleteRecent: (id: string) => void;
     onOpenPalette: () => void;
   }) {
-    const cloudButtons: string[] = [];
-    if (handlers.onOpenGoogleDrive) {
-      cloudButtons.push(
-        `<button type="button" class="cloud-chip-btn" data-open-gdrive>${iconSvg('cloud', 14)}<span>Google Drive</span></button>`,
-      );
-    }
-    if (handlers.onOpenDropbox) {
-      cloudButtons.push(
-        `<button type="button" class="cloud-chip-btn" data-open-dropbox>${iconSvg('cloud', 14)}<span>Dropbox</span></button>`,
-      );
-    }
-    if (handlers.onOpenOneDrive) {
-      cloudButtons.push(
-        `<button type="button" class="cloud-chip-btn" data-open-onedrive>${iconSvg('cloud', 14)}<span>OneDrive</span></button>`,
-      );
-    }
-    cloudButtons.push(
-      `<button type="button" class="cloud-chip-btn" data-open-url>${iconSvg('link', 14)}<span>From URL</span></button>`,
-    );
-
     this.el = document.createElement('section');
     this.el.className = 'home-view';
     this.el.innerHTML = `
@@ -66,16 +59,20 @@ export class HomeView {
           <h1>Edit, fill & sign PDFs locally</h1>
           <p class="drop-hero-sub">Drop any PDF here, or pick a file. Everything stays on your device — zero uploads, auto-saved in your browser.</p>
           <div class="drop-hero-actions">
-            <button type="button" class="btn-primary" data-open>
-              ${iconSvg('folder-open', 15)}
-              <span>Open PDF</span>
-            </button>
+            <div class="split-btn-group">
+              <button type="button" class="btn-primary split-btn-main" data-open>
+                ${iconSvg('folder-open', 15)}
+                <span>Open PDF</span>
+              </button>
+              <button type="button" class="btn-primary split-btn-caret" data-open-menu aria-label="More open options" aria-haspopup="menu" aria-expanded="false">
+                ${iconSvg('chevron-down', 14)}
+              </button>
+            </div>
             <button type="button" class="btn-secondary" data-sample>
               ${iconSvg('sparkles', 15)}
               <span>Try Sample Form</span>
             </button>
           </div>
-          <div class="drop-hero-cloud-row">${cloudButtons.join('')}</div>
           <button type="button" class="palette-hint-btn" data-palette>
             <span>Press</span> <kbd class="kbd">⌘K</kbd> <span>for all commands</span>
           </button>
@@ -129,46 +126,151 @@ export class HomeView {
       this.searchInput.focus({ preventScroll: true });
     });
 
+    this.openMenuBtn = this.el.querySelector<HTMLButtonElement>('[data-open-menu]')!;
+    this.openMenuEl = document.createElement('div');
+    this.openMenuEl.className = 'export-menu open-source-menu';
+    this.openMenuEl.setAttribute('role', 'menu');
+    this.openMenuEl.hidden = true;
+    document.body.appendChild(this.openMenuEl);
+
+    const closeOpenMenu = () => {
+      if (!this.openMenuVisible) return;
+      this.openMenuVisible = false;
+      this.openMenuEl.hidden = true;
+      this.openMenuBtn.setAttribute('aria-expanded', 'false');
+    };
+
+    const toggleOpenMenu = () => {
+      if (this.openMenuVisible) {
+        closeOpenMenu();
+        return;
+      }
+      const rows: Array<{ id: string; label: string; sub: string; icon: string; run: () => void }> = [
+        {
+          id: 'device',
+          label: 'Open from Device…',
+          sub: 'Files, iCloud Drive, local folders',
+          icon: 'folder-open',
+          run: () => this.handlers.onOpenPicker(),
+        },
+        {
+          id: 'url',
+          label: 'Open from URL…',
+          sub: 'Direct web or Dropbox PDF link',
+          icon: 'link',
+          run: () => this.handlers.onOpenUrl(),
+        },
+      ];
+      if (this.handlers.onOpenGoogleDrive) {
+        rows.push({
+          id: 'gdrive',
+          label: 'Open from Google Drive…',
+          sub: 'Browse PDFs in your Google Drive',
+          icon: 'cloud',
+          run: () => this.handlers.onOpenGoogleDrive?.(),
+        });
+      }
+      if (this.handlers.onOpenDropbox) {
+        rows.push({
+          id: 'dropbox',
+          label: 'Open from Dropbox…',
+          sub: 'Browse PDFs in your Dropbox',
+          icon: 'cloud',
+          run: () => this.handlers.onOpenDropbox?.(),
+        });
+      }
+      if (this.handlers.onOpenOneDrive) {
+        rows.push({
+          id: 'onedrive',
+          label: 'Open from OneDrive…',
+          sub: 'Browse PDFs in Microsoft OneDrive',
+          icon: 'cloud',
+          run: () => this.handlers.onOpenOneDrive?.(),
+        });
+      }
+
+      this.openMenuEl.innerHTML = '';
+      for (const r of rows) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'export-menu-item';
+        btn.setAttribute('role', 'menuitem');
+        btn.dataset.openOption = r.id;
+        btn.innerHTML = `
+          <span class="export-menu-icon">${iconSvg(r.icon, 15)}</span>
+          <span class="export-menu-text">
+            <span class="export-menu-label">${r.label}</span>
+            <span class="export-menu-sub">${r.sub}</span>
+          </span>
+        `;
+        btn.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          closeOpenMenu();
+          r.run();
+        });
+        this.openMenuEl.appendChild(btn);
+      }
+
+      const groupRect = this.openMenuBtn.closest('.split-btn-group')!.getBoundingClientRect();
+      const menuW = Math.min(272, window.innerWidth - 20);
+      const left = Math.max(10, Math.min(window.innerWidth - menuW - 10, groupRect.left + (groupRect.width - menuW) / 2));
+      this.openMenuEl.style.width = `${menuW}px`;
+      this.openMenuEl.style.top = `${Math.round(groupRect.bottom + 8)}px`;
+      this.openMenuEl.style.left = `${Math.round(left)}px`;
+      this.openMenuEl.style.right = 'auto';
+      this.openMenuEl.hidden = false;
+      this.openMenuVisible = true;
+      this.openMenuBtn.setAttribute('aria-expanded', 'true');
+    };
+
+    window.addEventListener(
+      'pointerdown',
+      (e) => {
+        if (!this.openMenuVisible) return;
+        const target = e.target as Node | null;
+        if (target && (this.openMenuEl.contains(target) || this.openMenuBtn.contains(target))) return;
+        closeOpenMenu();
+      },
+      true,
+    );
+    window.addEventListener(
+      'keydown',
+      (e) => {
+        if (this.openMenuVisible && e.key === 'Escape') {
+          e.preventDefault();
+          closeOpenMenu();
+        }
+      },
+      true,
+    );
+
     this.el.querySelector('[data-open]')!.addEventListener('click', (e) => {
       e.stopPropagation();
+      closeOpenMenu();
       handlers.onOpenPicker();
+    });
+    this.openMenuBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      toggleOpenMenu();
     });
     this.el.querySelector('[data-sample]')!.addEventListener('click', (e) => {
       e.stopPropagation();
+      closeOpenMenu();
       handlers.onTrySample();
-    });
-    this.el.querySelector('[data-open-gdrive]')?.addEventListener('click', (e) => {
-      e.stopPropagation();
-      handlers.onOpenGoogleDrive?.();
-    });
-    this.el.querySelector('[data-open-dropbox]')?.addEventListener('click', (e) => {
-      e.stopPropagation();
-      handlers.onOpenDropbox?.();
-    });
-    this.el.querySelector('[data-open-onedrive]')?.addEventListener('click', (e) => {
-      e.stopPropagation();
-      handlers.onOpenOneDrive?.();
-    });
-    this.el.querySelector('[data-open-url]')?.addEventListener('click', (e) => {
-      e.stopPropagation();
-      handlers.onOpenUrl();
     });
     this.el.querySelector('[data-palette]')!.addEventListener('click', (e) => {
       e.stopPropagation();
+      closeOpenMenu();
       handlers.onOpenPalette();
     });
     this.el.querySelector('[data-drop-trigger]')!.addEventListener('click', (e) => {
       if ((e.target as HTMLElement).closest('button')) return;
+      closeOpenMenu();
       handlers.onOpenPicker();
     });
 
     this.handlers = handlers;
   }
-
-  private handlers: {
-    onOpenRecent: (id: string) => void;
-    onDeleteRecent: (id: string) => void;
-  };
 
   focusSearch(): boolean {
     if (store.recentDocs.length === 0) return false;
