@@ -115,10 +115,12 @@
         const saved = localStorage.getItem('folio-theme');
         const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
         const theme = saved === 'light' || saved === 'dark' ? saved : (prefersDark ? 'dark' : 'light');
+        const color = theme === 'dark' ? '#16161a' : '#ffffff';
         document.documentElement.dataset.theme = theme;
         document.documentElement.style.colorScheme = theme;
+        document.documentElement.style.backgroundColor = color;
         const meta = document.querySelector('meta[name="theme-color"]');
-        if (meta) meta.setAttribute('content', theme === 'dark' ? '#16161a' : '#ffffff');
+        if (meta) meta.setAttribute('content', color);
       })();
     </script>
   </head>

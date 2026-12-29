@@ -3,6 +3,8 @@
   --bg-canvas: #f3f4f6;
   --bg-surface: #ffffff;
   --bg-elevated: rgba(255, 255, 255, 0.9);
+  --bg-pill: rgba(255, 255, 255, 0.68);
+  --bg-pill-active: rgba(255, 255, 255, 0.84);
   --bg-subtle: #f4f4f5;
   --bg-hover: #e9eaee;
   --border: #e4e4e7;
@@ -24,6 +26,8 @@
   --bg-canvas: #0e0e11;
   --bg-surface: #16161a;
   --bg-elevated: rgba(26, 26, 31, 0.92);
+  --bg-pill: rgba(22, 22, 26, 0.62);
+  --bg-pill-active: rgba(22, 22, 26, 0.82);
   --bg-subtle: #202026;
   --bg-hover: #2a2a32;
   --border: #27272e;
@@ -57,6 +61,10 @@ body {
   padding: 0;
   overflow: hidden;
   overscroll-behavior: none;
+}
+
+html {
+  background: var(--bg-surface);
 }
 
 #app {
@@ -964,9 +972,9 @@ button:focus:not(:focus-visible) {
   display: inline-flex;
   align-items: center;
   border-radius: 999px;
-  background: var(--bg-elevated);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
+  background: var(--bg-pill);
+  backdrop-filter: blur(18px) saturate(160%);
+  -webkit-backdrop-filter: blur(18px) saturate(160%);
   border: 1px solid var(--border);
   box-shadow: var(--shadow-md);
   color: var(--text);
@@ -993,7 +1001,7 @@ button:focus:not(:focus-visible) {
 }
 
 .scroll-page-badge.is-editing {
-  background: var(--bg-surface);
+  background: var(--bg-pill-active);
   border-color: var(--accent);
   box-shadow: var(--shadow-md), 0 0 0 2px var(--accent-soft);
 }
@@ -2292,9 +2300,9 @@ body:has(.find-bar:not([hidden])) .scroll-page-badge:not(.is-editing) {
     gap: 1px;
     padding: 3px;
     border-radius: 999px;
-    background: var(--bg-elevated);
-    backdrop-filter: blur(14px);
-    -webkit-backdrop-filter: blur(14px);
+    background: var(--bg-pill);
+    backdrop-filter: blur(18px) saturate(160%);
+    -webkit-backdrop-filter: blur(18px) saturate(160%);
     border: 1px solid var(--border);
     box-shadow: var(--shadow-md);
     z-index: 26;

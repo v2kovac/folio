@@ -442,10 +442,17 @@ export function getTheme(): 'light' | 'dark' {
 }
 
 export function setTheme(theme: 'light' | 'dark'): void {
+  const color = theme === 'dark' ? '#16161a' : '#ffffff';
   document.documentElement.dataset.theme = theme;
   document.documentElement.style.colorScheme = theme;
-  const meta = document.querySelector('meta[name="theme-color"]');
-  if (meta) meta.setAttribute('content', theme === 'dark' ? '#16161a' : '#ffffff');
+  document.documentElement.style.backgroundColor = color;
+  // iOS Safari/WebKit ignores in-place setAttribute('content') on <meta name="theme-color">;
+  // removing and re-inserting the meta node forces iOS to re-sample the status bar color live.
+  document.querySelectorAll('meta[name="theme-color"]').forEach((el) => el.remove());
+  const meta = document.createElement('meta');
+  meta.name = 'theme-color';
+  meta.content = color;
+  document.head.appendChild(meta);
   try {
     localStorage.setItem(THEME_KEY, theme);
   } catch {

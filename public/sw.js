@@ -1,4 +1,4 @@
-const CACHE_NAME = 'folio-v78';
+const CACHE_NAME = 'folio-v79';
 const ASSET_CACHE = 'folio-assets-v1';
 const NAV_CACHE_KEY = './index.html';
 const NAV_TIMEOUT_MS = 1200;
