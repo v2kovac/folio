@@ -795,52 +795,6 @@ async function handleSaveToOneDrive(): Promise<void> {
   }
 }
 
-async function handleEmailViaGmail(): Promise<void> {
-  const doc = store.doc;
-  if (!doc) return;
-  if (isTouchUi() && canNativeSharePdf()) {
-    await handleSharePdf(false);
-    return;
-  }
-  try {
-    showToast('Preparing PDF for Gmail…');
-    const { blob, filename } = await buildExportPdf(false);
-    triggerBlobDownload(blob, filename);
-    const subject = encodeURIComponent(doc.name || 'PDF Document');
-    const driveNote =
-      doc.cloudSource?.provider === 'google-drive' && doc.cloudSource.webUrl
-        ? `\n\nGoogle Drive link: ${doc.cloudSource.webUrl}`
-        : '';
-    const body = encodeURIComponent(`Please see attached: ${filename}${driveNote}`);
-    openExternalUrl(`https://mail.google.com/mail/?view=cm&fs=1&su=${subject}&body=${body}`);
-    showToast(`Downloaded ${filename} — drop it into Gmail to attach`);
-  } catch (err) {
-    console.error(err);
-    showToast('Could not prepare email');
-  }
-}
-
-async function handleEmailViaMailApp(): Promise<void> {
-  const doc = store.doc;
-  if (!doc) return;
-  if (isTouchUi() && canNativeSharePdf()) {
-    await handleSharePdf(false);
-    return;
-  }
-  try {
-    showToast('Preparing PDF for Mail…');
-    const { blob, filename } = await buildExportPdf(false);
-    triggerBlobDownload(blob, filename);
-    const subject = encodeURIComponent(doc.name || 'PDF Document');
-    const body = encodeURIComponent(`Please see attached: ${filename}`);
-    window.location.href = `mailto:?subject=${subject}&body=${body}`;
-    showToast(`Downloaded ${filename} — attach it in your mail app`);
-  } catch (err) {
-    console.error(err);
-    showToast('Could not prepare email');
-  }
-}
-
 async function handleCopyPageImage(): Promise<void> {
   const doc = store.doc;
   if (!doc) return;
@@ -1086,11 +1040,10 @@ const commandActions = {
   exportPdf: handleExport,
   saveAsPdf: handleSaveAsPdf,
   saveToGoogleDrive: () => handleSaveToGoogleDrive(false),
+  saveToDriveAndEmail: () => handleSaveToGoogleDrive(true),
   saveToDropbox: handleSaveToDropbox,
   saveToOneDrive: handleSaveToOneDrive,
   sharePdf: () => handleSharePdf(false),
-  emailViaGmail: handleEmailViaGmail,
-  emailViaMailApp: handleEmailViaMailApp,
   copyPageImage: handleCopyPageImage,
   openSignatureModal: openSignatureStudio,
   openFind: () => {
@@ -1231,25 +1184,6 @@ const exportMenu = new ExportMenu(exportBtn, (): ExportMenuItem[] => {
     section: 'Save & Share',
     run: () => handleCopyPageImage(),
   });
-
-  if (!touch || !nativeShare) {
-    items.push({
-      id: 'email-gmail',
-      label: 'Email via Gmail',
-      sublabel: 'Download PDF & open Gmail compose',
-      icon: 'mail',
-      section: 'Email',
-      run: () => handleEmailViaGmail(),
-    });
-    items.push({
-      id: 'email-mail',
-      label: 'Email via Mail App',
-      sublabel: 'Download PDF & open default mail app',
-      icon: 'mail',
-      section: 'Email',
-      run: () => handleEmailViaMailApp(),
-    });
-  }
 
   if (isGoogleDriveConfigured()) {
     const isSameDrive = doc.cloudSource?.provider === 'google-drive';

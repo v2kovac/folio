@@ -18,11 +18,10 @@ export interface CommandActions {
   exportPdf: (flatten: boolean) => Promise<void>;
   saveAsPdf: () => Promise<void>;
   saveToGoogleDrive: () => Promise<void>;
+  saveToDriveAndEmail: () => Promise<void>;
   saveToDropbox: () => Promise<void>;
   saveToOneDrive: () => Promise<void>;
   sharePdf: () => Promise<void>;
-  emailViaGmail: () => Promise<void>;
-  emailViaMailApp: () => Promise<void>;
   copyPageImage: () => Promise<void>;
   openSignatureModal: () => void;
   openFind: () => void;
@@ -132,26 +131,6 @@ export function buildCommands(actions: CommandActions): CommandItem[] {
       run: () => actions.sharePdf(),
     },
     {
-      id: 'file.email-gmail',
-      title: 'Email PDF via Gmail…',
-      subtitle: 'Attach via iOS Share Sheet, or open Gmail compose on desktop',
-      category: 'File',
-      keywords: ['email', 'gmail', 'mail', 'send', 'share'],
-      icon: 'mail',
-      when: hasDoc,
-      run: () => actions.emailViaGmail(),
-    },
-    {
-      id: 'file.email-mail',
-      title: 'Email PDF via Mail App…',
-      subtitle: 'Send using your default mail app',
-      category: 'File',
-      keywords: ['email', 'mail', 'apple mail', 'outlook', 'send', 'share'],
-      icon: 'mail',
-      when: hasDoc,
-      run: () => actions.emailViaMailApp(),
-    },
-    {
       id: 'file.save-as',
       title: 'Save PDF As…',
       subtitle: 'Save directly to a local, iCloud, Drive, or Dropbox folder',
@@ -170,6 +149,16 @@ export function buildCommands(actions: CommandActions): CommandItem[] {
       icon: 'cloud',
       when: () => hasDoc() && actions.hasGoogleDrive(),
       run: () => actions.saveToGoogleDrive(),
+    },
+    {
+      id: 'file.save-gdrive-email',
+      title: 'Save to Google Drive & Share in Gmail',
+      subtitle: 'Upload to your Drive and open Gmail with the link',
+      category: 'File',
+      keywords: ['google', 'drive', 'gmail', 'email', 'send', 'share', 'link'],
+      icon: 'mail',
+      when: () => hasDoc() && actions.hasGoogleDrive(),
+      run: () => actions.saveToDriveAndEmail(),
     },
     {
       id: 'file.save-dropbox',

@@ -1,9 +1,16 @@
 // Public client-side OAuth / Picker identifiers (no client secrets).
-// Values can be baked in or overridden via Vite env vars at build time.
+// Locked by Google Cloud Console to https://folio.serbdev.com (+ local dev origins)
+// and non-sensitive drive.file scope so each visitor only accesses their own picked files.
 export const CLOUD_CONFIG = {
-  googleClientId: (import.meta.env.VITE_GOOGLE_CLIENT_ID as string | undefined) || '',
-  googleApiKey: (import.meta.env.VITE_GOOGLE_API_KEY as string | undefined) || '',
-  googleAppId: (import.meta.env.VITE_GOOGLE_APP_ID as string | undefined) || '',
+  googleClientId:
+    (import.meta.env.VITE_GOOGLE_CLIENT_ID as string | undefined) ||
+    '991044788785-o962mp7n7onmisklmio74om7f1utupv5.apps.googleusercontent.com',
+  googleApiKey:
+    (import.meta.env.VITE_GOOGLE_API_KEY as string | undefined) ||
+    'AIzaSyDK1CC6q5s_-1vlqDCVJa1Q1QuiJdyzZmE',
+  googleAppId:
+    (import.meta.env.VITE_GOOGLE_APP_ID as string | undefined) ||
+    '991044788785',
   dropboxAppKey: (import.meta.env.VITE_DROPBOX_APP_KEY as string | undefined) || '',
   onedriveClientId: (import.meta.env.VITE_ONEDRIVE_CLIENT_ID as string | undefined) || '',
 };
