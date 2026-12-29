@@ -3,11 +3,11 @@
   --bg-canvas: #f3f4f6;
   --bg-surface: #ffffff;
   --bg-elevated: rgba(255, 255, 255, 0.9);
-  --bg-pill: rgba(255, 255, 255, 0.36);
-  --bg-pill-active: rgba(255, 255, 255, 0.72);
-  --border-pill: rgba(0, 0, 0, 0.12);
-  --pill-text-shadow: 0 1px 2px rgba(255, 255, 255, 0.55);
-  --pill-shadow: 0 6px 20px rgba(0, 0, 0, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.55);
+  --bg-pill: rgba(255, 255, 255, 0.56);
+  --bg-pill-active: rgba(255, 255, 255, 0.86);
+  --border-pill: rgba(0, 0, 0, 0.1);
+  --pill-text: #18181b;
+  --pill-shadow: 0 2px 10px rgba(0, 0, 0, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.85);
   --bg-subtle: #f4f4f5;
   --bg-hover: #e9eaee;
   --border: #e4e4e7;
@@ -29,11 +29,11 @@
   --bg-canvas: #0e0e11;
   --bg-surface: #16161a;
   --bg-elevated: rgba(26, 26, 31, 0.92);
-  --bg-pill: rgba(20, 20, 24, 0.38);
-  --bg-pill-active: rgba(22, 22, 26, 0.72);
-  --border-pill: rgba(255, 255, 255, 0.18);
-  --pill-text-shadow: 0 1px 2px rgba(0, 0, 0, 0.45);
-  --pill-shadow: 0 8px 24px rgba(0, 0, 0, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.14);
+  --bg-pill: rgba(18, 18, 22, 0.66);
+  --bg-pill-active: rgba(20, 20, 24, 0.88);
+  --border-pill: rgba(255, 255, 255, 0.14);
+  --pill-text: #ffffff;
+  --pill-shadow: 0 2px 12px rgba(0, 0, 0, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.12);
   --bg-subtle: #202026;
   --bg-hover: #2a2a32;
   --border: #27272e;
@@ -980,12 +980,11 @@ button:focus:not(:focus-visible) {
   align-items: center;
   border-radius: 999px;
   background: var(--bg-pill);
-  backdrop-filter: blur(8px) saturate(140%);
-  -webkit-backdrop-filter: blur(8px) saturate(140%);
+  backdrop-filter: blur(12px) saturate(180%);
+  -webkit-backdrop-filter: blur(12px) saturate(180%);
   border: 1px solid var(--border-pill);
   box-shadow: var(--pill-shadow);
-  color: var(--text);
-  text-shadow: var(--pill-text-shadow);
+  color: var(--pill-text);
   font-size: 11.5px;
   font-weight: 500;
   letter-spacing: 0.01em;
@@ -2309,11 +2308,11 @@ body:has(.find-bar:not([hidden])) .scroll-page-badge:not(.is-editing) {
     padding: 3px;
     border-radius: 999px;
     background: var(--bg-pill);
-    backdrop-filter: blur(8px) saturate(140%);
-    -webkit-backdrop-filter: blur(8px) saturate(140%);
+    backdrop-filter: blur(12px) saturate(180%);
+    -webkit-backdrop-filter: blur(12px) saturate(180%);
     border: 1px solid var(--border-pill);
     box-shadow: var(--pill-shadow);
-    text-shadow: var(--pill-text-shadow);
+    color: var(--pill-text);
     z-index: 26;
   }
 
@@ -2340,6 +2339,7 @@ body:has(.find-bar:not([hidden])) .scroll-page-badge:not(.is-editing) {
     width: 28px;
     height: 28px;
     border-radius: 999px;
+    color: var(--pill-text);
   }
 
   .mobile-zoom-pill .zoom-label {
@@ -2349,6 +2349,7 @@ body:has(.find-bar:not([hidden])) .scroll-page-badge:not(.is-editing) {
     font-size: 11.5px;
     font-weight: 500;
     border-radius: 999px;
+    color: var(--pill-text);
   }
 
   /* Tight 8-tool bottom dock that fits cleanly on standard phones */
