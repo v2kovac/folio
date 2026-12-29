@@ -60,14 +60,35 @@ try {
     acceptDownloads: true,
   });
 
-  // Track window.open calls for About commands & count Web Worker spawns (must stay <= 1 across opens/closes)
+  // Track window.open calls for About commands & count Web Worker spawns:
+  // - PDFium WASM worker must stay <= 1 across all doc opens/closes/thumbnails
+  // - Ephemeral export workers must all terminate cleanly (0 live when idle)
   await context.addInitScript(() => {
     window.__openedUrls = [];
     window.__workerCount = 0;
+    window.__exportWorkersSpawned = 0;
+    window.__liveExportWorkers = 0;
     const OrigWorker = window.Worker;
     window.Worker = function (u, opts) {
-      window.__workerCount++;
-      return new OrigWorker(u, opts);
+      const urlStr = String(u);
+      const isExport = /exportWorker/i.test(urlStr);
+      const w = new OrigWorker(u, opts);
+      if (isExport) {
+        window.__exportWorkersSpawned++;
+        window.__liveExportWorkers++;
+        let terminated = false;
+        const origTerminate = w.terminate.bind(w);
+        w.terminate = () => {
+          if (!terminated) {
+            terminated = true;
+            window.__liveExportWorkers = Math.max(0, window.__liveExportWorkers - 1);
+          }
+          return origTerminate();
+        };
+      } else {
+        window.__workerCount++;
+      }
+      return w;
     };
     window.Worker.prototype = OrigWorker.prototype;
     window.open = (u) => {
@@ -1672,8 +1693,19 @@ try {
     wkBrowser = null;
   });
 
-  const workerCount = await page.evaluate(() => window.__workerCount);
-  assert.ok(workerCount <= 1, `Expected at most 1 PDF Web Worker across doc opens/closes/thumbnails, got ${workerCount}`);
+  const workerStats = await page.evaluate(() => ({
+    pdfium: window.__workerCount,
+    liveExport: window.__liveExportWorkers,
+  }));
+  assert.ok(
+    workerStats.pdfium <= 1,
+    `Expected at most 1 PDFium Web Worker across doc opens/closes/thumbnails, got ${workerStats.pdfium}`
+  );
+  assert.equal(
+    workerStats.liveExport,
+    0,
+    `Expected 0 leaked export workers after idle/close, got ${workerStats.liveExport}`
+  );
 
   assert.deepEqual(pageErrors, [], `Uncaught page errors: ${pageErrors.join('; ')}`);
   assert.deepEqual(consoleErrors, [], `Console errors: ${consoleErrors.join('; ')}`);

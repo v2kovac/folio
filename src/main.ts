@@ -9,6 +9,12 @@ import {
   snapshotCanvasThumbnail,
 } from './pdf/renderer';
 import { clearSearchIndexCache, searchDocumentIncremental, type SearchMatch } from './pdf/search';
+import {
+  getCachedExportBytes,
+  getOrBuildExportBytes,
+  invalidateExportCache,
+  scheduleBackgroundExport,
+} from './pdf/exportCache';
 import { buildCommands } from './commands';
 import { iconSvg } from './icons';
 import { CommandPalette } from './ui/palette';
@@ -401,6 +407,7 @@ async function openPdfBuffer(
       updatedAt: now,
       thumbnailDataUrl: '',
       sourceDocs: { [srcId]: buffer },
+      sourcePageCounts: { [srcId]: pdf.numPages },
       cloudSource: opts?.cloudSource,
       pages,
       formValues: {},
@@ -602,6 +609,13 @@ function isTouchUi(): boolean {
   );
 }
 
+function isIosStandalonePwa(): boolean {
+  const standalone =
+    window.matchMedia?.('(display-mode: standalone)').matches ||
+    (navigator as Navigator & { standalone?: boolean }).standalone === true;
+  return standalone && /iPhone|iPad|iPod/i.test(navigator.userAgent);
+}
+
 function hasFileSystemSave(): boolean {
   return typeof (window as unknown as { showSaveFilePicker?: unknown }).showSaveFilePicker === 'function';
 }
@@ -622,17 +636,22 @@ async function buildExportPdf(flatten: boolean): Promise<{ bytes: Uint8Array; bl
   if (!doc) throw new Error('No document open');
   const suffix = flatten ? '-flattened' : '';
   const filename = `${doc.name || 'document'}${suffix}.pdf`;
-  const { exportDocument } = await import('./pdf/exporter');
-  const bytes = await exportDocument(doc, { flatten });
+  const bytes = await getOrBuildExportBytes(doc, flatten);
   const blob = new Blob([bytes as BlobPart], { type: 'application/pdf' });
   return { bytes, blob, filename, doc };
 }
 
 async function handleExport(flatten: boolean): Promise<void> {
+  if (isIosStandalonePwa() && canNativeSharePdf()) {
+    await handleSharePdf(flatten);
+    return;
+  }
   const doc = store.doc;
   if (!doc) return;
   try {
-    showToast(flatten ? 'Exporting flattened PDF…' : 'Exporting PDF…');
+    if (!getCachedExportBytes(doc.id, flatten)) {
+      showToast(flatten ? 'Exporting flattened PDF…' : 'Exporting PDF…');
+    }
     const { blob, filename } = await buildExportPdf(flatten);
     triggerBlobDownload(blob, filename);
     showToast(`Downloaded ${filename}`);
@@ -649,9 +668,30 @@ async function handleSharePdf(flatten = false): Promise<void> {
     await handleExport(flatten);
     return;
   }
+  const suffix = flatten ? '-flattened' : '';
+  const filename = `${doc.name || 'document'}${suffix}.pdf`;
+
+  // Fast 0ms path: if background export cache is warm (or untouched), call navigator.share()
+  // SYNCHRONOUSLY inside the user tap so iOS opens the Share Sheet immediately in 1 step!
+  const cachedBytes = getCachedExportBytes(doc.id, flatten);
+  if (cachedBytes) {
+    const file = new File([cachedBytes as BlobPart], filename, { type: 'application/pdf' });
+    try {
+      await navigator.share({ files: [file], title: doc.name });
+      return;
+    } catch (shareErr) {
+      if (shareErr && typeof shareErr === 'object' && 'name' in shareErr && shareErr.name === 'AbortError') {
+        return;
+      }
+      console.error(shareErr);
+      showToast('Share failed');
+      return;
+    }
+  }
+
   try {
     showToast('Preparing PDF to share…');
-    const { bytes, filename } = await buildExportPdf(flatten);
+    const { bytes } = await buildExportPdf(flatten);
     const file = new File([bytes as BlobPart], filename, { type: 'application/pdf' });
     try {
       await navigator.share({ files: [file], title: doc.name });
@@ -659,8 +699,7 @@ async function handleSharePdf(flatten = false): Promise<void> {
       if (shareErr && typeof shareErr === 'object' && 'name' in shareErr && shareErr.name === 'AbortError') {
         return;
       }
-      // On iOS, long exports on huge PDFs can expire the user gesture before navigator.share runs.
-      // Offer an immediate zero-latency button with the already-built PDF file.
+      // Fallback only if a massive freshly-edited PDF outlasted iOS's tap gesture window
       showToast(`${filename} ready`, {
         label: 'Tap to Share',
         onClick: async () => {
@@ -843,8 +882,7 @@ async function handleCopyPageImage(): Promise<void> {
   }
   try {
     const pngPromise = (async () => {
-      const { exportDocument } = await import('./pdf/exporter');
-      const bytes = await exportDocument(doc, { flatten: true });
+      const bytes = await getOrBuildExportBytes(doc, true);
       const buf = new Uint8Array(bytes).buffer;
       const canvas = await renderBufferPageToCanvas(buf, store.currentPageIndex, 2, true);
       return await new Promise<Blob>((resolve, reject) =>
@@ -1145,15 +1183,18 @@ const exportBtn = appEl.querySelector<HTMLButtonElement>('[data-export]')!;
 const exportMenu = new ExportMenu(exportBtn, (): ExportMenuItem[] => {
   const doc = store.doc;
   if (!doc) return [];
+  // Warm the off-thread export immediately if not already cached
+  scheduleBackgroundExport(doc, 0);
   const items: ExportMenuItem[] = [];
   const nativeShare = canNativeSharePdf();
   const touch = isTouchUi();
+  const iosPwa = isIosStandalonePwa();
 
   if (nativeShare && touch) {
     items.push({
       id: 'share',
-      label: 'Share / Copy PDF…',
-      sublabel: 'Copy PDF, Files, Mail, Gmail, AirDrop, Drive',
+      label: iosPwa ? 'Share / Save PDF…' : 'Share / Copy PDF…',
+      sublabel: 'Copy PDF, Save to Files, Mail, Gmail, AirDrop',
       icon: 'share',
       section: 'Save & Share',
       primary: true,
@@ -1173,23 +1214,36 @@ const exportMenu = new ExportMenu(exportBtn, (): ExportMenuItem[] => {
     });
   }
 
-  items.push({
-    id: 'download',
-    label: 'Download PDF',
-    sublabel: 'Editable form fields & annotations',
-    icon: 'download',
-    section: 'Save & Share',
-    primary: !touch && !activeFileHandle,
-    run: () => handleExport(false),
-  });
-  items.push({
-    id: 'download-flat',
-    label: 'Download Flattened PDF',
-    sublabel: 'Locked form fields & annotations',
-    icon: 'download',
-    section: 'Save & Share',
-    run: () => handleExport(true),
-  });
+  if (iosPwa && nativeShare) {
+    // In iPhone Home-Screen PWAs, Apple strips Safari's Download Manager so <a download> opens
+    // a full-screen Quick Look dead-end. Route flattened export through the native Share Sheet instead.
+    items.push({
+      id: 'share-flat',
+      label: 'Share / Save Flattened PDF…',
+      sublabel: 'Locked form fields & annotations',
+      icon: 'share',
+      section: 'Save & Share',
+      run: () => handleSharePdf(true),
+    });
+  } else {
+    items.push({
+      id: 'download',
+      label: 'Download PDF',
+      sublabel: 'Editable form fields & annotations',
+      icon: 'download',
+      section: 'Save & Share',
+      primary: !touch && !activeFileHandle,
+      run: () => handleExport(false),
+    });
+    items.push({
+      id: 'download-flat',
+      label: 'Download Flattened PDF',
+      sublabel: 'Locked form fields & annotations',
+      icon: 'download',
+      section: 'Save & Share',
+      run: () => handleExport(true),
+    });
+  }
 
   if (hasFileSystemSave()) {
     items.push({
@@ -1574,8 +1628,19 @@ function syncUrlWithDoc(docId: string | null, replace = false): void {
   else history.pushState({ docId }, '', nextUrl);
 }
 
+let lastExportDocKey: string | null = null;
+function syncBackgroundExport(force = false): void {
+  const doc = store.doc;
+  const nextKey = doc ? `${doc.id}:${doc.updatedAt}` : null;
+  if (!force && nextKey === lastExportDocKey) return;
+  lastExportDocKey = nextKey;
+  invalidateExportCache();
+  if (doc) scheduleBackgroundExport(doc);
+}
+
 store.subscribe((kind) => {
   if (kind === 'doc') {
+    syncBackgroundExport(true);
     syncUrlWithDoc(store.doc?.id ?? null);
     findBar.close(true);
     clearSearchIndexCache();
@@ -1628,6 +1693,7 @@ store.subscribe((kind) => {
       });
     homeView.render();
   } else if (kind === 'pages') {
+    syncBackgroundExport();
     syncShell();
     sidebar.render(true);
     void viewer.rebuildPages({ preservePage: true }).then(() => {
@@ -1639,6 +1705,7 @@ store.subscribe((kind) => {
       }
     });
   } else if (kind === 'forms') {
+    syncBackgroundExport();
     viewer.syncFormValues();
     syncShell();
     if (findBar.isOpen && findBar.query.trim()) {
@@ -1649,6 +1716,7 @@ store.subscribe((kind) => {
       }, 250);
     }
   } else if (kind === 'overlays') {
+    syncBackgroundExport();
     viewer.renderAllOverlays();
     syncShell();
     if (findBar.isOpen && findBar.query.trim()) {

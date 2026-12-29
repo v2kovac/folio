@@ -12,17 +12,33 @@ import {
 } from 'pdf-lib';
 import type { DocRecord, OverlayItem } from '../types';
 import { resolveSourceBuffer } from '../storage';
+import { isUntouchedSingleSourceDoc, type ExportJobDoc } from './exportUtils';
+
+export { isUntouchedSingleSourceDoc, type ExportJobDoc };
 
 function hexToRgb(hex: string) {
   const clean = hex.replace('#', '');
-  const full = clean.length === 3
-    ? clean.split('').map((c) => c + c).join('')
-    : clean.padEnd(6, '0');
+  const full =
+    clean.length === 3
+      ? clean
+          .split('')
+          .map((c) => c + c)
+          .join('')
+      : clean.padEnd(6, '0');
   const num = parseInt(full, 16);
   const r = ((num >> 16) & 255) / 255;
   const g = ((num >> 8) & 255) / 255;
   const b = (num & 255) / 255;
   return rgb(r, g, b);
+}
+
+function dataUrlToBytes(dataUrl: string): Uint8Array {
+  const comma = dataUrl.indexOf(',');
+  const b64 = comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl;
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
 }
 
 interface PageBox {
@@ -86,7 +102,7 @@ function clampOversizedFieldFont(field: PDFTextField | PDFDropdown): void {
 async function applyFormValuesToPdf(
   pdfDoc: PDFDocument,
   formValues: Record<string, string | boolean>,
-  flatten: boolean
+  flatten: boolean,
 ): Promise<void> {
   const keys = Object.keys(formValues);
   if (keys.length === 0 && !flatten) return;
@@ -139,15 +155,29 @@ async function applyFormValuesToPdf(
   }
 }
 
-export async function exportDocument(doc: DocRecord, options: { flatten?: boolean } = {}): Promise<Uint8Array> {
+/**
+ * Pure worker-safe PDF serializer (zero DOM / storage dependencies).
+ */
+export async function exportDocumentFromBuffers(
+  doc: ExportJobDoc,
+  sourceBuffers: Record<string, ArrayBuffer>,
+  options: { flatten?: boolean } = {},
+): Promise<Uint8Array> {
   const flatten = Boolean(options.flatten);
+
+  // Zero-copy instant fast path: untouched single-source PDF needs zero pdf-lib parsing!
+  const untouchedId = isUntouchedSingleSourceDoc(doc, flatten);
+  if (untouchedId && sourceBuffers[untouchedId]) {
+    return new Uint8Array(sourceBuffers[untouchedId]);
+  }
+
   const singleSourceIds = new Set(doc.pages.map((p) => p.docId));
   const isSingleSource = singleSourceIds.size === 1;
 
   // Load each referenced source document and apply form values
   const loadedSources = new Map<string, PDFDocument>();
   for (const docId of singleSourceIds) {
-    const raw = await resolveSourceBuffer(doc, docId);
+    const raw = sourceBuffers[docId];
     if (!raw) continue;
     const loaded = await PDFDocument.load(raw.slice(0), { ignoreEncryption: true });
     await applyFormValuesToPdf(loaded, doc.formValues, flatten);
@@ -203,15 +233,15 @@ export async function exportDocument(doc: DocRecord, options: { flatten?: boolea
     }
   }
 
-  const fontRegular = await outDoc.embedFont(StandardFonts.Helvetica);
-  const fontBold = await outDoc.embedFont(StandardFonts.HelveticaBold);
+  const hasTextOverlays = doc.overlays.some((o) => o.type === 'text');
+  const fontRegular = hasTextOverlays ? await outDoc.embedFont(StandardFonts.Helvetica) : null;
+  const fontBold = hasTextOverlays ? await outDoc.embedFont(StandardFonts.HelveticaBold) : null;
   const imageCache = new Map<string, Awaited<ReturnType<PDFDocument['embedPng']>>>();
 
   async function embedDataUrl(dataUrl: string) {
     const cached = imageCache.get(dataUrl);
     if (cached) return cached;
-    const res = await fetch(dataUrl);
-    const bytes = new Uint8Array(await res.arrayBuffer());
+    const bytes = dataUrlToBytes(dataUrl);
     const img = dataUrl.startsWith('data:image/jpeg')
       ? await outDoc.embedJpg(bytes)
       : await outDoc.embedPng(bytes);
@@ -235,14 +265,24 @@ export async function exportDocument(doc: DocRecord, options: { flatten?: boolea
   return outDoc.save();
 }
 
+export async function exportDocument(doc: DocRecord, options: { flatten?: boolean } = {}): Promise<Uint8Array> {
+  const sourceIds = new Set(doc.pages.map((p) => p.docId));
+  const buffers: Record<string, ArrayBuffer> = {};
+  for (const id of sourceIds) {
+    const buf = await resolveSourceBuffer(doc, id);
+    if (buf) buffers[id] = buf;
+  }
+  return exportDocumentFromBuffers(doc, buffers, options);
+}
+
 async function stampOverlay(
   page: PDFPage,
   ov: OverlayItem,
   box: PageBox,
   rotDeg: ReturnType<typeof degrees>,
-  fontRegular: Awaited<ReturnType<PDFDocument['embedFont']>>,
-  fontBold: Awaited<ReturnType<PDFDocument['embedFont']>>,
-  embedDataUrl: (url: string) => Promise<Awaited<ReturnType<PDFDocument['embedPng']>>>
+  fontRegular: Awaited<ReturnType<PDFDocument['embedFont']>> | null,
+  fontBold: Awaited<ReturnType<PDFDocument['embedFont']>> | null,
+  embedDataUrl: (url: string) => Promise<Awaited<ReturnType<PDFDocument['embedPng']>>>,
 ): Promise<void> {
   const widthPt = ov.w * box.visW;
   const heightPt = ov.h * box.visH;
@@ -287,7 +327,7 @@ async function stampOverlay(
     return;
   }
 
-  if (ov.type === 'text') {
+  if (ov.type === 'text' && fontRegular && fontBold) {
     const font = ov.fontWeight === 'bold' ? fontBold : fontRegular;
     const size = Math.max(6, ov.fontSize * (box.visH / 792));
     const lineHeight = size * 1.28;

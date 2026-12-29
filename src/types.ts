@@ -146,6 +146,8 @@ export interface DocRecord {
   sourceDocs: Record<string, ArrayBuffer>;
   /** Source docIds whose binary PDFs live in OPFS (`folio-pdfs/<srcId>.pdf`) for zero-copy random-access opens */
   opfsSources?: string[];
+  /** Original page counts per source docId so untouched PDFs can export via 0ms zero-copy fast path */
+  sourcePageCounts?: Record<string, number>;
   /** Optional cloud storage origin so Folio can save edited PDFs right back */
   cloudSource?: CloudSource;
   pages: PageSpec[];
