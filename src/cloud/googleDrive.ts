@@ -183,17 +183,27 @@ export async function pickFromGoogleDrive(): Promise<DrivePickedPdf | null> {
     if (listMode) sharedView.setMode(listMode);
     if (typeof sharedView.setLabel === 'function') sharedView.setLabel('Shared');
 
+    const isTouch =
+      window.matchMedia?.('(pointer: coarse)').matches ||
+      /iPhone|iPad|iPod|Android/i.test(navigator.userAgent);
+
     const appId = CLOUD_CONFIG.googleAppId || CLOUD_CONFIG.googleClientId.split('-')[0];
     const builder = new pickerApi.PickerBuilder()
       .setAppId(appId)
       .setOAuthToken(token)
       .setDeveloperKey(CLOUD_CONFIG.googleApiKey)
       .setOrigin(window.location.origin)
-      .setTitle('Select a PDF from Google Drive')
-      .addView(driveTreeView)
-      .addView(allPdfsView)
-      .addView(sharedView)
-      .setCallback((data: Record<string, any>) => {
+      .setTitle('Select a PDF from Google Drive');
+
+    // Google Picker requires desktop double-click to open folders (broken on iOS touchscreens).
+    // On mobile/touch, open directly on the flat searchable "All PDFs" tab so every PDF is 1 tap.
+    if (isTouch) {
+      builder.addView(allPdfsView).addView(driveTreeView).addView(sharedView);
+    } else {
+      builder.addView(driveTreeView).addView(allPdfsView).addView(sharedView);
+    }
+
+    builder.setCallback((data: Record<string, any>) => {
         if (data.action === pickerApi.Action.PICKED) {
           const doc = data.docs?.[0];
           if (doc?.id && doc.mimeType !== 'application/vnd.google-apps.folder') {
