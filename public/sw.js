@@ -1,5 +1,6 @@
-const CACHE_NAME = 'folio-v88';
+const CACHE_NAME = 'folio-v89';
 const ASSET_CACHE = 'folio-assets-v1';
+const SHARE_CACHE = 'folio-share-target';
 const NAV_CACHE_KEY = './index.html';
 const NAV_TIMEOUT_MS = 1200;
 
@@ -21,16 +22,51 @@ self.addEventListener('install', (event) => {
 self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches.keys().then((keys) =>
-      Promise.all(keys.filter((k) => k !== CACHE_NAME && k !== ASSET_CACHE).map((k) => caches.delete(k)))
+      Promise.all(
+        keys
+          .filter((k) => k !== CACHE_NAME && k !== ASSET_CACHE && k !== SHARE_CACHE)
+          .map((k) => caches.delete(k)),
+      )
     ).then(() => self.clients.claim())
   );
 });
 
 self.addEventListener('fetch', (event) => {
   const req = event.request;
-  if (req.method !== 'GET' || req.cache === 'no-store') return;
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
+
+  // Android Web Share Target: receive shared PDF POST, stash in Cache Storage, redirect to ?shared=1
+  if (req.method === 'POST' && url.searchParams.get('share-target') === '1') {
+    event.respondWith(
+      (async () => {
+        try {
+          const formData = await req.formData();
+          const file = formData.get('pdf');
+          if (file && typeof file !== 'string') {
+            const cache = await caches.open(SHARE_CACHE);
+            const buf = await file.arrayBuffer();
+            await cache.put(
+              '/__shared-pdf',
+              new Response(buf, {
+                headers: {
+                  'Content-Type': 'application/pdf',
+                  'X-Folio-Filename': encodeURIComponent(file.name || 'shared.pdf'),
+                },
+              }),
+            );
+            return Response.redirect('./?shared=1', 303);
+          }
+        } catch {
+          // fall through to home
+        }
+        return Response.redirect('./', 303);
+      })(),
+    );
+    return;
+  }
+
+  if (req.method !== 'GET' || req.cache === 'no-store') return;
 
   // Network-first with short timeout fallback to cached index.html (normalized so /?doc=<id> hits cache too)
   if (req.mode === 'navigate' || req.destination === 'document') {

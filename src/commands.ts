@@ -84,9 +84,9 @@ export function buildCommands(actions: CommandActions): CommandItem[] {
     {
       id: 'file.open-url',
       title: 'Open PDF from URL…',
-      subtitle: 'Load a PDF from a direct web or Dropbox link',
+      subtitle: 'Load a PDF from a web, GitHub, arXiv, or Dropbox link',
       category: 'File',
-      keywords: ['url', 'link', 'web', 'http', 'import', 'cloud'],
+      keywords: ['url', 'link', 'web', 'http', 'github', 'arxiv', 'import', 'cloud'],
       icon: 'link',
       run: () => actions.openFromUrl(),
     },

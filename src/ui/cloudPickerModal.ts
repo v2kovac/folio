@@ -82,7 +82,8 @@ export class CloudPickerModal {
     this.listEl.hidden = true;
     this.urlForm.hidden = false;
     this.statusEl.hidden = false;
-    this.statusEl.textContent = 'Paste any direct PDF link (works with public web & Dropbox share links).';
+    this.statusEl.textContent =
+      'Paste any direct PDF link (works with web, GitHub, arXiv, and Dropbox links).';
     this.urlInput.value = '';
     this.el.hidden = false;
     requestAnimationFrame(() => this.urlInput.focus({ preventScroll: true }));

@@ -1774,11 +1774,35 @@ document.addEventListener('focusout', () => {
   });
 });
 
-// Boot (prewarm PDF worker + load requested ?doc=<id> immediately in parallel with init)
+// Boot (prewarm PDF worker + load requested ?doc=<id> or Android Web Share Target ?shared=1)
 void (async () => {
   prewarmPdfWorker();
-  const initialDocId = getDocIdFromUrl();
+  const params = new URLSearchParams(window.location.search);
+  const initialDocId = params.get('doc');
+  const isSharedTarget = params.get('shared') === '1';
   const initPromise = store.init();
+  if (isSharedTarget && 'caches' in window) {
+    try {
+      const cache = await caches.open('folio-share-target');
+      const res = await cache.match('/__shared-pdf');
+      if (res) {
+        const rawName = res.headers.get('X-Folio-Filename');
+        const filename = rawName ? decodeURIComponent(rawName) : 'shared.pdf';
+        const buf = await res.arrayBuffer();
+        await cache.delete('/__shared-pdf');
+        const cleanUrl = new URL(window.location.href);
+        cleanUrl.searchParams.delete('shared');
+        history.replaceState(null, '', cleanUrl);
+        await initPromise;
+        await openPdfBuffer(filename, buf);
+        syncShell();
+        homeView.render();
+        return;
+      }
+    } catch {
+      // fall through to normal boot
+    }
+  }
   if (initialDocId) {
     const ok = await store.openRecentById(initialDocId);
     if (!ok) syncUrlWithDoc(null, true);
