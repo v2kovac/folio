@@ -161,7 +161,7 @@ store.setBeforeCloseHook(() => viewer.saveViewStateNow());
 const sidebar = new PageSidebar(
   (index) => viewer.scrollToPage(index),
   () => mergeInput.click(),
-  () => viewer.openGoToPage()
+  () => commandActions.openGoToPage()
 );
 const sidebarBackdrop = document.createElement('div');
 sidebarBackdrop.className = 'sidebar-backdrop';
@@ -711,7 +711,10 @@ const commandActions = {
     docTitleInput.focus({ preventScroll: true });
     docTitleInput.select();
   },
-  openGoToPage: () => viewer.openGoToPage(),
+  openGoToPage: () => {
+    if (findBar.isOpen) findBar.close();
+    viewer.openGoToPage();
+  },
   jumpToPage: (index: number) => viewer.scrollToPage(index),
   likeDev: () => {
     showToast('Thanks for the ★! Opening GitHub…');
@@ -959,7 +962,7 @@ window.addEventListener('keydown', (e) => {
   else if (key === 'h') store.setTool('highlight');
   else if (key === 'w') store.setTool('whiteout');
   else if (key === 'p') store.setTool('ink');
-  else if (key === 'g') viewer.openGoToPage();
+  else if (key === 'g') commandActions.openGoToPage();
   else if (key === 'r') store.rotatePage(store.currentPageIndex, 90);
 });
 

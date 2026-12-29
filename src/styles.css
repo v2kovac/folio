@@ -668,7 +668,7 @@ button:focus:not(:focus-visible) {
   position: absolute;
   top: 12px;
   right: 18px;
-  z-index: 46;
+  z-index: 28;
   display: flex;
   align-items: center;
   gap: 6px;
@@ -676,7 +676,7 @@ button:focus:not(:focus-visible) {
   background: var(--bg-surface);
   border: 1px solid var(--border-strong);
   border-radius: 11px;
-  box-shadow: var(--shadow-lg);
+  box-shadow: var(--shadow-md);
   width: min(340px, calc(100% - 36px));
 }
 
@@ -872,9 +872,10 @@ button:focus:not(:focus-visible) {
   width: 22px;
   height: 22px;
   border-radius: 5px;
-  border: none;
-  background: rgba(24, 24, 27, 0.78);
-  color: #ffffff;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  color: var(--text);
+  box-shadow: var(--shadow-sm);
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -1005,6 +1006,12 @@ button:focus:not(:focus-visible) {
 .scroll-page-badge.is-visible {
   opacity: 1;
   pointer-events: auto;
+}
+
+/* Never collide with an open Find bar */
+body:has(.find-bar:not([hidden])) .scroll-page-badge:not(.is-editing) {
+  opacity: 0;
+  pointer-events: none;
 }
 
 .scroll-page-badge.is-editing {
