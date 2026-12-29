@@ -17,7 +17,31 @@ import { SignatureModal } from './ui/signatureModal';
 import { PageSidebar } from './ui/sidebar';
 import { DocumentViewer } from './ui/viewer';
 import { HomeView } from './ui/home';
-import type { DocRecord, PageSpec, ToolId } from './types';
+import { ExportMenu, type ExportMenuItem } from './ui/exportMenu';
+import { CloudPickerModal } from './ui/cloudPickerModal';
+import { handleOAuthPopupCallbackIfPresent } from './cloud/oauthPopup';
+import {
+  isGoogleDriveConfigured,
+  pickFromGoogleDrive,
+  saveToGoogleDrive,
+} from './cloud/googleDrive';
+import {
+  downloadDropboxPdf,
+  isDropboxConfigured,
+  listDropboxPdfs,
+  saveToDropbox,
+} from './cloud/dropbox';
+import {
+  downloadOneDrivePdf,
+  isOneDriveConfigured,
+  listOneDrivePdfs,
+  saveToOneDrive,
+} from './cloud/onedrive';
+import { fetchPdfFromUrl } from './cloud/urlImport';
+import type { CloudSource, DocRecord, PageSpec, ToolId } from './types';
+
+// If this window was opened as an OAuth popup redirect, relay the code back and exit cleanly
+handleOAuthPopupCallbackIfPresent();
 
 interface LaunchQueueLike {
   setConsumer(cb: (params: { files?: Array<{ getFile: () => Promise<File> }> }) => void): void;
@@ -81,9 +105,10 @@ appEl.innerHTML = `
 
       <button type="button" class="icon-btn" data-theme-toggle title="Toggle light / dark mode"></button>
 
-      <button type="button" class="btn-primary btn-sm doc-only" data-export hidden>
-        ${iconSvg('download', 14)}
+      <button type="button" class="btn-primary btn-sm doc-only" data-export aria-haspopup="menu" aria-expanded="false" hidden>
+        ${iconSvg('share', 14)}
         <span>Export</span>
+        <span class="export-caret">${iconSvg('chevron-down', 12)}</span>
       </button>
     </div>
   </header>
@@ -134,9 +159,30 @@ const updateToastEl = appEl.querySelector<HTMLElement>('.update-toast')!;
 const openInput = document.getElementById('file-open-input') as HTMLInputElement;
 const mergeInput = document.getElementById('file-merge-input') as HTMLInputElement;
 
+interface ToastAction {
+  label: string;
+  onClick: () => void | Promise<void>;
+}
+
 let toastTimer: number | null = null;
-function showToast(msg: string): void {
-  toastEl.textContent = msg;
+function showToast(msg: string, action?: ToastAction): void {
+  toastEl.innerHTML = '';
+  const span = document.createElement('span');
+  span.textContent = msg;
+  toastEl.appendChild(span);
+  if (action) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'toast-action-btn';
+    btn.textContent = action.label;
+    btn.addEventListener('click', () => {
+      toastEl.classList.remove('is-visible');
+      toastEl.hidden = true;
+      void action.onClick();
+    });
+    toastEl.appendChild(btn);
+  }
+  toastEl.classList.toggle('has-action', Boolean(action));
   toastEl.hidden = false;
   toastEl.classList.add('is-visible');
   if (toastTimer !== null) window.clearTimeout(toastTimer);
@@ -145,8 +191,21 @@ function showToast(msg: string): void {
     toastTimer = window.setTimeout(() => {
       toastEl.hidden = true;
     }, 180);
-  }, 2400);
+  }, action ? 8000 : 2400);
 }
+
+const cloudPickerModal = new CloudPickerModal();
+
+interface FileSystemWritableLike {
+  write: (data: Blob | Uint8Array) => Promise<void>;
+  close: () => Promise<void>;
+}
+interface FileSystemFileHandleLike {
+  name: string;
+  getFile: () => Promise<File>;
+  createWritable: () => Promise<FileSystemWritableLike>;
+}
+let activeFileHandle: FileSystemFileHandleLike | null = null;
 
 const signatureModal = new SignatureModal();
 const openSignatureStudio = () => {
@@ -266,8 +325,12 @@ const findBar = new FindBar({
 editorShellEl.append(sidebarBackdrop, sidebar.el, viewer.el, findBar.el);
 
 const homeView = new HomeView({
-  onOpenPicker: () => openInput.click(),
+  onOpenPicker: () => void openLocalFilePicker(),
   onTrySample: () => void openSamplePdf(),
+  onOpenGoogleDrive: isGoogleDriveConfigured() ? () => void handleOpenFromGoogleDrive() : undefined,
+  onOpenDropbox: isDropboxConfigured() ? () => void handleOpenFromDropbox() : undefined,
+  onOpenOneDrive: isOneDriveConfigured() ? () => void handleOpenFromOneDrive() : undefined,
+  onOpenUrl: () => void handleOpenFromUrl(),
   onOpenRecent: (id) => void openRecent(id),
   onDeleteRecent: (id) => void store.removeRecent(id),
   onOpenPalette: () => palette.open(),
@@ -311,8 +374,13 @@ function syncThemeIcon(): void {
 }
 syncThemeIcon();
 
-async function openPdfBuffer(name: string, buffer: ArrayBuffer): Promise<void> {
+async function openPdfBuffer(
+  name: string,
+  buffer: ArrayBuffer,
+  opts?: { cloudSource?: CloudSource; fileHandle?: FileSystemFileHandleLike | null },
+): Promise<void> {
   try {
+    activeFileHandle = opts?.fileHandle ?? null;
     const srcId = uid('src');
     const pdf = await loadPdfBuffer(srcId, buffer);
     const pages: PageSpec[] = Array.from({ length: pdf.numPages }, (_, i) => ({
@@ -329,6 +397,7 @@ async function openPdfBuffer(name: string, buffer: ArrayBuffer): Promise<void> {
       updatedAt: now,
       thumbnailDataUrl: '',
       sourceDocs: { [srcId]: buffer },
+      cloudSource: opts?.cloudSource,
       pages,
       formValues: {},
       overlays: [],
@@ -338,6 +407,121 @@ async function openPdfBuffer(name: string, buffer: ArrayBuffer): Promise<void> {
   } catch (err) {
     console.error(err);
     showToast('Could not open that PDF file');
+  }
+}
+
+async function openLocalFilePicker(): Promise<void> {
+  const win = window as unknown as {
+    showOpenFilePicker?: (opts: unknown) => Promise<FileSystemFileHandleLike[]>;
+  };
+  if (typeof win.showOpenFilePicker === 'function') {
+    try {
+      const [handle] = await win.showOpenFilePicker({
+        types: [{ description: 'PDF Documents', accept: { 'application/pdf': ['.pdf'] } }],
+        multiple: false,
+      });
+      if (!handle) return;
+      const file = await handle.getFile();
+      const slowToast = window.setTimeout(() => showToast(`Opening ${file.name}…`), 160);
+      try {
+        await openPdfBuffer(file.name, await file.arrayBuffer(), { fileHandle: handle });
+      } finally {
+        window.clearTimeout(slowToast);
+      }
+      return;
+    } catch (err) {
+      if (err && typeof err === 'object' && 'name' in err && err.name === 'AbortError') return;
+      // Fall back to standard <input type="file">
+    }
+  }
+  openInput.click();
+}
+
+async function handleOpenFromGoogleDrive(): Promise<void> {
+  try {
+    showToast('Connecting to Google Drive…');
+    const picked = await pickFromGoogleDrive();
+    if (!picked) return;
+    await openPdfBuffer(picked.name, picked.buffer, {
+      cloudSource: {
+        provider: 'google-drive',
+        id: picked.fileId,
+        name: picked.name,
+        webUrl: picked.webUrl,
+      },
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Google Drive import failed';
+    if (!/cancel/i.test(msg)) showToast(msg);
+  }
+}
+
+async function handleOpenFromDropbox(): Promise<void> {
+  try {
+    const entriesMap = new Map<string, { name: string; path: string }>();
+    const chosenPath = await cloudPickerModal.pickFromList('Open from Dropbox', async (query) => {
+      const entries = await listDropboxPdfs(query);
+      entriesMap.clear();
+      return entries.map((e) => {
+        entriesMap.set(e.path, { name: e.name, path: e.path });
+        return { id: e.path, name: e.name, subtitle: e.path };
+      });
+    });
+    if (!chosenPath) return;
+    const entry = entriesMap.get(chosenPath);
+    showToast(`Downloading ${entry?.name ?? 'PDF'} from Dropbox…`);
+    const buf = await downloadDropboxPdf(chosenPath);
+    await openPdfBuffer(entry?.name ?? 'document.pdf', buf, {
+      cloudSource: { provider: 'dropbox', id: chosenPath, name: entry?.name ?? 'document.pdf' },
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Dropbox import failed';
+    if (!/cancel/i.test(msg)) showToast(msg);
+  }
+}
+
+async function handleOpenFromOneDrive(): Promise<void> {
+  try {
+    const entriesMap = new Map<string, { name: string; webUrl?: string }>();
+    const chosenId = await cloudPickerModal.pickFromList('Open from OneDrive', async (query) => {
+      const entries = await listOneDrivePdfs(query);
+      entriesMap.clear();
+      return entries.map((e) => {
+        entriesMap.set(e.id, { name: e.name, webUrl: e.webUrl });
+        return {
+          id: e.id,
+          name: e.name,
+          subtitle: e.modified ? `Updated ${new Date(e.modified).toLocaleDateString()}` : undefined,
+        };
+      });
+    });
+    if (!chosenId) return;
+    const entry = entriesMap.get(chosenId);
+    showToast(`Downloading ${entry?.name ?? 'PDF'} from OneDrive…`);
+    const buf = await downloadOneDrivePdf(chosenId);
+    await openPdfBuffer(entry?.name ?? 'document.pdf', buf, {
+      cloudSource: {
+        provider: 'onedrive',
+        id: chosenId,
+        name: entry?.name ?? 'document.pdf',
+        webUrl: entry?.webUrl,
+      },
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'OneDrive import failed';
+    if (!/cancel/i.test(msg)) showToast(msg);
+  }
+}
+
+async function handleOpenFromUrl(): Promise<void> {
+  const rawUrl = await cloudPickerModal.promptUrl();
+  if (!rawUrl) return;
+  try {
+    showToast('Fetching PDF…');
+    const fetched = await fetchPdfFromUrl(rawUrl);
+    await openPdfBuffer(fetched.name, fetched.buffer);
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : 'Could not load PDF from that URL');
   }
 }
 
@@ -385,26 +569,49 @@ async function openRecent(id: string): Promise<void> {
   }
 }
 
-async function tryCopyPdfToClipboard(blobPromise: Promise<Blob>): Promise<boolean> {
-  if (typeof ClipboardItem === 'undefined' || !navigator.clipboard?.write) {
-    return false;
-  }
-  const supports = (type: string) =>
-    typeof ClipboardItem.supports === 'function' ? ClipboardItem.supports(type) : true;
-
-  const mime = supports('application/pdf')
-    ? 'application/pdf'
-    : supports('web application/pdf')
-      ? 'web application/pdf'
-      : 'application/pdf';
-
+function canNativeSharePdf(): boolean {
+  if (typeof navigator === 'undefined' || typeof navigator.share !== 'function') return false;
+  if (typeof navigator.canShare !== 'function') return true;
   try {
-    // Pass Promise<Blob> directly inside ClipboardItem to preserve Safari/iOS user-gesture activation
-    await navigator.clipboard.write([new ClipboardItem({ [mime]: blobPromise })]);
-    return true;
+    return navigator.canShare({
+      files: [new File([new Uint8Array([0x25, 0x50, 0x44, 0x46])], 'document.pdf', { type: 'application/pdf' })],
+    });
   } catch {
     return false;
   }
+}
+
+function isTouchUi(): boolean {
+  return (
+    window.matchMedia?.('(pointer: coarse)').matches ||
+    /iPhone|iPad|iPod|Android/i.test(navigator.userAgent)
+  );
+}
+
+function hasFileSystemSave(): boolean {
+  return typeof (window as unknown as { showSaveFilePicker?: unknown }).showSaveFilePicker === 'function';
+}
+
+function triggerBlobDownload(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+}
+
+async function buildExportPdf(flatten: boolean): Promise<{ bytes: Uint8Array; blob: Blob; filename: string; doc: DocRecord }> {
+  const doc = store.doc;
+  if (!doc) throw new Error('No document open');
+  const suffix = flatten ? '-flattened' : '';
+  const filename = `${doc.name || 'document'}${suffix}.pdf`;
+  const { exportDocument } = await import('./pdf/exporter');
+  const bytes = await exportDocument(doc, { flatten });
+  const blob = new Blob([bytes as BlobPart], { type: 'application/pdf' });
+  return { bytes, blob, filename, doc };
 }
 
 async function handleExport(flatten: boolean): Promise<void> {
@@ -412,52 +619,225 @@ async function handleExport(flatten: boolean): Promise<void> {
   if (!doc) return;
   try {
     showToast(flatten ? 'Exporting flattened PDF…' : 'Exporting PDF…');
-    const suffix = flatten ? '-flattened' : '';
-    const filename = `${doc.name || 'document'}${suffix}.pdf`;
-
-    const blobPromise = import('./pdf/exporter')
-      .then(({ exportDocument }) => exportDocument(doc, { flatten }))
-      .then((bytes) => new Blob([bytes as BlobPart], { type: 'application/pdf' }));
-
-    // Trigger clipboard write synchronously inside the click gesture alongside saving
-    const clipboardPromise = tryCopyPdfToClipboard(blobPromise);
-
-    const blob = await blobPromise;
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    window.setTimeout(() => URL.revokeObjectURL(url), 5000);
-
-    const copied = await clipboardPromise;
-    showToast(copied ? `Saved & copied ${filename}` : `Saved ${filename}`);
+    const { blob, filename } = await buildExportPdf(flatten);
+    triggerBlobDownload(blob, filename);
+    showToast(`Downloaded ${filename}`);
   } catch (err) {
     console.error(err);
     showToast('Export failed — see console for details');
   }
 }
 
-async function handleSharePdf(): Promise<void> {
+async function handleSharePdf(flatten = false): Promise<void> {
   const doc = store.doc;
-  if (!doc || !navigator.share) return;
+  if (!doc) return;
+  if (!canNativeSharePdf()) {
+    await handleExport(flatten);
+    return;
+  }
   try {
     showToast('Preparing PDF to share…');
-    const { exportDocument } = await import('./pdf/exporter');
-    const bytes = await exportDocument(doc, { flatten: false });
-    const filename = `${doc.name || 'document'}.pdf`;
+    const { bytes, filename } = await buildExportPdf(flatten);
     const file = new File([bytes as BlobPart], filename, { type: 'application/pdf' });
-    if (navigator.canShare && !navigator.canShare({ files: [file] })) {
-      showToast('This browser cannot share PDF files directly');
-      return;
+    try {
+      await navigator.share({ files: [file], title: doc.name });
+    } catch (shareErr) {
+      if (shareErr && typeof shareErr === 'object' && 'name' in shareErr && shareErr.name === 'AbortError') {
+        return;
+      }
+      // On iOS, long exports on huge PDFs can expire the user gesture before navigator.share runs.
+      // Offer an immediate zero-latency button with the already-built PDF file.
+      showToast(`${filename} ready`, {
+        label: 'Tap to Share',
+        onClick: async () => {
+          try {
+            await navigator.share({ files: [file], title: doc.name });
+          } catch (retryErr) {
+            if (!(retryErr && typeof retryErr === 'object' && 'name' in retryErr && retryErr.name === 'AbortError')) {
+              triggerBlobDownload(new Blob([bytes as BlobPart], { type: 'application/pdf' }), filename);
+              showToast(`Downloaded ${filename}`);
+            }
+          }
+        },
+      });
     }
-    await navigator.share({ files: [file], title: doc.name });
+  } catch (err) {
+    console.error(err);
+    showToast('Share failed');
+  }
+}
+
+async function handleSaveBackToFile(): Promise<void> {
+  const doc = store.doc;
+  if (!doc || !activeFileHandle) return;
+  try {
+    showToast(`Saving to ${activeFileHandle.name}…`);
+    const { bytes } = await buildExportPdf(false);
+    const writable = await activeFileHandle.createWritable();
+    await writable.write(bytes);
+    await writable.close();
+    showToast(`Saved ${activeFileHandle.name}`);
+  } catch (err) {
+    console.error(err);
+    showToast('Could not write back to file — use Download or Save As');
+  }
+}
+
+async function handleSaveAsPdf(): Promise<void> {
+  const doc = store.doc;
+  if (!doc) return;
+  const win = window as unknown as {
+    showSaveFilePicker?: (opts: unknown) => Promise<FileSystemFileHandleLike>;
+  };
+  if (typeof win.showSaveFilePicker !== 'function') {
+    await handleExport(false);
+    return;
+  }
+  try {
+    const suggestedName = `${doc.name || 'document'}.pdf`;
+    const handle = await win.showSaveFilePicker({
+      suggestedName,
+      types: [{ description: 'PDF Document', accept: { 'application/pdf': ['.pdf'] } }],
+    });
+    showToast(`Saving ${handle.name}…`);
+    const { bytes } = await buildExportPdf(false);
+    const writable = await handle.createWritable();
+    await writable.write(bytes);
+    await writable.close();
+    activeFileHandle = handle;
+    showToast(`Saved ${handle.name}`);
   } catch (err) {
     if (err && typeof err === 'object' && 'name' in err && err.name === 'AbortError') return;
     console.error(err);
-    showToast('Share failed');
+    showToast('Save As failed');
+  }
+}
+
+async function handleSaveToGoogleDrive(openInGmailAfter = false): Promise<void> {
+  const doc = store.doc;
+  if (!doc) return;
+  try {
+    showToast('Saving to Google Drive…');
+    const { bytes, filename } = await buildExportPdf(false);
+    const existingFileId = doc.cloudSource?.provider === 'google-drive' ? doc.cloudSource.id : undefined;
+    const saved = await saveToGoogleDrive({ filename, bytes, existingFileId });
+    doc.cloudSource = {
+      provider: 'google-drive',
+      id: saved.fileId,
+      name: saved.name,
+      webUrl: saved.webUrl,
+    };
+    store.touchAndSave();
+    if (openInGmailAfter) {
+      const subject = encodeURIComponent(doc.name || 'PDF Document');
+      const body = encodeURIComponent(
+        saved.webUrl ? `Here is ${saved.name}:\n${saved.webUrl}` : `Attached: ${saved.name}`,
+      );
+      openExternalUrl(`https://mail.google.com/mail/?view=cm&fs=1&su=${subject}&body=${body}`);
+      showToast(`Saved to Drive & opened Gmail`);
+    } else if (saved.webUrl) {
+      showToast(`Saved ${saved.name} to Google Drive`, {
+        label: 'Open',
+        onClick: () => openExternalUrl(saved.webUrl!),
+      });
+    } else {
+      showToast(`Saved ${saved.name} to Google Drive`);
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Google Drive save failed';
+    if (!/cancel/i.test(msg)) showToast(msg);
+  }
+}
+
+async function handleSaveToDropbox(): Promise<void> {
+  const doc = store.doc;
+  if (!doc) return;
+  try {
+    showToast('Saving to Dropbox…');
+    const { bytes, filename } = await buildExportPdf(false);
+    const existingPath = doc.cloudSource?.provider === 'dropbox' ? doc.cloudSource.id : undefined;
+    const saved = await saveToDropbox({ filename, bytes, existingPath });
+    doc.cloudSource = { provider: 'dropbox', id: saved.path, name: saved.name };
+    store.touchAndSave();
+    showToast(`Saved ${saved.name} to Dropbox`);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Dropbox save failed';
+    if (!/cancel/i.test(msg)) showToast(msg);
+  }
+}
+
+async function handleSaveToOneDrive(): Promise<void> {
+  const doc = store.doc;
+  if (!doc) return;
+  try {
+    showToast('Saving to OneDrive…');
+    const { bytes, filename } = await buildExportPdf(false);
+    const existingItemId = doc.cloudSource?.provider === 'onedrive' ? doc.cloudSource.id : undefined;
+    const saved = await saveToOneDrive({ filename, bytes, existingItemId });
+    doc.cloudSource = {
+      provider: 'onedrive',
+      id: saved.itemId,
+      name: saved.name,
+      webUrl: saved.webUrl,
+    };
+    store.touchAndSave();
+    if (saved.webUrl) {
+      showToast(`Saved ${saved.name} to OneDrive`, {
+        label: 'Open',
+        onClick: () => openExternalUrl(saved.webUrl!),
+      });
+    } else {
+      showToast(`Saved ${saved.name} to OneDrive`);
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'OneDrive save failed';
+    if (!/cancel/i.test(msg)) showToast(msg);
+  }
+}
+
+async function handleEmailViaGmail(): Promise<void> {
+  const doc = store.doc;
+  if (!doc) return;
+  if (isTouchUi() && canNativeSharePdf()) {
+    await handleSharePdf(false);
+    return;
+  }
+  try {
+    showToast('Preparing PDF for Gmail…');
+    const { blob, filename } = await buildExportPdf(false);
+    triggerBlobDownload(blob, filename);
+    const subject = encodeURIComponent(doc.name || 'PDF Document');
+    const driveNote =
+      doc.cloudSource?.provider === 'google-drive' && doc.cloudSource.webUrl
+        ? `\n\nGoogle Drive link: ${doc.cloudSource.webUrl}`
+        : '';
+    const body = encodeURIComponent(`Please see attached: ${filename}${driveNote}`);
+    openExternalUrl(`https://mail.google.com/mail/?view=cm&fs=1&su=${subject}&body=${body}`);
+    showToast(`Downloaded ${filename} — drop it into Gmail to attach`);
+  } catch (err) {
+    console.error(err);
+    showToast('Could not prepare email');
+  }
+}
+
+async function handleEmailViaMailApp(): Promise<void> {
+  const doc = store.doc;
+  if (!doc) return;
+  if (isTouchUi() && canNativeSharePdf()) {
+    await handleSharePdf(false);
+    return;
+  }
+  try {
+    showToast('Preparing PDF for Mail…');
+    const { blob, filename } = await buildExportPdf(false);
+    triggerBlobDownload(blob, filename);
+    const subject = encodeURIComponent(doc.name || 'PDF Document');
+    const body = encodeURIComponent(`Please see attached: ${filename}`);
+    window.location.href = `mailto:?subject=${subject}&body=${body}`;
+    showToast(`Downloaded ${filename} — attach it in your mail app`);
+  } catch (err) {
+    console.error(err);
+    showToast('Could not prepare email');
   }
 }
 
@@ -690,13 +1070,27 @@ function openExternalUrl(url: string): void {
 }
 
 const commandActions = {
-  openFilePicker: () => openInput.click(),
+  openFilePicker: () => void openLocalFilePicker(),
+  openFromGoogleDrive: handleOpenFromGoogleDrive,
+  openFromDropbox: handleOpenFromDropbox,
+  openFromOneDrive: handleOpenFromOneDrive,
+  openFromUrl: handleOpenFromUrl,
+  hasGoogleDrive: isGoogleDriveConfigured,
+  hasDropbox: isDropboxConfigured,
+  hasOneDrive: isOneDriveConfigured,
+  hasFileSystemSave,
   openRecent: (id: string) => void openRecent(id),
   mergeFilePicker: () => mergeInput.click(),
   pasteFromClipboard: handlePasteFromClipboard,
   openSamplePdf,
   exportPdf: handleExport,
-  sharePdf: handleSharePdf,
+  saveAsPdf: handleSaveAsPdf,
+  saveToGoogleDrive: () => handleSaveToGoogleDrive(false),
+  saveToDropbox: handleSaveToDropbox,
+  saveToOneDrive: handleSaveToOneDrive,
+  sharePdf: () => handleSharePdf(false),
+  emailViaGmail: handleEmailViaGmail,
+  emailViaMailApp: handleEmailViaMailApp,
   copyPageImage: handleCopyPageImage,
   openSignatureModal: openSignatureStudio,
   openFind: () => {
@@ -757,8 +1151,158 @@ appEl.querySelector('[data-m-zoom-in]')!.addEventListener('click', () => store.s
 mobileZoomLabelEl.addEventListener('click', () => commandActions.fitWidth());
 undoBtn.addEventListener('click', () => store.undo());
 redoBtn.addEventListener('click', () => store.redo());
+const exportBtn = appEl.querySelector<HTMLButtonElement>('[data-export]')!;
+const exportMenu = new ExportMenu(exportBtn, (): ExportMenuItem[] => {
+  const doc = store.doc;
+  if (!doc) return [];
+  const items: ExportMenuItem[] = [];
+  const nativeShare = canNativeSharePdf();
+  const touch = isTouchUi();
+
+  if (nativeShare && touch) {
+    items.push({
+      id: 'share',
+      label: 'Share / Copy PDF…',
+      sublabel: 'Copy PDF, Files, Mail, Gmail, AirDrop, Drive',
+      icon: 'share',
+      section: 'Save & Share',
+      primary: true,
+      run: () => handleSharePdf(false),
+    });
+  }
+
+  if (activeFileHandle) {
+    items.push({
+      id: 'save-back-file',
+      label: `Save to ${activeFileHandle.name}`,
+      sublabel: 'Overwrite original file on disk / synced folder',
+      icon: 'save',
+      section: 'Save & Share',
+      primary: !touch,
+      run: () => handleSaveBackToFile(),
+    });
+  }
+
+  items.push({
+    id: 'download',
+    label: 'Download PDF',
+    sublabel: 'Editable form fields & annotations',
+    icon: 'download',
+    section: 'Save & Share',
+    primary: !touch && !activeFileHandle,
+    run: () => handleExport(false),
+  });
+  items.push({
+    id: 'download-flat',
+    label: 'Download Flattened PDF',
+    sublabel: 'Locked form fields & annotations',
+    icon: 'download',
+    section: 'Save & Share',
+    run: () => handleExport(true),
+  });
+
+  if (hasFileSystemSave()) {
+    items.push({
+      id: 'save-as',
+      label: 'Save As…',
+      sublabel: 'Pick local, iCloud, Drive, or Dropbox folder',
+      icon: 'save',
+      section: 'Save & Share',
+      run: () => handleSaveAsPdf(),
+    });
+  }
+
+  if (nativeShare && !touch) {
+    items.push({
+      id: 'share-desktop',
+      label: 'Share PDF…',
+      sublabel: 'AirDrop, Mail, Messages',
+      icon: 'share',
+      section: 'Save & Share',
+      run: () => handleSharePdf(false),
+    });
+  }
+
+  items.push({
+    id: 'copy-image',
+    label: 'Copy Page as Image',
+    sublabel: 'Copies current page PNG to clipboard',
+    icon: 'copy',
+    section: 'Save & Share',
+    run: () => handleCopyPageImage(),
+  });
+
+  if (!touch || !nativeShare) {
+    items.push({
+      id: 'email-gmail',
+      label: 'Email via Gmail',
+      sublabel: 'Download PDF & open Gmail compose',
+      icon: 'mail',
+      section: 'Email',
+      run: () => handleEmailViaGmail(),
+    });
+    items.push({
+      id: 'email-mail',
+      label: 'Email via Mail App',
+      sublabel: 'Download PDF & open default mail app',
+      icon: 'mail',
+      section: 'Email',
+      run: () => handleEmailViaMailApp(),
+    });
+  }
+
+  if (isGoogleDriveConfigured()) {
+    const isSameDrive = doc.cloudSource?.provider === 'google-drive';
+    items.push({
+      id: 'save-gdrive',
+      label: isSameDrive ? 'Save Back to Google Drive' : 'Save to Google Drive',
+      sublabel: isSameDrive ? `Update ${doc.cloudSource!.name}` : 'Upload edited PDF to your Drive',
+      icon: 'cloud',
+      section: 'Cloud',
+      run: () => handleSaveToGoogleDrive(false),
+    });
+    items.push({
+      id: 'save-gdrive-gmail',
+      label: 'Save to Drive & Email in Gmail',
+      sublabel: 'Upload to Drive & compose Gmail with link',
+      icon: 'mail',
+      section: 'Cloud',
+      run: () => handleSaveToGoogleDrive(true),
+    });
+  }
+
+  if (isDropboxConfigured()) {
+    const isSame = doc.cloudSource?.provider === 'dropbox';
+    items.push({
+      id: 'save-dropbox',
+      label: isSame ? 'Save Back to Dropbox' : 'Save to Dropbox',
+      sublabel: isSame ? `Update ${doc.cloudSource!.name}` : 'Upload edited PDF to Dropbox',
+      icon: 'cloud',
+      section: 'Cloud',
+      run: () => handleSaveToDropbox(),
+    });
+  }
+
+  if (isOneDriveConfigured()) {
+    const isSame = doc.cloudSource?.provider === 'onedrive';
+    items.push({
+      id: 'save-onedrive',
+      label: isSame ? 'Save Back to OneDrive' : 'Save to OneDrive',
+      sublabel: isSame ? `Update ${doc.cloudSource!.name}` : 'Upload edited PDF to OneDrive',
+      icon: 'cloud',
+      section: 'Cloud',
+      run: () => handleSaveToOneDrive(),
+    });
+  }
+
+  return items;
+});
+
 themeBtn.addEventListener('click', () => commandActions.toggleTheme());
-appEl.querySelector('[data-export]')!.addEventListener('click', () => void handleExport(false));
+exportBtn.addEventListener('click', (e) => {
+  e.stopPropagation();
+  exportMenu.toggle();
+});
 
 docTitleInput.addEventListener('change', () => {
   store.renameDocument(docTitleInput.value);

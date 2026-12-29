@@ -130,6 +130,13 @@ export interface SavedViewState {
   updatedAt: number;
 }
 
+export interface CloudSource {
+  provider: 'google-drive' | 'dropbox' | 'onedrive';
+  id: string;
+  name: string;
+  webUrl?: string;
+}
+
 export interface DocRecord {
   id: string;
   name: string;
@@ -139,6 +146,8 @@ export interface DocRecord {
   sourceDocs: Record<string, ArrayBuffer>;
   /** Source docIds whose binary PDFs live in OPFS (`folio-pdfs/<srcId>.pdf`) for zero-copy random-access opens */
   opfsSources?: string[];
+  /** Optional cloud storage origin so Folio can save edited PDFs right back */
+  cloudSource?: CloudSource;
   pages: PageSpec[];
   formValues: Record<string, FormFieldValue>;
   overlays: OverlayItem[];

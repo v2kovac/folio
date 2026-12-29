@@ -314,6 +314,13 @@ class AppStore {
     this.emit('ui');
   }
 
+  touchAndSave(): void {
+    if (!this.doc) return;
+    this.doc.updatedAt = Date.now();
+    this.scheduleSave();
+    this.emit('ui');
+  }
+
   private pushUndoSnapshot(mutatesPages = false): void {
     if (!this.doc) return;
     this.undoStack.push(cloneEdits(this.doc, mutatesPages));

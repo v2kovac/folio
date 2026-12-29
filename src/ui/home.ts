@@ -25,10 +25,34 @@ export class HomeView {
   constructor(handlers: {
     onOpenPicker: () => void;
     onTrySample: () => void;
+    onOpenGoogleDrive?: () => void;
+    onOpenDropbox?: () => void;
+    onOpenOneDrive?: () => void;
+    onOpenUrl: () => void;
     onOpenRecent: (id: string) => void;
     onDeleteRecent: (id: string) => void;
     onOpenPalette: () => void;
   }) {
+    const cloudButtons: string[] = [];
+    if (handlers.onOpenGoogleDrive) {
+      cloudButtons.push(
+        `<button type="button" class="cloud-chip-btn" data-open-gdrive>${iconSvg('cloud', 14)}<span>Google Drive</span></button>`,
+      );
+    }
+    if (handlers.onOpenDropbox) {
+      cloudButtons.push(
+        `<button type="button" class="cloud-chip-btn" data-open-dropbox>${iconSvg('cloud', 14)}<span>Dropbox</span></button>`,
+      );
+    }
+    if (handlers.onOpenOneDrive) {
+      cloudButtons.push(
+        `<button type="button" class="cloud-chip-btn" data-open-onedrive>${iconSvg('cloud', 14)}<span>OneDrive</span></button>`,
+      );
+    }
+    cloudButtons.push(
+      `<button type="button" class="cloud-chip-btn" data-open-url>${iconSvg('link', 14)}<span>From URL</span></button>`,
+    );
+
     this.el = document.createElement('section');
     this.el.className = 'home-view';
     this.el.innerHTML = `
@@ -51,6 +75,7 @@ export class HomeView {
               <span>Try Sample Form</span>
             </button>
           </div>
+          <div class="drop-hero-cloud-row">${cloudButtons.join('')}</div>
           <button type="button" class="palette-hint-btn" data-palette>
             <span>Press</span> <kbd class="kbd">⌘K</kbd> <span>for all commands</span>
           </button>
@@ -111,6 +136,22 @@ export class HomeView {
     this.el.querySelector('[data-sample]')!.addEventListener('click', (e) => {
       e.stopPropagation();
       handlers.onTrySample();
+    });
+    this.el.querySelector('[data-open-gdrive]')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      handlers.onOpenGoogleDrive?.();
+    });
+    this.el.querySelector('[data-open-dropbox]')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      handlers.onOpenDropbox?.();
+    });
+    this.el.querySelector('[data-open-onedrive]')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      handlers.onOpenOneDrive?.();
+    });
+    this.el.querySelector('[data-open-url]')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      handlers.onOpenUrl();
     });
     this.el.querySelector('[data-palette]')!.addEventListener('click', (e) => {
       e.stopPropagation();

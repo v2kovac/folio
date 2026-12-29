@@ -3,12 +3,26 @@ import { store } from './state';
 
 export interface CommandActions {
   openFilePicker: () => void;
+  openFromGoogleDrive: () => Promise<void>;
+  openFromDropbox: () => Promise<void>;
+  openFromOneDrive: () => Promise<void>;
+  openFromUrl: () => Promise<void>;
+  hasGoogleDrive: () => boolean;
+  hasDropbox: () => boolean;
+  hasOneDrive: () => boolean;
+  hasFileSystemSave: () => boolean;
   openRecent: (id: string) => void;
   mergeFilePicker: () => void;
   pasteFromClipboard: () => Promise<void>;
   openSamplePdf: () => Promise<void>;
   exportPdf: (flatten: boolean) => Promise<void>;
+  saveAsPdf: () => Promise<void>;
+  saveToGoogleDrive: () => Promise<void>;
+  saveToDropbox: () => Promise<void>;
+  saveToOneDrive: () => Promise<void>;
   sharePdf: () => Promise<void>;
+  emailViaGmail: () => Promise<void>;
+  emailViaMailApp: () => Promise<void>;
   copyPageImage: () => Promise<void>;
   openSignatureModal: () => void;
   openFind: () => void;
@@ -31,12 +45,51 @@ export function buildCommands(actions: CommandActions): CommandItem[] {
     {
       id: 'file.open',
       title: 'Open PDF…',
-      subtitle: 'Load a PDF from your device',
+      subtitle: 'Load a PDF from your device or synced cloud folders',
       category: 'File',
-      keywords: ['load', 'browse', 'import', 'document'],
+      keywords: ['load', 'browse', 'import', 'document', 'icloud'],
       shortcut: '⌘O',
       icon: 'folder-open',
       run: () => actions.openFilePicker(),
+    },
+    {
+      id: 'file.open-gdrive',
+      title: 'Open from Google Drive…',
+      subtitle: 'Pick a PDF directly from Google Drive',
+      category: 'File',
+      keywords: ['google', 'drive', 'cloud', 'import', 'open', 'gdrive'],
+      icon: 'cloud',
+      when: () => actions.hasGoogleDrive(),
+      run: () => actions.openFromGoogleDrive(),
+    },
+    {
+      id: 'file.open-dropbox',
+      title: 'Open from Dropbox…',
+      subtitle: 'Pick a PDF directly from Dropbox',
+      category: 'File',
+      keywords: ['dropbox', 'cloud', 'import', 'open'],
+      icon: 'cloud',
+      when: () => actions.hasDropbox(),
+      run: () => actions.openFromDropbox(),
+    },
+    {
+      id: 'file.open-onedrive',
+      title: 'Open from OneDrive…',
+      subtitle: 'Pick a PDF directly from Microsoft OneDrive',
+      category: 'File',
+      keywords: ['onedrive', 'microsoft', 'cloud', 'import', 'open'],
+      icon: 'cloud',
+      when: () => actions.hasOneDrive(),
+      run: () => actions.openFromOneDrive(),
+    },
+    {
+      id: 'file.open-url',
+      title: 'Open PDF from URL…',
+      subtitle: 'Load a PDF from a direct web or Dropbox link',
+      category: 'File',
+      keywords: ['url', 'link', 'web', 'http', 'import', 'cloud'],
+      icon: 'link',
+      run: () => actions.openFromUrl(),
     },
     {
       id: 'file.sample',
@@ -71,12 +124,72 @@ export function buildCommands(actions: CommandActions): CommandItem[] {
     {
       id: 'file.share',
       title: 'Share / Copy PDF File…',
-      subtitle: 'Open system share sheet (AirDrop, Messages, Copy PDF)',
+      subtitle: 'Open system share sheet (Copy PDF, Mail, Gmail, AirDrop, Files)',
       category: 'File',
-      keywords: ['share', 'airdrop', 'copy', 'clipboard', 'send'],
-      icon: 'upload',
+      keywords: ['share', 'airdrop', 'copy', 'clipboard', 'send', 'email', 'mail', 'gmail'],
+      icon: 'share',
       when: () => hasDoc() && typeof navigator !== 'undefined' && typeof navigator.share === 'function',
       run: () => actions.sharePdf(),
+    },
+    {
+      id: 'file.email-gmail',
+      title: 'Email PDF via Gmail…',
+      subtitle: 'Attach via iOS Share Sheet, or open Gmail compose on desktop',
+      category: 'File',
+      keywords: ['email', 'gmail', 'mail', 'send', 'share'],
+      icon: 'mail',
+      when: hasDoc,
+      run: () => actions.emailViaGmail(),
+    },
+    {
+      id: 'file.email-mail',
+      title: 'Email PDF via Mail App…',
+      subtitle: 'Send using your default mail app',
+      category: 'File',
+      keywords: ['email', 'mail', 'apple mail', 'outlook', 'send', 'share'],
+      icon: 'mail',
+      when: hasDoc,
+      run: () => actions.emailViaMailApp(),
+    },
+    {
+      id: 'file.save-as',
+      title: 'Save PDF As…',
+      subtitle: 'Save directly to a local, iCloud, Drive, or Dropbox folder',
+      category: 'File',
+      keywords: ['save', 'save as', 'folder', 'icloud', 'disk'],
+      icon: 'save',
+      when: () => hasDoc() && actions.hasFileSystemSave(),
+      run: () => actions.saveAsPdf(),
+    },
+    {
+      id: 'file.save-gdrive',
+      title: 'Save to Google Drive',
+      subtitle: 'Upload edited PDF back to Google Drive',
+      category: 'File',
+      keywords: ['google', 'drive', 'cloud', 'export', 'save', 'upload', 'gdrive'],
+      icon: 'cloud',
+      when: () => hasDoc() && actions.hasGoogleDrive(),
+      run: () => actions.saveToGoogleDrive(),
+    },
+    {
+      id: 'file.save-dropbox',
+      title: 'Save to Dropbox',
+      subtitle: 'Upload edited PDF to Dropbox',
+      category: 'File',
+      keywords: ['dropbox', 'cloud', 'export', 'save', 'upload'],
+      icon: 'cloud',
+      when: () => hasDoc() && actions.hasDropbox(),
+      run: () => actions.saveToDropbox(),
+    },
+    {
+      id: 'file.save-onedrive',
+      title: 'Save to OneDrive',
+      subtitle: 'Upload edited PDF to Microsoft OneDrive',
+      category: 'File',
+      keywords: ['onedrive', 'microsoft', 'cloud', 'export', 'save', 'upload'],
+      icon: 'cloud',
+      when: () => hasDoc() && actions.hasOneDrive(),
+      run: () => actions.saveToOneDrive(),
     },
     {
       id: 'file.copy-image',
