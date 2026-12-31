@@ -674,6 +674,28 @@ try {
     const p2Bytes = fs.readFileSync(await dl2.path());
     const parsed2 = await PDFDocument.load(p2Bytes);
     assert.equal(parsed2.getPageCount(), 2);
+
+    // Export menu -> Print… builds PDF blob iframe and cleans up cleanly on afterprint
+    await page.click('[data-export]');
+    await page.waitForSelector('.export-menu:not([hidden]) [data-export-item="print"]');
+    await page.click('[data-export-item="print"]');
+    await page.waitForSelector('iframe.folio-print-frame', { state: 'attached', timeout: 5000 });
+    const printCheck = await page.evaluate(async () => {
+      const f = document.querySelector('iframe.folio-print-frame');
+      const src = f?.getAttribute('src') ?? '';
+      let isPdf = false;
+      if (src.startsWith('blob:')) {
+        const buf = await (await fetch(src)).arrayBuffer();
+        const head = new Uint8Array(buf.slice(0, 5));
+        isPdf = String.fromCharCode(...head) === '%PDF-';
+      }
+      return { src, isPdf };
+    });
+    assert.ok(printCheck.src.startsWith('blob:') && printCheck.isPdf, `Print frame must hold valid PDF blob: ${JSON.stringify(printCheck)}`);
+    // Trigger afterprint once onload has attached listener and confirm cleanup removes the iframe
+    await page.waitForTimeout(150);
+    await page.evaluate(() => window.dispatchEvent(new Event('afterprint')));
+    await page.waitForFunction(() => !document.querySelector('iframe.folio-print-frame'), { timeout: 3000 });
   });
 
   await step('About commands (Star & Report Issue) open expected GitHub URLs', async () => {

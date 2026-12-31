@@ -26,6 +26,7 @@ import {
   canNativeSharePdf,
   createIoActions,
   hasFileSystemSave,
+  isIosDevice,
   isIosStandalonePwa,
   isTouchUi,
   type ToastAction,
@@ -375,6 +376,7 @@ const commandActions = {
   pasteFromClipboard: io.handlePasteFromClipboard,
   openSamplePdf: io.openSamplePdf,
   exportPdf: io.handleExport,
+  printPdf: io.handlePrintPdf,
   saveAsPdf: io.handleSaveAsPdf,
   saveToGoogleDrive: () => io.handleSaveToGoogleDrive(false),
   saveToDriveAndEmail: () => io.handleSaveToGoogleDrive(true),
@@ -518,6 +520,15 @@ const exportMenu = new ExportMenu(exportBtn, (): ExportMenuItem[] => {
       run: () => io.handleSaveAsPdf(),
     });
   }
+
+  items.push({
+    id: 'print',
+    label: 'Print…',
+    sublabel: isIosDevice() ? 'AirPrint via Share sheet' : 'Print PDF with all edits (⌘P)',
+    icon: 'printer',
+    section: 'Save & Share',
+    run: () => io.handlePrintPdf(),
+  });
 
   if (nativeShare && !touch) {
     items.push({
@@ -721,6 +732,12 @@ window.addEventListener('keydown', (e) => {
   if (meta && e.key.toLowerCase() === 's') {
     e.preventDefault();
     void io.handleExport(e.shiftKey);
+    return;
+  }
+
+  if (meta && e.key.toLowerCase() === 'p') {
+    e.preventDefault();
+    void io.handlePrintPdf();
     return;
   }
 

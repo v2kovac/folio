@@ -16,6 +16,7 @@ export interface CommandActions {
   pasteFromClipboard: () => Promise<void>;
   openSamplePdf: () => Promise<void>;
   exportPdf: (flatten: boolean) => Promise<void>;
+  printPdf: () => Promise<void>;
   saveAsPdf: () => Promise<void>;
   saveToGoogleDrive: () => Promise<void>;
   saveToDriveAndEmail: () => Promise<void>;
@@ -119,6 +120,17 @@ export function buildCommands(actions: CommandActions): CommandItem[] {
       icon: 'download',
       when: hasDoc,
       run: () => actions.exportPdf(true),
+    },
+    {
+      id: 'file.print',
+      title: 'Print PDF…',
+      subtitle: 'Print the document with all edits and form fields',
+      category: 'File',
+      keywords: ['print', 'printer', 'airprint', 'paper', 'hardcopy', 'export'],
+      shortcut: '⌘P',
+      icon: 'printer',
+      when: hasDoc,
+      run: () => actions.printPdf(),
     },
     {
       id: 'file.share',

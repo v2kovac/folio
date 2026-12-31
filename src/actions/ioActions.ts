@@ -65,11 +65,18 @@ export function isTouchUi(): boolean {
   );
 }
 
+export function isIosDevice(): boolean {
+  return (
+    /iPhone|iPad|iPod/i.test(navigator.userAgent) ||
+    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)
+  );
+}
+
 export function isIosStandalonePwa(): boolean {
   const standalone =
     window.matchMedia?.('(display-mode: standalone)').matches ||
     (navigator as Navigator & { standalone?: boolean }).standalone === true;
-  return standalone && /iPhone|iPad|iPod/i.test(navigator.userAgent);
+  return standalone && isIosDevice();
 }
 
 export function hasFileSystemSave(): boolean {
@@ -90,6 +97,7 @@ function triggerBlobDownload(blob: Blob, filename: string): void {
 export function createIoActions(deps: IoActionDeps) {
   const { showToast, openExternalUrl, openInput, cloudPickerModal, syncShell } = deps;
   let activeFileHandle: FileSystemFileHandleLike | null = null;
+  let activePrintCleanup: (() => void) | null = null;
 
   async function openPdfBuffer(
     name: string,
@@ -332,6 +340,73 @@ export function createIoActions(deps: IoActionDeps) {
     } catch (err) {
       console.error(err);
       showToast('Export failed — see console for details');
+    }
+  }
+
+  async function handlePrintPdf(): Promise<void> {
+    const doc = store.doc;
+    if (!doc) return;
+    // Flatten when form fields were filled so every browser's print engine renders filled values reliably;
+    // untouched PDFs skip pdf-lib completely via the <1ms zero-copy fast path.
+    const flatten = Object.keys(doc.formValues).length > 0;
+
+    // iOS Safari & iOS Home-Screen PWAs cannot print a multi-page PDF via hidden iframe;
+    // the native Share Sheet provides built-in AirPrint right inside the sheet.
+    if (isIosDevice() && canNativeSharePdf()) {
+      await handleSharePdf(flatten);
+      return;
+    }
+
+    try {
+      if (!getCachedExportBytes(doc.id, flatten)) {
+        showToast('Preparing PDF to print…');
+      }
+      const { blob } = await buildExportPdf(flatten);
+      activePrintCleanup?.();
+
+      const url = URL.createObjectURL(blob);
+      const iframe = document.createElement('iframe');
+      iframe.className = 'folio-print-frame';
+      iframe.setAttribute('aria-hidden', 'true');
+      iframe.style.cssText =
+        'position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0;border:0;pointer-events:none;';
+
+      let cleaned = false;
+      const fallbackTimer = window.setTimeout(() => cleanup(), 5 * 60 * 1000);
+      const cleanup = (revokeUrl = true) => {
+        if (cleaned) return;
+        cleaned = true;
+        window.clearTimeout(fallbackTimer);
+        iframe.remove();
+        if (revokeUrl) URL.revokeObjectURL(url);
+        if (activePrintCleanup === cleanup) activePrintCleanup = null;
+      };
+      activePrintCleanup = cleanup;
+
+      iframe.onload = () => {
+        window.setTimeout(() => {
+          if (cleaned) return;
+          try {
+            const win = iframe.contentWindow;
+            if (!win) throw new Error('Print frame unavailable');
+            win.addEventListener('afterprint', () => cleanup(), { once: true });
+            window.addEventListener('afterprint', () => cleanup(), { once: true });
+            win.focus();
+            win.print();
+          } catch {
+            cleanup(false);
+            const opened = window.open(url, '_blank', 'noopener,noreferrer');
+            window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+            if (!opened) showToast('Could not open print dialog — use Download PDF');
+          }
+        }, 80);
+      };
+
+      iframe.src = url;
+      document.body.appendChild(iframe);
+    } catch (err) {
+      console.error(err);
+      showToast('Print failed — try Download PDF');
     }
   }
 
@@ -781,6 +856,7 @@ export function createIoActions(deps: IoActionDeps) {
     openSamplePdf,
     openRecent,
     handleExport,
+    handlePrintPdf,
     handleSharePdf,
     handleSaveBackToFile,
     handleSaveAsPdf,
