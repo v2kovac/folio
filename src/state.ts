@@ -242,7 +242,11 @@ class AppStore {
 
   async openDocumentRecord(doc: DocRecord, saveImmediately = true): Promise<void> {
     if (this.doc) this.beforeCloseHook?.();
-    await this.flushSave();
+    try {
+      await this.flushSave();
+    } catch (err) {
+      console.error('Flush before open failed:', err);
+    }
     this.doc = doc;
     this.undoStack = Array.isArray(doc.undoStack) ? doc.undoStack.slice(-MAX_UNDO) : [];
     this.redoStack = Array.isArray(doc.redoStack) ? doc.redoStack.slice(-MAX_UNDO) : [];

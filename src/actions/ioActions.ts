@@ -306,10 +306,16 @@ export function createIoActions(deps: IoActionDeps) {
   }
 
   async function openRecent(id: string): Promise<void> {
-    const ok = await store.openRecentById(id);
-    if (!ok) {
-      syncShell();
-      showToast('Document not found');
+    try {
+      const ok = await store.openRecentById(id);
+      if (!ok) {
+        syncShell();
+        showToast('Document not found');
+      }
+    } catch (err) {
+      console.error(err);
+      const msg = err instanceof Error ? err.message : 'Could not open saved document';
+      showToast(msg);
     }
   }
 
