@@ -766,6 +766,23 @@ try {
     if (opfsCheck.supported) {
       assert.ok(opfsCheck.opfsCount >= 1, `Expected OPFS source offload for Signed Contract, got ${JSON.stringify(opfsCheck)}`);
       assert.equal(opfsCheck.inlineCount, 0, `Expected 0 inline sourceDocs blobs in IndexedDB when OPFS is active, got ${opfsCheck.inlineCount}`);
+
+      // Regression guard: opening the EXACT SAME OPFS PDF simultaneously in 2 tabs must work without OPFS lock failure
+      await page.locator('.recent-card', { hasText: 'Signed Contract' }).first().click();
+      await page.waitForSelector('.pdf-page canvas', { timeout: 8000 });
+      const docUrl = page.url();
+      const tab2 = await context.newPage();
+      const tab2Errors = [];
+      tab2.on('pageerror', (e) => tab2Errors.push(e.message));
+      tab2.on('console', (m) => { if (m.type() === 'error') tab2Errors.push(m.text()); });
+      await tab2.goto(docUrl, { waitUntil: 'networkidle' });
+      await tab2.waitForSelector('.pdf-page canvas', { timeout: 8000 });
+      const tab2Pages = await tab2.locator('.pdf-page').count();
+      assert.ok(tab2Pages >= 2, `Second tab opening same OPFS PDF simultaneously must render all pages, got ${tab2Pages}`);
+      assert.equal(tab2Errors.length, 0, `Second tab opening same OPFS PDF must have 0 errors, got ${JSON.stringify(tab2Errors)}`);
+      await tab2.close();
+      await page.click('[data-home]');
+      await page.waitForSelector('.recent-card');
     }
 
     // Home page document search: filter, empty state, clear, and palette search

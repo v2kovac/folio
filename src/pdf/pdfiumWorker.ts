@@ -12,7 +12,7 @@ interface SyncAccessHandleLike {
 }
 
 interface FileHandleWithSync extends FileSystemFileHandle {
-  createSyncAccessHandle?: () => Promise<SyncAccessHandleLike>;
+  createSyncAccessHandle?: (options?: { mode?: 'readwrite' | 'read-only' | 'readwrite-unsafe' }) => Promise<SyncAccessHandleLike>;
 }
 
 interface LoadedDoc {
@@ -335,35 +335,53 @@ async function handleLoadDoc(
       if (dir) {
         const fh = (await dir.getFileHandle(`${opfsKey}.pdf`)) as FileHandleWithSync;
         if (typeof fh.createSyncAccessHandle === 'function') {
-          syncHandle = await fh.createSyncAccessHandle();
-          const fileLen = syncHandle.getSize();
-          if (fileLen > 0) {
-            const readCached = createCachedOpfsReader(syncHandle, fileLen);
-            getBlockPtr = m.pdfium.addFunction((_param: number, pos: number, pBuf: number, size: number) => {
-              try {
-                const dst = heapU8(m).subarray(pBuf, pBuf + size);
-                return readCached(dst, pos, size) ? 1 : 0;
-              } catch {
-                return 0;
-              }
-            }, 'iiiii');
-            faPtr = malloc(m, 12);
-            const dv = new DataView(heapU8(m).buffer);
-            dv.setUint32(faPtr, fileLen, true);
-            dv.setUint32(faPtr + 4, getBlockPtr, true);
-            dv.setUint32(faPtr + 8, 0, true);
-            docPtr = m.FPDF_LoadCustomDocument(faPtr, '');
-          }
-          if (!docPtr) {
-            syncHandle.close();
-            syncHandle = null;
-            if (faPtr) {
-              free(m, faPtr);
-              faPtr = 0;
+          try {
+            // Prefer shared 'read-only' lock (Chrome 121+) so multiple tabs can open the same OPFS PDF concurrently
+            try {
+              syncHandle = await fh.createSyncAccessHandle({ mode: 'read-only' });
+            } catch {
+              syncHandle = await fh.createSyncAccessHandle();
             }
-            if (getBlockPtr) {
-              m.pdfium.removeFunction(getBlockPtr);
-              getBlockPtr = 0;
+            const fileLen = syncHandle.getSize();
+            if (fileLen > 0) {
+              const readCached = createCachedOpfsReader(syncHandle, fileLen);
+              getBlockPtr = m.pdfium.addFunction((_param: number, pos: number, pBuf: number, size: number) => {
+                try {
+                  const dst = heapU8(m).subarray(pBuf, pBuf + size);
+                  return readCached(dst, pos, size) ? 1 : 0;
+                } catch {
+                  return 0;
+                }
+              }, 'iiiii');
+              faPtr = malloc(m, 12);
+              const dv = new DataView(heapU8(m).buffer);
+              dv.setUint32(faPtr, fileLen, true);
+              dv.setUint32(faPtr + 4, getBlockPtr, true);
+              dv.setUint32(faPtr + 8, 0, true);
+              docPtr = m.FPDF_LoadCustomDocument(faPtr, '');
+            }
+            if (!docPtr) {
+              syncHandle.close();
+              syncHandle = null;
+              if (faPtr) {
+                free(m, faPtr);
+                faPtr = 0;
+              }
+              if (getBlockPtr) {
+                m.pdfium.removeFunction(getBlockPtr);
+                getBlockPtr = 0;
+              }
+            }
+          } catch {
+            // Another tab (or older client) holds an exclusive SyncAccessHandle lock on this OPFS file —
+            // clean up and fall through to fh.getFile() below, which works concurrently without locking!
+            if (syncHandle) {
+              try {
+                syncHandle.close();
+              } catch {
+                // ignore
+              }
+              syncHandle = null;
             }
           }
         }
