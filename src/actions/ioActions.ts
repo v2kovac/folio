@@ -372,16 +372,19 @@ export function createIoActions(deps: IoActionDeps) {
         'position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0;border:0;pointer-events:none;';
 
       let cleaned = false;
+      const onAfterPrint = () => cleanup();
       const fallbackTimer = window.setTimeout(() => cleanup(), 5 * 60 * 1000);
       const cleanup = (revokeUrl = true) => {
         if (cleaned) return;
         cleaned = true;
         window.clearTimeout(fallbackTimer);
+        window.removeEventListener('afterprint', onAfterPrint);
         iframe.remove();
         if (revokeUrl) URL.revokeObjectURL(url);
         if (activePrintCleanup === cleanup) activePrintCleanup = null;
       };
       activePrintCleanup = cleanup;
+      window.addEventListener('afterprint', onAfterPrint);
 
       iframe.onload = () => {
         window.setTimeout(() => {
@@ -389,8 +392,7 @@ export function createIoActions(deps: IoActionDeps) {
           try {
             const win = iframe.contentWindow;
             if (!win) throw new Error('Print frame unavailable');
-            win.addEventListener('afterprint', () => cleanup(), { once: true });
-            window.addEventListener('afterprint', () => cleanup(), { once: true });
+            win.addEventListener('afterprint', onAfterPrint, { once: true });
             win.focus();
             win.print();
           } catch {

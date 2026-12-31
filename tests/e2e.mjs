@@ -692,10 +692,9 @@ try {
       return { src, isPdf };
     });
     assert.ok(printCheck.src.startsWith('blob:') && printCheck.isPdf, `Print frame must hold valid PDF blob: ${JSON.stringify(printCheck)}`);
-    // Trigger afterprint once onload has attached listener and confirm cleanup removes the iframe
-    await page.waitForTimeout(150);
+    // Trigger afterprint and confirm cleanup removes the print iframe
     await page.evaluate(() => window.dispatchEvent(new Event('afterprint')));
-    await page.waitForFunction(() => !document.querySelector('iframe.folio-print-frame'), { timeout: 3000 });
+    await page.waitForFunction(() => !document.querySelector('iframe.folio-print-frame'), undefined, { timeout: 3000 });
   });
 
   await step('About commands (Star & Report Issue) open expected GitHub URLs', async () => {
