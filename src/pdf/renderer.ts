@@ -175,13 +175,15 @@ export function clearPdfProxyCache(docId?: string): void {
     docCache.delete(docId);
     allPageSizesCache.delete(docId);
     if (sharedWorker) {
-      void callWorker('closeDoc', { docId }, { priority: false }).catch(() => {});
+      // High priority so closeDoc always executes in FIFO order BEFORE any subsequent loadDoc
+      void callWorker('closeDoc', { docId }, { priority: true }).catch(() => {});
     }
   } else {
     docCache.clear();
     allPageSizesCache.clear();
     if (sharedWorker) {
-      void callWorker('closeDoc', {}, { priority: false }).catch(() => {});
+      // High priority so closeDoc({}) never jumps behind a newly queued loadDoc and wipes it!
+      void callWorker('closeDoc', {}, { priority: true }).catch(() => {});
     }
   }
 }

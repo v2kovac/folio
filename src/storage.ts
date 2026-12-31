@@ -268,7 +268,8 @@ export async function saveDocument(doc: DocRecord): Promise<void> {
     const saved = await writeOpfsSource(srcId, buf);
     if (saved) {
       opfsSet.add(srcId);
-      // Drop the duplicate in-memory ArrayBuffer once safely persisted to OPFS (all readers resolve via OPFS)
+      // Update doc.opfsSources BEFORE removing in-memory buffer so hasSourceDoc() never sees a transient false
+      doc.opfsSources = Array.from(opfsSet).filter((id) => referencedIds.has(id));
       delete doc.sourceDocs[srcId];
     } else {
       inlineSourceDocs[srcId] = buf;

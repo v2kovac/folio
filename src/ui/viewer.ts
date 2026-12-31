@@ -159,6 +159,31 @@ export class DocumentViewer {
     });
     this.el.appendChild(this.pageBadgeEl);
 
+    this.el.addEventListener(
+      'pointerdown',
+      (e) => {
+        const targetEl = e.target as HTMLElement | null;
+        // Clicking/tapping off any active text box or form input exits typing mode immediately (crucial on mobile & desktop)
+        const active = document.activeElement as HTMLElement | null;
+        if (
+          active &&
+          active !== document.body &&
+          (active.tagName === 'INPUT' ||
+            active.tagName === 'TEXTAREA' ||
+            active.tagName === 'SELECT' ||
+            active.isContentEditable)
+        ) {
+          const insideActive = targetEl ? active.contains(targetEl) : false;
+          const insidePill = Boolean(targetEl?.closest('.overlay-pill'));
+          const insideBadge = Boolean(targetEl?.closest('.scroll-page-badge'));
+          if (!insideActive && !insidePill && !insideBadge) {
+            active.blur();
+          }
+        }
+      },
+      { capture: true }
+    );
+
     this.el.addEventListener('pointerdown', (e) => {
       if (e.target === this.el || e.target === this.stack || e.target === this.windowEl) {
         store.selectOverlay(null);

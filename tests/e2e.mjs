@@ -299,6 +299,23 @@ try {
     assert.equal(await p1.locator('.overlay-item.is-text').count(), 2);
     await page.mouse.click(box.x + 10, box.y + 10);
     assert.equal(await p1.locator('.overlay-item.is-text').count(), 1, 'Clicking away from an empty text box should remove it');
+    const activeAfterClickOff = await page.evaluate(() => ({
+      editing: Boolean(document.querySelector('.overlay-text-edit.is-editing')),
+      activeIsEditable: Boolean((document.activeElement)?.isContentEditable),
+    }));
+    assert.equal(activeAfterClickOff.editing, false, 'Clicking off text box must exit editing state');
+    assert.equal(activeAfterClickOff.activeIsEditable, false, 'Clicking off text box must blur active contentEditable');
+
+    // 3) Clicking off a filled form input onto the page must immediately blur it
+    const nameInput = p1.locator('.pdf-form-input[data-field-name="full_name"]');
+    await nameInput.click();
+    assert.equal(await page.evaluate(() => document.activeElement?.getAttribute('data-field-name')), 'full_name');
+    await page.mouse.click(box.x + 10, box.y + 10);
+    assert.notEqual(
+      await page.evaluate(() => document.activeElement?.getAttribute('data-field-name')),
+      'full_name',
+      'Clicking off a form field onto the PDF page must blur it'
+    );
 
     assert.equal(
       await page.locator('.thumb-badge').count(),

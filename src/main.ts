@@ -938,12 +938,15 @@ store.subscribe((kind) => {
     syncShell();
     sidebar.render(true);
     const finishFirstPaint = () => {
+      window.clearTimeout(firstPaintSafetyTimer);
       if (!awaitingFirstPaint) return;
       awaitingFirstPaint = false;
       viewer.el.classList.remove('is-opening');
       homeView.el.classList.remove('is-covering');
       homeView.el.hidden = Boolean(store.doc);
     };
+    // Safety net: never leave the Home screen covering the viewer if a render stalls or rejects
+    const firstPaintSafetyTimer = store.doc ? window.setTimeout(() => finishFirstPaint(), 1500) : 0;
     const snapshotInitialSave = () => {
       if (!store.doc) return;
       const firstCanvas = viewer.getFirstPageCanvas();
@@ -970,6 +973,11 @@ store.subscribe((kind) => {
           sidebar.startThumbnails();
           snapshotInitialSave();
         }
+      })
+      .catch((err) => {
+        console.error('Failed to render opened PDF:', err);
+        finishFirstPaint();
+        syncShell();
       });
     homeView.render();
   } else if (kind === 'pages') {
