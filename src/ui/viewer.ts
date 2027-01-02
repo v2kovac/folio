@@ -1199,13 +1199,16 @@ export class DocumentViewer {
 
     let gpuActive = false;
     let touchPinching = false;
-    let bounceTimer: number | null = null;
+    let bounceRaf: number | null = null;
     let startDist = 0;
     let startZoom = 1;
+    let pinchStartRatio = 1;
     let targetZoom = 1;
     let visualZoom = 1;
     let startScrollLeft = 0;
     let startScrollTop = 0;
+    let pinchOriginX = 0;
+    let pinchOriginY = 0;
     let midClientX = 0;
     let midClientY = 0;
     let curMidX = 0;
@@ -1245,6 +1248,13 @@ export class DocumentViewer {
 
     const getTouchDist = (t1: Touch, t2: Touch) => Math.hypot(t2.clientX - t1.clientX, t2.clientY - t1.clientY);
 
+    const cancelBounce = () => {
+      if (bounceRaf !== null) {
+        cancelAnimationFrame(bounceRaf);
+        bounceRaf = null;
+      }
+    };
+
     const applyRubberBand = (raw: number, minZ: number, maxZ: number): number => {
       if (raw < minZ) {
         const clampedRaw = Math.max(0.06, raw);
@@ -1275,12 +1285,57 @@ export class DocumentViewer {
       this.pinchOverlayEl.hidden = true;
     };
 
-    const syncLiveOverlayTransforms = () => {
-      for (const entry of liveCrops.values()) {
-        const sx = winBaseX + curTx + entry.cx0 * curVisualRatio;
-        const sy = winBaseY + curTy + entry.cy0 * curVisualRatio;
-        const relScale = curVisualRatio / entry.renderRatio;
-        entry.canvas.style.transform = `translate3d(${sx.toFixed(2)}px, ${sy.toFixed(2)}px, 0) scale(${relScale.toFixed(5)})`;
+    /** Invariant: a crop canvas may ONLY remain visible if it covers 100% of the visible viewport portion of its page (0 box seams!). */
+    const doesCropCoverVisible = (
+      base: { x: number; y: number; w: number; h: number },
+      cn: { x: number; y: number; w: number; h: number }
+    ): boolean => {
+      const scrL = winBaseX + curTx + base.x * curVisualRatio;
+      const scrT = winBaseY + curTy + base.y * curVisualRatio;
+      const scrW = base.w * curVisualRatio;
+      const scrH = base.h * curVisualRatio;
+      const visL = Math.max(0, scrL);
+      const visR = Math.min(cachedRectW, scrL + scrW);
+      const visT = Math.max(0, scrT);
+      const visB = Math.min(cachedRectH, scrT + scrH);
+      if (visR - visL < 2 || visB - visT < 2) return false;
+      const cropL = scrL + cn.x * scrW;
+      const cropR = cropL + cn.w * scrW;
+      const cropT = scrT + cn.y * scrH;
+      const cropB = cropT + cn.h * scrH;
+      return cropL <= visL + 1.5 && cropR >= visR - 1.5 && cropT <= visT + 1.5 && cropB >= visB - 1.5;
+    };
+
+    const releasePartialMountedCropsOnZoomOut = () => {
+      for (let i = this.mountedStart; i <= Math.min(this.mountedEnd, this.hostList.length - 1); i++) {
+        const h = this.hostList[i];
+        if (!h?.cropCanvas || !h.cropRect) continue;
+        if (h.cropRect.w < 0.98 || h.cropRect.h < 0.98) {
+          this.releaseHostCrop(h);
+        }
+      }
+    };
+
+    /** Single GPU transform applier driving BOTH windowEl and liveCrops in lockstep (0 CSS transition desync!). */
+    const applyGpuTransform = () => {
+      this.windowEl.style.transform = `translate3d(${curTx.toFixed(2)}px, ${curTy.toFixed(2)}px, 0) scale(${curVisualRatio.toFixed(5)})`;
+      if (curVisualRatio < 0.98) {
+        releasePartialMountedCropsOnZoomOut();
+      }
+      if (liveCrops.size > 0) {
+        for (const [host, entry] of Array.from(liveCrops.entries())) {
+          const base = hostBaseRects.get(host);
+          // Drop any live crop immediately if reversing to zoom-out or if its internal edge enters the viewport!
+          if (!base || visualZoom < entry.renderZoom * 0.96 || !doesCropCoverVisible(base, entry.cropNorm)) {
+            disposeLiveCrop(entry);
+            liveCrops.delete(host);
+            continue;
+          }
+          const sx = winBaseX + curTx + entry.cx0 * curVisualRatio;
+          const sy = winBaseY + curTy + entry.cy0 * curVisualRatio;
+          const relScale = curVisualRatio / entry.renderRatio;
+          entry.canvas.style.transform = `translate3d(${sx.toFixed(2)}px, ${sy.toFixed(2)}px, 0) scale(${relScale.toFixed(5)})`;
+        }
       }
     };
 
@@ -1357,8 +1412,8 @@ export class DocumentViewer {
             }
           }
 
-          const padX = (cachedRectW * 0.22) / scrW;
-          const padY = (cachedRectH * 0.22) / scrH;
+          const padX = (cachedRectW * 0.45) / scrW;
+          const padY = (cachedRectH * 0.45) / scrH;
           const x0 = Math.max(0, vx0 - padX);
           const y0 = Math.max(0, vy0 - padY);
           const x1 = Math.min(1, vx1 + padX);
@@ -1384,7 +1439,16 @@ export class DocumentViewer {
             }
           );
 
-          if (!gpuActive || gen !== liveRenderGen || !res.completed || !res.cropNorm || canvas.width <= 0) {
+          // Discard late-arriving crop if user reversed to zoom-out or panned past its edges while in flight!
+          if (
+            !gpuActive ||
+            gen !== liveRenderGen ||
+            !res.completed ||
+            !res.cropNorm ||
+            canvas.width <= 0 ||
+            visualZoom < z * 0.96 ||
+            !doesCropCoverVisible(base, res.cropNorm)
+          ) {
             cancelPageRender(canvas);
             canvas.width = 0;
             canvas.height = 0;
@@ -1440,12 +1504,49 @@ export class DocumentViewer {
       void renderLivePinchOverlay(targetZoom);
     };
 
+    const reanchorActiveGpuZoom = (cx: number, cy: number) => {
+      cancelBounce();
+      pinchOriginX = (cx - cachedRectLeft - winBaseX - curTx) / Math.max(0.01, curVisualRatio);
+      pinchOriginY = (cy - cachedRectTop - winBaseY - curTy) / Math.max(0.01, curVisualRatio);
+      pinchStartRatio = curVisualRatio;
+      midClientX = cx;
+      midClientY = cy;
+      curMidX = cx;
+      curMidY = cy;
+      lastStillX = cx;
+      lastStillY = cy;
+      // Re-anchor page & relative point under the new finger midpoint
+      let bestHost: PageHost | null = pinchAnchorHost;
+      let bestDist = Infinity;
+      for (const [h, base] of hostBaseRects) {
+        const top = winBaseY + curTy + base.y * curVisualRatio;
+        const bot = top + base.h * curVisualRatio;
+        const vy = cy - cachedRectTop;
+        if (vy >= top && vy <= bot) {
+          bestHost = h;
+          break;
+        }
+        const d = Math.min(Math.abs(vy - top), Math.abs(vy - bot));
+        if (d < bestDist) {
+          bestDist = d;
+          bestHost = h;
+        }
+      }
+      pinchAnchorHost = bestHost;
+      const b = bestHost ? hostBaseRects.get(bestHost) : null;
+      if (b && b.w > 1 && b.h > 1) {
+        const scrL = winBaseX + curTx + b.x * curVisualRatio;
+        const scrT = winBaseY + curTy + b.y * curVisualRatio;
+        anchorRelX = Math.max(0, Math.min(1, (cx - cachedRectLeft - scrL) / (b.w * curVisualRatio)));
+        anchorRelY = Math.max(-0.1, Math.min(1.1, (cy - cachedRectTop - scrT) / (b.h * curVisualRatio)));
+      }
+    };
+
     const beginGpuZoom = (cx: number, cy: number) => {
-      if (bounceTimer !== null) {
-        window.clearTimeout(bounceTimer);
-        bounceTimer = null;
-        this.windowEl.style.transition = '';
-        finalizeCommitGpuZoom();
+      if (bounceRaf !== null) {
+        // Seamlessly pick up mid-bounce in the exact same GPU session (0 layout snap!)
+        reanchorActiveGpuZoom(cx, cy);
+        return;
       }
       clearLiveCrops();
       gpuActive = true;
@@ -1461,6 +1562,7 @@ export class DocumentViewer {
         stillTimer = null;
       }
       startZoom = store.zoom;
+      pinchStartRatio = 1;
       targetZoom = startZoom;
       visualZoom = startZoom;
       lastLiveRenderZoom = startZoom;
@@ -1485,6 +1587,8 @@ export class DocumentViewer {
       cachedRectH = rect.height;
       winBaseX = winR.left - rect.left;
       winBaseY = winR.top - rect.top;
+      pinchOriginX = (cx - cachedRectLeft) - winBaseX;
+      pinchOriginY = (cy - cachedRectTop) - winBaseY;
       cachedMinZoom = Math.min(0.4, this.getFitWidthScale() * 0.75);
 
       // Snapshot untransformed layout boxes of currently mounted pages in windowEl-local coords (0 DOM reads during pinch!)
@@ -1530,41 +1634,37 @@ export class DocumentViewer {
       curMidX = cx;
       curMidY = cy;
       curVisualRatio = visualZoom / startZoom;
-      const originX = (midClientX - cachedRectLeft) - winBaseX;
-      const originY = (midClientY - cachedRectTop) - winBaseY;
-      curTx = curMidX - midClientX + originX * (1 - curVisualRatio);
-      curTy = curMidY - midClientY + originY * (1 - curVisualRatio);
-      this.windowEl.style.transform = `translate3d(${curTx.toFixed(2)}px, ${curTy.toFixed(2)}px, 0) scale(${curVisualRatio.toFixed(5)})`;
-      if (liveCrops.size > 0) {
-        syncLiveOverlayTransforms();
-      }
+      curTx = (curMidX - cachedRectLeft) - winBaseX - pinchOriginX * curVisualRatio;
+      curTy = (curMidY - cachedRectTop) - winBaseY - pinchOriginY * curVisualRatio;
+      applyGpuTransform();
       this.onLiveZoom?.(targetZoom);
 
-      // Progressive live sharpening WHILE actively pinching in (1 non-blocking worker batch at a time)
-      // plus 45ms settle sharpen when fingers slow/pause -> crisp BEFORE you ever lift your fingers!
-      if (!liveRenderInFlight && targetZoom > lastLiveRenderZoom * 1.16) {
-        void renderLivePinchOverlay(targetZoom);
-      }
-      const moved =
-        Math.abs(targetZoom - lastStillZoom) > 0.008 ||
-        Math.hypot(curMidX - lastStillX, curMidY - lastStillY) > 1.5;
-      if (moved || stillTimer === null) {
-        lastStillZoom = targetZoom;
-        lastStillX = curMidX;
-        lastStillY = curMidY;
-        if (stillTimer !== null) window.clearTimeout(stillTimer);
-        stillTimer = window.setTimeout(sharpenWhileHolding, 45);
+      // Progressive live sharpening ONLY while zooming IN (never while zooming out!)
+      if (targetZoom > startZoom * 1.03) {
+        if (!liveRenderInFlight && targetZoom > lastLiveRenderZoom * 1.16) {
+          void renderLivePinchOverlay(targetZoom);
+        }
+        const moved =
+          Math.abs(targetZoom - lastStillZoom) > 0.008 ||
+          Math.hypot(curMidX - lastStillX, curMidY - lastStillY) > 1.5;
+        if (moved || stillTimer === null) {
+          lastStillZoom = targetZoom;
+          lastStillX = curMidX;
+          lastStillY = curMidY;
+          if (stillTimer !== null) window.clearTimeout(stillTimer);
+          stillTimer = window.setTimeout(sharpenWhileHolding, 45);
+        }
+      } else if (stillTimer !== null) {
+        window.clearTimeout(stillTimer);
+        stillTimer = null;
       }
     };
 
     const finalizeCommitGpuZoom = () => {
       if (!gpuActive) return;
+      cancelBounce();
       gpuActive = false;
       this.gpuZoomActive = false;
-      if (bounceTimer !== null) {
-        window.clearTimeout(bounceTimer);
-        bounceTimer = null;
-      }
       if (stillTimer !== null) {
         window.clearTimeout(stillTimer);
         stillTimer = null;
@@ -1580,22 +1680,23 @@ export class DocumentViewer {
 
       const committed = Math.round(targetZoom * 1000) / 1000;
 
-      // Seamlessly promote any fresh 1:1 live overlay canvases directly into host.wrapper as host.cropCanvas
-      // in the SAME synchronous frame we clear windowEl's transform -> ZERO flash, ZERO second render on release!
+      // Promote live 1:1 overlay canvases ONLY when zooming IN and the crop still covers 100% of the visible page
       liveRenderGen++;
       liveRenderInFlight = false;
       for (const entry of liveCrops.values()) {
         const { host, canvas, renderZoom, cropNorm } = entry;
+        const base = hostBaseRects.get(host);
         const canPromote =
-          Math.abs(committed - startZoom) >= 0.005 &&
+          committed > startZoom * 1.02 &&
           renderZoom >= committed / 1.06 &&
+          base &&
+          doesCropCoverVisible(base, cropNorm) &&
           host.wrapper?.isConnected &&
           canvas.width > 0;
         if (canPromote) {
           const ready = this.ensureHostDom(host);
           const oldCrop = host.cropCanvas;
           canvas.className = 'pdf-crop-canvas';
-          canvas.style.transition = '';
           canvas.style.transform = '';
           canvas.style.transformOrigin = '';
           canvas.style.left = `${(cropNorm.x * 100).toFixed(4)}%`;
@@ -1626,7 +1727,6 @@ export class DocumentViewer {
       this.pinchOverlayEl.replaceChildren();
       this.pinchOverlayEl.hidden = true;
 
-      this.windowEl.style.transition = '';
       this.windowEl.style.transform = '';
       this.windowEl.style.transformOrigin = '';
       this.windowEl.style.willChange = '';
@@ -1664,8 +1764,8 @@ export class DocumentViewer {
         wheelCommitTimer = null;
       }
 
-      // On touch/trackpad gesture release, smoothly glide back to exact clamped bounds (rubber-band past min/max
-      // OR horizontal centering when zoomed out below viewport width) so release NEVER feels like an abrupt snap!
+      // Smooth JS-driven rAF bounce-back when overscaled past min/max or off-center:
+      // 100% interruptible at any millisecond with exact pixel continuity (0 CSS transition snaps!).
       const committed = Math.round(targetZoom * 1000) / 1000;
       const anchorHost = pinchAnchorHost;
       const baseRect = anchorHost ? hostBaseRects.get(anchorHost) : null;
@@ -1703,22 +1803,32 @@ export class DocumentViewer {
           Math.abs(finalTy - curTy) > 3;
 
         if (needsBounce) {
-          curTx = finalTx;
-          curTy = finalTy;
-          curVisualRatio = finalRatio;
-          visualZoom = committed;
-          const ease = 'transform 220ms cubic-bezier(0.22, 1, 0.36, 1)';
-          this.windowEl.style.transition = ease;
-          this.windowEl.style.transform = `translate3d(${finalTx.toFixed(2)}px, ${finalTy.toFixed(2)}px, 0) scale(${finalRatio.toFixed(5)})`;
-          for (const entry of liveCrops.values()) {
-            entry.canvas.style.transition = ease;
-          }
-          if (liveCrops.size > 0) syncLiveOverlayTransforms();
-          if (bounceTimer !== null) window.clearTimeout(bounceTimer);
-          bounceTimer = window.setTimeout(() => {
-            bounceTimer = null;
-            finalizeCommitGpuZoom();
-          }, 225);
+          const fromTx = curTx;
+          const fromTy = curTy;
+          const fromRatio = curVisualRatio;
+          const tStart = performance.now();
+          const durationMs = 190;
+          const stepBounce = (now: number) => {
+            if (!gpuActive) {
+              bounceRaf = null;
+              return;
+            }
+            const u = Math.min(1, (now - tStart) / durationMs);
+            const ease = 1 - Math.pow(1 - u, 3);
+            curTx = fromTx + (finalTx - fromTx) * ease;
+            curTy = fromTy + (finalTy - fromTy) * ease;
+            curVisualRatio = fromRatio + (finalRatio - fromRatio) * ease;
+            visualZoom = startZoom * curVisualRatio;
+            applyGpuTransform();
+            if (u < 1) {
+              bounceRaf = requestAnimationFrame(stepBounce);
+            } else {
+              bounceRaf = null;
+              finalizeCommitGpuZoom();
+            }
+          };
+          cancelBounce();
+          bounceRaf = requestAnimationFrame(stepBounce);
           return;
         }
       }
@@ -1729,27 +1839,26 @@ export class DocumentViewer {
     this.el.addEventListener(
       'touchstart',
       (e) => {
-        if (e.touches.length === 1 && bounceTimer !== null) {
+        if (e.touches.length === 1 && bounceRaf !== null) {
           // User started scrolling/tapping mid-bounce -> snap-finish bounce immediately so scroll responds with 0ms lag!
           finalizeCommitGpuZoom();
         }
         if (e.touches.length >= 2) {
           e.preventDefault();
           lastTapTime = 0; // Never let finger 1 of a pinch combine with a later tap into a bogus double-tap!
-          // If a pinch is already active (e.g. 3rd finger touched down or 2nd finger re-landed before full release),
-          // re-anchor the pinch distance smoothly without resetting windowEl or scroll!
-          if (gpuActive && bounceTimer === null) {
+          const cx = (e.touches[0].clientX + e.touches[1].clientX) / 2;
+          const cy = (e.touches[0].clientY + e.touches[1].clientY) / 2;
+          // If a pinch or bounce is already active, seamlessly re-anchor in the exact same GPU session (0 layout snap!)
+          if (gpuActive) {
             touchPinching = true;
             suppressOneFingerAfterPinch = false;
-            const d = Math.max(10, getTouchDist(e.touches[0], e.touches[1]));
-            startDist = d / Math.max(0.05, visualZoom / startZoom);
+            reanchorActiveGpuZoom(cx, cy);
+            startDist = Math.max(10, getTouchDist(e.touches[0], e.touches[1]));
             return;
           }
           touchPinching = true;
           suppressOneFingerAfterPinch = false;
           startDist = Math.max(10, getTouchDist(e.touches[0], e.touches[1]));
-          const cx = (e.touches[0].clientX + e.touches[1].clientX) / 2;
-          const cy = (e.touches[0].clientY + e.touches[1].clientY) / 2;
           beginGpuZoom(cx, cy);
           return;
         }
@@ -1812,7 +1921,7 @@ export class DocumentViewer {
         const dist = Math.max(10, getTouchDist(e.touches[0], e.touches[1]));
         const cx = (e.touches[0].clientX + e.touches[1].clientX) / 2;
         const cy = (e.touches[0].clientY + e.touches[1].clientY) / 2;
-        updateGpuZoom(startZoom * (dist / startDist), cx, cy, true);
+        updateGpuZoom(startZoom * pinchStartRatio * (dist / startDist), cx, cy, true);
       },
       { passive: false }
     );
@@ -1830,7 +1939,7 @@ export class DocumentViewer {
       if (remaining === 0) {
         touchPinching = false;
         suppressOneFingerAfterPinch = false;
-        if (gpuActive && bounceTimer === null) {
+        if (gpuActive && bounceRaf === null) {
           commitGpuZoom(true);
         }
       }
@@ -2483,7 +2592,11 @@ export class DocumentViewer {
     this.updateStackPageTrack(zoom);
     if (this.mountedEnd >= this.mountedStart) {
       for (let i = this.mountedStart; i <= Math.min(this.mountedEnd, this.hostList.length - 1); i++) {
-        this.applyHostZoom(this.hostList[i], zoom);
+        const h = this.hostList[i];
+        if (zoom < prevZoom && h.cropCanvas && h.cropRect && (h.cropRect.w < 0.98 || h.cropRect.h < 0.98)) {
+          this.releaseHostCrop(h);
+        }
+        this.applyHostZoom(h, zoom);
       }
     }
 

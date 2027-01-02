@@ -968,7 +968,9 @@ button:focus:not(:focus-visible) {
   align-items: stretch;
   padding: 28px 32px 96px;
   width: 100%;
+  min-width: max-content;
   box-sizing: border-box;
+  overflow: clip;
 }
 
 /* Chrome-style continuous GPU page track: keeps crisp white page boundaries painted across the entire
@@ -1020,7 +1022,6 @@ button:focus:not(:focus-visible) {
   display: block;
   pointer-events: none;
   transform-origin: 0 0;
-  border-radius: 3px;
 }
 
 .pdf-page {
@@ -1172,7 +1173,6 @@ body:has(.find-bar:not([hidden])) .scroll-page-badge:not(.is-editing) {
   position: absolute;
   display: block;
   pointer-events: none;
-  border-radius: 3px;
 }
 
 .pdf-crop-canvas.is-pending {

@@ -639,7 +639,8 @@ async function handleRenderPage(
   dpr: number,
   maxPixels: number,
   renderAnnotations: boolean,
-  crop?: NormalizedRect
+  crop?: NormalizedRect,
+  fastThumb = false
 ): Promise<{
   bitmap?: ImageBitmap;
   rgbaBuffer?: ArrayBuffer;
@@ -719,7 +720,8 @@ async function handleRenderPage(
     m.FPDFBitmap_FillRect(bitmap, 0, 0, targetW, targetH, 0xffffffff);
 
     // 0x10 = FPDF_REVERSE_BYTE_ORDER (outputs RGBA instead of BGRA); 0x01 = FPDF_ANNOT
-    const flags = 0x10 | (renderAnnotations ? 0x01 : 0);
+    // Optional fastMode (thumbnails): 0x7000 = NO_SMOOTHTEXT | NO_SMOOTHIMAGE | NO_SMOOTHPATH (~2x faster!)
+    const flags = 0x10 | (renderAnnotations ? 0x01 : 0) | (fastThumb ? 0x7000 : 0);
     m.FPDF_RenderPageBitmap(bitmap, page, startX, startY, sizeX, sizeY, fpdfRot, flags);
 
     const bufPtr = m.FPDFBitmap_GetBuffer(bitmap);
@@ -1789,12 +1791,51 @@ self.onmessage = async (event: MessageEvent) => {
         payload.dpr as number,
         payload.maxPixels as number,
         Boolean(payload.renderAnnotations),
-        payload.crop as NormalizedRect | undefined
+        payload.crop as NormalizedRect | undefined,
+        Boolean(payload.fastThumb)
       );
       const transfer: Transferable[] = [];
       if (res.bitmap) transfer.push(res.bitmap);
       else if (res.rgbaBuffer) transfer.push(res.rgbaBuffer);
       self.postMessage({ id, ok: true, result: res }, { transfer });
+    } else if (type === 'renderThumbBatch') {
+      const items = payload.items as Array<{ docId: string; pageIndex: number; extraRotation: Rotation }>;
+      const maxPixels = (payload.maxPixels as number) || 24_000;
+      const results: Array<{
+        bitmap?: ImageBitmap;
+        rgbaBuffer?: ArrayBuffer;
+        targetW: number;
+        targetH: number;
+      } | null> = [];
+      const transfer: Transferable[] = [];
+      for (const item of items) {
+        try {
+          const r = await handleRenderPage(
+            m,
+            item.docId,
+            item.pageIndex,
+            item.extraRotation,
+            0.28,
+            1,
+            maxPixels,
+            false,
+            undefined,
+            true
+          );
+          if (r.bitmap) {
+            transfer.push(r.bitmap);
+            results.push({ bitmap: r.bitmap, targetW: r.targetW, targetH: r.targetH });
+          } else if (r.rgbaBuffer) {
+            transfer.push(r.rgbaBuffer);
+            results.push({ rgbaBuffer: r.rgbaBuffer, targetW: r.targetW, targetH: r.targetH });
+          } else {
+            results.push(null);
+          }
+        } catch {
+          results.push(null);
+        }
+      }
+      self.postMessage({ id, ok: true, result: results }, { transfer });
     } else if (type === 'extractFormFields') {
       const res = handleExtractFormFields(
         m,

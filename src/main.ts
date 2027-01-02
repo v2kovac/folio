@@ -974,6 +974,9 @@ store.subscribe((kind) => {
         },
         onFirstPaint: () => {
           finishFirstPaint();
+          if (store.doc && !store.sidebarOpen) {
+            sidebar.prewarmAroundCurrent();
+          }
           // Defer thumbnail JPEG encode & IndexedDB save by one frame so freshly painted pages commit to screen first
           if (store.needsInitialSave) {
             requestAnimationFrame(() => snapshotInitialSave());

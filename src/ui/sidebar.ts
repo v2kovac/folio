@@ -1,6 +1,7 @@
 import { store } from '../state';
 import { hasSourceDoc } from '../storage';
-import { cancelPageRender, renderPageToCanvas } from '../pdf/renderer';
+import { renderThumbBatch, type ThumbBatchRequest, type ThumbBatchResultItem } from '../pdf/renderer';
+import { getPersistedThumbsBatch, persistThumbCanvas } from '../pdf/thumbStore';
 import { iconSvg } from '../icons';
 
 // Fixed card layout: 152px canvas wrap + 5px gap + 15px label = 172px card + 12px gap = 184px slot
@@ -8,7 +9,7 @@ const CARD_HEIGHT = 172;
 const CARD_GAP = 12;
 const SLOT_HEIGHT = CARD_HEIGHT + CARD_GAP;
 const BUFFER_CARDS = 6;
-const THUMB_MAX_PIXELS = 28_000;
+const THUMB_MAX_PIXELS = 24_000;
 
 export class PageSidebar {
   el: HTMLElement;
@@ -26,9 +27,10 @@ export class PageSidebar {
   private lastDocId: string | null = null;
   private lastActiveIndex = -1;
   private renderToken = 0;
+  private visibleBatchGen = 0;
+  private prewarmGen = 0;
   private thumbnailsEnabled = false;
   private scrollDir: 1 | -1 = 1;
-  private prewarmingJobs = new Map<string, { index: number; canvas: HTMLCanvasElement }>();
   private templateCard: HTMLDivElement | null = null;
   private templateCanDelete = false;
 
@@ -131,7 +133,6 @@ export class PageSidebar {
         // Keep cached canvas backing store alive for zero-copy re-attach on scroll/reopen!
         c.remove();
       } else {
-        cancelPageRender(c);
         c.width = 0;
         c.height = 0;
         c.remove();
@@ -143,6 +144,7 @@ export class PageSidebar {
 
   private clearMounted(): void {
     this.renderToken++;
+    this.visibleBatchGen++;
     for (const card of this.mountedCards.values()) {
       this.releaseCard(card);
     }
@@ -154,24 +156,9 @@ export class PageSidebar {
     this.windowEl.style.setProperty('--sb-bottom', '0px');
   }
 
-  private cancelStalePrewarms(keepMin: number, keepMax: number): void {
-    for (const [key, job] of this.prewarmingJobs) {
-      if (job.index < keepMin || job.index > keepMax) {
-        cancelPageRender(job.canvas);
-        job.canvas.width = 0;
-        job.canvas.height = 0;
-        this.prewarmingJobs.delete(key);
-      }
-    }
-  }
-
   private clearThumbCache(): void {
-    for (const job of this.prewarmingJobs.values()) {
-      cancelPageRender(job.canvas);
-      job.canvas.width = 0;
-      job.canvas.height = 0;
-    }
-    this.prewarmingJobs.clear();
+    this.prewarmGen++;
+    this.visibleBatchGen++;
     for (const entry of this.thumbCache.values()) {
       entry.canvas.width = 0;
       entry.canvas.height = 0;
@@ -239,6 +226,7 @@ export class PageSidebar {
     if (!ctx) return;
     ctx.drawImage(srcCanvas, 0, 0, w, h);
     this.stashThumbCanvas(key, thumb);
+    persistThumbCanvas(key, thumb);
 
     // If a mounted card is still blank for this page, paint it immediately!
     const doc = store.doc;
@@ -397,57 +385,143 @@ export class PageSidebar {
     }
   }
 
+  private paintBatchItemToCanvas(item: ThumbBatchResultItem): HTMLCanvasElement | null {
+    const canvas = document.createElement('canvas');
+    canvas.className = 'thumb-canvas';
+    canvas.width = item.targetW;
+    canvas.height = item.targetH;
+    const ctx = canvas.getContext('2d', { alpha: false });
+    if (!ctx) {
+      item.bitmap?.close();
+      return null;
+    }
+    if (item.bitmap) {
+      ctx.drawImage(item.bitmap, 0, 0);
+      item.bitmap.close();
+      return canvas;
+    }
+    if (item.rgbaBuffer) {
+      ctx.putImageData(new ImageData(new Uint8ClampedArray(item.rgbaBuffer), item.targetW, item.targetH), 0, 0);
+      return canvas;
+    }
+    return null;
+  }
+
+  private async decodeBlobToCanvas(blob: Blob): Promise<HTMLCanvasElement | null> {
+    try {
+      const bmp = await createImageBitmap(blob);
+      const canvas = document.createElement('canvas');
+      canvas.className = 'thumb-canvas';
+      canvas.width = bmp.width;
+      canvas.height = bmp.height;
+      const ctx = canvas.getContext('2d', { alpha: false });
+      if (!ctx) {
+        bmp.close();
+        return null;
+      }
+      ctx.drawImage(bmp, 0, 0);
+      bmp.close();
+      return canvas;
+    } catch {
+      return null;
+    }
+  }
+
   private prewarmThumbIndices(indices: number[]): void {
     const doc = store.doc;
-    if (!doc) return;
+    if (!doc || indices.length === 0) return;
     const docId = doc.id;
+    const gen = ++this.prewarmGen;
+
+    const missing: Array<{ index: number; cacheKey: string; req: ThumbBatchRequest }> = [];
+    const seenKeys = new Set<string>();
     for (const i of indices) {
       if (i < 0 || i >= doc.pages.length) continue;
       const page = doc.pages[i];
       if (!page || !hasSourceDoc(doc, page.docId)) continue;
       const cacheKey = this.getThumbCacheKey(page.docId, page.sourcePageIndex, page.rotation);
-      if (this.thumbCache.has(cacheKey) || this.prewarmingJobs.has(cacheKey)) continue;
-      const canvas = document.createElement('canvas');
-      this.prewarmingJobs.set(cacheKey, { index: i, canvas });
-      void renderPageToCanvas(canvas, doc, page.docId, page.sourcePageIndex, page.rotation, 0.28, {
-        lane: 'low',
-        dpr: 1,
-        maxPixels: THUMB_MAX_PIXELS,
-        renderAnnotations: false,
-        useBitmapRenderer: true,
-      })
-        .then((res) => {
-          if (this.prewarmingJobs.get(cacheKey)?.canvas === canvas) {
-            this.prewarmingJobs.delete(cacheKey);
-          }
-          if (store.doc?.id === docId && res.completed && canvas.width > 0) {
-            this.stashThumbCanvas(cacheKey, canvas);
-            const card = this.mountedCards.get(i);
-            if (card && card.isConnected && card.dataset.rendered !== '1') {
-              this.attachCachedCanvasToCard(card, cacheKey, canvas);
-            }
-          } else {
-            canvas.width = 0;
-            canvas.height = 0;
-          }
-        })
-        .catch(() => {
-          if (this.prewarmingJobs.get(cacheKey)?.canvas === canvas) {
-            this.prewarmingJobs.delete(cacheKey);
-          }
-          canvas.width = 0;
-          canvas.height = 0;
-        });
+      if (this.thumbCache.has(cacheKey) || seenKeys.has(cacheKey)) continue;
+      seenKeys.add(cacheKey);
+      missing.push({
+        index: i,
+        cacheKey,
+        req: { srcId: page.docId, pageIndex: page.sourcePageIndex, extraRotation: page.rotation },
+      });
     }
+    if (missing.length === 0) return;
+
+    void (async () => {
+      // 1) Hydrate any previously persisted thumbnails straight from IndexedDB (~1-2ms, 0 PDFium work!)
+      const diskHits = await getPersistedThumbsBatch(missing.map((m) => m.cacheKey));
+      if (gen !== this.prewarmGen || store.doc?.id !== docId) return;
+
+      const toRender: typeof missing = [];
+      for (const m of missing) {
+        if (this.thumbCache.has(m.cacheKey)) continue;
+        const blob = diskHits.get(m.cacheKey);
+        if (blob) {
+          const canvas = await this.decodeBlobToCanvas(blob);
+          if (gen !== this.prewarmGen || store.doc?.id !== docId) {
+            if (canvas) { canvas.width = 0; canvas.height = 0; }
+            return;
+          }
+          if (canvas) {
+            this.stashThumbCanvas(m.cacheKey, canvas);
+            const card = this.mountedCards.get(m.index);
+            if (card && card.isConnected && card.dataset.rendered !== '1') {
+              this.attachCachedCanvasToCard(card, m.cacheKey, canvas);
+            }
+            continue;
+          }
+        }
+        toRender.push(m);
+      }
+
+      // 2) Render remaining uncached thumbnails in small 2-page lowQueue batches (~6ms/chunk, immediately preemptable by visible scroll!)
+      for (let off = 0; off < toRender.length; off += 2) {
+        if (gen !== this.prewarmGen || store.doc?.id !== docId) return;
+        const chunk = toRender.slice(off, off + 2).filter((m) => !this.thumbCache.has(m.cacheKey));
+        if (chunk.length === 0) continue;
+        try {
+          const results = await renderThumbBatch(
+            doc,
+            chunk.map((c) => c.req),
+            {
+              lane: 'low',
+              maxPixels: THUMB_MAX_PIXELS,
+              isCancelled: () => gen !== this.prewarmGen || store.doc?.id !== docId,
+            }
+          );
+          if (gen !== this.prewarmGen || store.doc?.id !== docId) {
+            for (const r of results) r?.bitmap?.close();
+            return;
+          }
+          for (let j = 0; j < chunk.length; j++) {
+            const r = results[j];
+            if (!r) continue;
+            const canvas = this.paintBatchItemToCanvas(r);
+            if (!canvas) continue;
+            const m = chunk[j];
+            this.stashThumbCanvas(m.cacheKey, canvas);
+            persistThumbCanvas(m.cacheKey, canvas);
+            const card = this.mountedCards.get(m.index);
+            if (card && card.isConnected && card.dataset.rendered !== '1') {
+              this.attachCachedCanvasToCard(card, m.cacheKey, canvas);
+            }
+          }
+        } catch {
+          return;
+        }
+      }
+    })();
   }
 
-  /** Pre-warm ±20 pages around current page during idle time (lowQueue, always preempted by viewer) so sidebar opens & scrolls with 0ms pop-in. */
+  /** Pre-warm ±20 pages around current page during idle time (disk cache first, then lowQueue batches) so sidebar opens & scrolls with 0ms pop-in. */
   prewarmAroundCurrent(): void {
     const doc = store.doc;
     if (!doc || doc.pages.length === 0) return;
     const c = store.currentPageIndex;
     const radius = 20;
-    this.cancelStalePrewarms(c - radius - 4, c + radius + 4);
     const targets: number[] = [];
     for (let d = 0; d <= radius; d++) {
       if (d === 0) targets.push(c);
@@ -462,23 +536,23 @@ export class PageSidebar {
   private renderVisibleThumbnails(): void {
     const doc = store.doc;
     if (!doc || !store.sidebarOpen || !this.thumbnailsEnabled) return;
+    const docId = doc.id;
     const token = this.renderToken;
+    const batchGen = ++this.visibleBatchGen;
 
     const viewTop = this.listEl.scrollTop;
     const viewH = Math.max(400, this.listEl.clientHeight);
-    // Queue ONLY visible cards (+1 immediate edge card) on thumbQueue, cancel stale off-screen prewarms,
-    // and pre-warm +20 cards ahead in scroll direction on lowQueue so scrolling hits warm cache!
-    const visStart = Math.max(this.mountedStart, Math.floor(viewTop / SLOT_HEIGHT) - 1);
-    const visEnd = Math.min(this.mountedEnd, Math.ceil((viewTop + viewH) / SLOT_HEIGHT) + 1);
-    const keepMin = this.scrollDir > 0 ? visStart - 6 : visStart - 22;
-    const keepMax = this.scrollDir > 0 ? visEnd + 22 : visEnd + 6;
-    this.cancelStalePrewarms(keepMin, keepMax);
+    // Include every card with any visible pixel inside .sidebar-list (accounting for 12px top padding)
+    // in ONE immediate thumb batch -> 1 synchronized frame, zero straggler edge cards waiting on lowQueue!
+    const visStart = Math.max(this.mountedStart, Math.floor(Math.max(0, viewTop - 20) / SLOT_HEIGHT));
+    const visEnd = Math.min(this.mountedEnd, Math.ceil((viewTop + viewH + 20) / SLOT_HEIGHT));
     const center = Math.round((visStart + visEnd) / 2);
 
     const ordered: number[] = [];
     for (let i = visStart; i <= visEnd; i++) ordered.push(i);
     ordered.sort((a, b) => Math.abs(a - center) - Math.abs(b - center));
 
+    const missing: Array<{ index: number; card: HTMLDivElement; cacheKey: string; req: ThumbBatchRequest }> = [];
     for (const i of ordered) {
       const card = this.mountedCards.get(i);
       if (!card || card.dataset.rendered === '1') continue;
@@ -490,64 +564,102 @@ export class PageSidebar {
         this.attachCachedCanvasToCard(card, cacheKey, cached.canvas);
         continue;
       }
-      // If this visible card was sitting in lowQueue prewarm, cancel lowQueue job and promote to thumbQueue immediately!
-      const stalePre = this.prewarmingJobs.get(cacheKey);
-      if (stalePre) {
-        cancelPageRender(stalePre.canvas);
-        stalePre.canvas.width = 0;
-        stalePre.canvas.height = 0;
-        this.prewarmingJobs.delete(cacheKey);
+      missing.push({
+        index: i,
+        card,
+        cacheKey,
+        req: { srcId: page.docId, pageIndex: page.sourcePageIndex, extraRotation: page.rotation },
+      });
+    }
+
+    const scheduleLookahead = () => {
+      if (token !== this.renderToken || store.doc?.id !== docId || !store.sidebarOpen) return;
+      const ahead: number[] = [];
+      for (let k = 1; k <= 20; k++) {
+        const idx = this.scrollDir > 0 ? visEnd + k : visStart - k;
+        if (idx >= 0 && idx < doc.pages.length) ahead.push(idx);
       }
-      const wrap = card.querySelector<HTMLElement>('.thumb-canvas-wrap');
-      if (!wrap) continue;
+      for (let k = 1; k <= 4; k++) {
+        const idx = this.scrollDir > 0 ? visStart - k : visEnd + k;
+        if (idx >= 0 && idx < doc.pages.length) ahead.push(idx);
+      }
+      if (ahead.length > 0) this.prewarmThumbIndices(ahead);
+    };
 
-      card.dataset.rendered = '1';
-      const canvas = document.createElement('canvas');
-      canvas.className = 'thumb-canvas is-pending';
+    if (missing.length === 0) {
+      scheduleLookahead();
+      return;
+    }
 
-      void renderPageToCanvas(canvas, doc, page.docId, page.sourcePageIndex, page.rotation, 0.28, {
-        lane: 'thumb',
-        dpr: 1,
-        maxPixels: THUMB_MAX_PIXELS,
-        renderAnnotations: false,
-        useBitmapRenderer: true,
-        onAttach: () => {
-          if (token === this.renderToken && card.dataset.rendered === '1' && card.isConnected) {
-            wrap.prepend(canvas);
+    // Cancel stale background prewarms so the visible batch gets exclusive immediate worker access
+    this.prewarmGen++;
+
+    void (async () => {
+      // 1) Check persistent IndexedDB cache first (~1-2ms for all visible cards!)
+      const diskHits = await getPersistedThumbsBatch(missing.map((m) => m.cacheKey));
+      if (batchGen !== this.visibleBatchGen || token !== this.renderToken || store.doc?.id !== docId) return;
+
+      const cold: typeof missing = [];
+      for (const m of missing) {
+        if (!m.card.isConnected || m.card.dataset.rendered === '1') continue;
+        const cachedNow = this.thumbCache.get(m.cacheKey);
+        if (cachedNow && cachedNow.canvas.width > 4) {
+          this.attachCachedCanvasToCard(m.card, m.cacheKey, cachedNow.canvas);
+          continue;
+        }
+        const blob = diskHits.get(m.cacheKey);
+        if (blob) {
+          const canvas = await this.decodeBlobToCanvas(blob);
+          if (batchGen !== this.visibleBatchGen || token !== this.renderToken || store.doc?.id !== docId) {
+            if (canvas) { canvas.width = 0; canvas.height = 0; }
+            return;
           }
-        },
-      })
-        .then((res) => {
-          if (token === this.renderToken && card.dataset.rendered === '1' && card.isConnected && res.completed && canvas.width > 0) {
-            if (!canvas.isConnected) wrap.prepend(canvas);
-            canvas.classList.remove('is-pending');
-            this.stashThumbCanvas(cacheKey, canvas);
-          } else {
-            canvas.width = 0;
-            canvas.height = 0;
-            canvas.remove();
-            if (card.isConnected) card.dataset.rendered = '0';
+          if (canvas && m.card.isConnected) {
+            this.stashThumbCanvas(m.cacheKey, canvas);
+            this.attachCachedCanvasToCard(m.card, m.cacheKey, canvas);
+            continue;
           }
-        })
-        .catch(() => {
-          canvas.width = 0;
-          canvas.height = 0;
-          canvas.remove();
-          if (card.isConnected) card.dataset.rendered = '0';
-        });
-    }
+        }
+        cold.push(m);
+      }
 
-    // Directional scroll lookahead: pre-warm next 20 cards in scroll direction + 4 behind on lowQueue!
-    const ahead: number[] = [];
-    for (let k = 1; k <= 20; k++) {
-      const idx = this.scrollDir > 0 ? visEnd + k : visStart - k;
-      if (idx >= 0 && idx < doc.pages.length) ahead.push(idx);
-    }
-    for (let k = 1; k <= 4; k++) {
-      const idx = this.scrollDir > 0 ? visStart - k : visEnd + k;
-      if (idx >= 0 && idx < doc.pages.length) ahead.push(idx);
-    }
-    if (ahead.length > 0) this.prewarmThumbIndices(ahead);
+      if (cold.length === 0) {
+        scheduleLookahead();
+        return;
+      }
+
+      // 2) Render ALL cold visible thumbnails in ONE batched worker RPC (0x7010 fast flags, ~15ms total, 1 synchronized paint!)
+      try {
+        const results = await renderThumbBatch(
+          doc,
+          cold.map((c) => c.req),
+          {
+            lane: 'thumb',
+            maxPixels: THUMB_MAX_PIXELS,
+            isCancelled: () => batchGen !== this.visibleBatchGen || token !== this.renderToken || store.doc?.id !== docId,
+          }
+        );
+        if (batchGen !== this.visibleBatchGen || token !== this.renderToken || store.doc?.id !== docId) {
+          for (const r of results) r?.bitmap?.close();
+          return;
+        }
+        for (let j = 0; j < cold.length; j++) {
+          const r = results[j];
+          if (!r) continue;
+          const m = cold[j];
+          const canvas = this.paintBatchItemToCanvas(r);
+          if (!canvas) continue;
+          this.stashThumbCanvas(m.cacheKey, canvas);
+          persistThumbCanvas(m.cacheKey, canvas);
+          if (m.card.isConnected && m.card.dataset.rendered !== '1') {
+            this.attachCachedCanvasToCard(m.card, m.cacheKey, canvas);
+          }
+        }
+      } catch (err) {
+        console.warn('[sidebar] renderThumbBatch failed:', err);
+      }
+      scheduleLookahead();
+    })();
   }
 
   private bindListEvents(): void {

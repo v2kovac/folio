@@ -1,0 +1,461 @@
+// Systematized dual-platform torture test suite for Folio (Mac Desktop Chrome + Mac Desktop WebKit + Mobile WebKit).
+// Fails fast on ANY zoom seam/box artifact, scrollWidth/scrollLeft drift, mid-bounce fly-off,
+// deep-page last-page jump, left white-bar bleed, rotated-page dark-track break, or sidebar preview regression.
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import { chromium, webkit } from 'playwright-core';
+import { PDFDocument, StandardFonts } from 'pdf-lib';
+
+const DIST = path.resolve(process.cwd(), 'dist');
+const FREUD_PATH = '/Users/vlad/Downloads/Freud complete Works.pdf';
+const PORT = 4189;
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.wasm': 'application/wasm',
+  '.pdf': 'application/pdf',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.ico': 'image/x-icon',
+};
+
+function findChrome() {
+  for (const p of [
+    process.env.CHROME_PATH,
+    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    '/usr/bin/google-chrome',
+    '/usr/bin/chromium',
+  ]) {
+    if (p && fs.existsSync(p)) return p;
+  }
+  return undefined;
+}
+
+async function buildFallbackLargePdf(pageCount = 600) {
+  const doc = await PDFDocument.create();
+  const font = await doc.embedFont(StandardFonts.Helvetica);
+  for (let i = 0; i < pageCount; i++) {
+    const p = doc.addPage([612, 792]);
+    p.drawText(`Torture Test Page ${i + 1}`, { x: 60, y: 720, size: 22, font });
+    for (let l = 0; l < 18; l++) {
+      p.drawText(`Line ${l + 1}: The quick brown fox jumps over the lazy dog on page ${i + 1}.`, {
+        x: 60,
+        y: 670 - l * 30,
+        size: 11,
+        font,
+      });
+    }
+  }
+  return Buffer.from(await doc.save());
+}
+
+const useFreud = fs.existsSync(FREUD_PATH);
+const testPdfBuffer = useFreud ? fs.readFileSync(FREUD_PATH) : await buildFallbackLargePdf(600);
+const expectedPages = useFreud ? 2076 : 600;
+console.log(`Torture PDF: ${useFreud ? 'Freud complete Works.pdf (2,076 pages)' : 'Synthetic 600-page PDF'}`);
+
+const server = http.createServer((req, res) => {
+  const u = new URL(req.url || '/', `http://127.0.0.1:${PORT}`);
+  if (u.pathname === '/sample.pdf') {
+    res.writeHead(200, { 'Content-Type': 'application/pdf', 'Cache-Control': 'no-store' });
+    res.end(testPdfBuffer);
+    return;
+  }
+  if (u.pathname === '/sw.js') {
+    res.writeHead(404);
+    res.end();
+    return;
+  }
+  const rel = u.pathname === '/' ? 'index.html' : u.pathname.replace(/^\/+/, '');
+  const fp = path.join(DIST, rel);
+  if (!fs.existsSync(fp) || fs.statSync(fp).isDirectory()) {
+    res.writeHead(404);
+    res.end('not found');
+    return;
+  }
+  res.writeHead(200, { 'Content-Type': MIME[path.extname(fp)] || 'application/octet-stream', 'Cache-Control': 'no-store' });
+  fs.createReadStream(fp).pipe(res);
+});
+
+await new Promise((resolve) => server.listen(PORT, '127.0.0.1', resolve));
+const BASE_URL = `http://127.0.0.1:${PORT}/`;
+
+async function openSampleAndRotatePage2(page) {
+  await page.goto(BASE_URL, { waitUntil: 'domcontentloaded' });
+  await page.waitForSelector('[data-sample]');
+  await page.click('[data-sample]');
+  await page.waitForFunction(
+    (n) => Number(document.querySelector('.viewer-stack')?.getAttribute('data-total-pages') || 0) === n,
+    expectedPages,
+    { timeout: 25000 }
+  );
+  await page.waitForFunction(() => document.querySelector('.pdf-page[data-page-index="0"] canvas:not(.is-pending)'));
+  // Rotate page 2 to replicate real mixed/rotated document layout
+  await page.evaluate(() => {
+    const b = document.querySelector('.scroll-page-btn');
+    b?.click();
+    const inp = document.querySelector('.scroll-page-input');
+    if (inp) {
+      inp.value = '2';
+      document.querySelector('.scroll-page-form')?.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    }
+  });
+  await page.waitForTimeout(180);
+  await page.keyboard.press('r');
+  await page.waitForTimeout(220);
+}
+
+async function runMobileWebKitTorture() {
+  const browser = await webkit.launch();
+  const ctx = await browser.newContext({
+    viewport: { width: 390, height: 844 },
+    deviceScaleFactor: 3,
+    isMobile: true,
+    hasTouch: true,
+    colorScheme: 'dark',
+  });
+  const page = await ctx.newPage();
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(String(e)));
+
+  await openSampleAndRotatePage2(page);
+
+  // T4: Rotated page keeps .is-uniform-track & opaque .viewer-window
+  const track = await page.evaluate(() => {
+    const st = document.querySelector('.viewer-stack');
+    const win = document.querySelector('.viewer-window');
+    return {
+      uniform: st?.classList.contains('is-uniform-track'),
+      winBg: win ? getComputedStyle(win).backgroundColor : '',
+    };
+  });
+  assert.equal(track.uniform, true, `[Mobile-WebKit] Rotated page must keep .is-uniform-track`);
+  assert.equal(track.winBg, 'rgb(14, 14, 17)', `[Mobile-WebKit] Dark mode viewer-window must be #0e0e11, got ${track.winBg}`);
+
+  // Jump to Page 200
+  await page.evaluate(() => {
+    document.querySelector('.scroll-page-btn')?.click();
+    const inp = document.querySelector('.scroll-page-input');
+    inp.value = '200';
+    document.querySelector('.scroll-page-form')?.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+  });
+  await page.waitForFunction(() => document.querySelector('.pdf-page[data-page-index="199"] canvas:not(.is-pending)'));
+
+  // T1 + T2 + T3: Rapid oscillating pinch + mid-bounce interruption + zero crop seam + zero scrollWidth/scrollLeft drift!
+  const zoomTorture = await page.evaluate(async () => {
+    const sc = document.querySelector('.viewer-scroll');
+    const st = document.querySelector('.viewer-stack');
+    const r = sc.getBoundingClientRect();
+    const cx = r.left + r.width / 2;
+    const cy = r.top + r.height / 2;
+
+    const fireTouch = (type, pts) => {
+      const ev = new Event(type, { cancelable: true, bubbles: true });
+      const touches = pts.map(([id, x, y]) => ({ identifier: id, target: sc, clientX: x, clientY: y, pageX: x, pageY: y }));
+      Object.defineProperty(ev, 'touches', { value: touches });
+      Object.defineProperty(ev, 'targetTouches', { value: touches });
+      Object.defineProperty(ev, 'changedTouches', { value: touches });
+      sc.dispatchEvent(ev);
+    };
+
+    const violations = [];
+    let sawLiveOverlay = false;
+    let maxScrollWidthDrift = 0;
+    let maxScrollLeftDrift = 0;
+
+    const checkInvariants = (label, baseSW, baseSL, isZoomingOut) => {
+      const swDrift = Math.abs(sc.scrollWidth - baseSW);
+      const slDrift = Math.abs(sc.scrollLeft - baseSL);
+      if (swDrift > maxScrollWidthDrift) maxScrollWidthDrift = swDrift;
+      if (slDrift > maxScrollLeftDrift) maxScrollLeftDrift = slDrift;
+      if (swDrift > 2 || slDrift > 2) {
+        violations.push(`${label}: scroll drift sw=${sc.scrollWidth}(base ${baseSW}) sl=${sc.scrollLeft}(base ${baseSL})`);
+      }
+      if (!st.classList.contains('is-gpu-zooming')) {
+        violations.push(`${label}: .is-gpu-zooming missing during active pinch`);
+      }
+      // Every visible .pinch-sharpen-canvas must cover 100% of its page's visible viewport (0 exposed seam edges!)
+      const viewR = sc.getBoundingClientRect();
+      for (const c of document.querySelectorAll('.pinch-sharpen-canvas')) {
+        sawLiveOverlay = true;
+        const cr = c.getBoundingClientRect();
+        // Find matching page wrapper intersecting the crop
+        const pages = Array.from(document.querySelectorAll('.pdf-page'));
+        const owner = pages.find((p) => {
+          const pr = p.getBoundingClientRect();
+          return Math.min(pr.bottom, cr.bottom) - Math.max(pr.top, cr.top) > 10;
+        });
+        if (owner) {
+          const pr = owner.getBoundingClientRect();
+          const visL = Math.max(viewR.left, pr.left);
+          const visR = Math.min(viewR.right, pr.right);
+          const visT = Math.max(viewR.top, pr.top);
+          const visB = Math.min(viewR.bottom, pr.bottom);
+          if (cr.left > visL + 4 || cr.right < visR - 4 || cr.top > visT + 4 || cr.bottom < visB - 4) {
+            violations.push(`${label}: exposed crop seam! crop=[${Math.round(cr.left)},${Math.round(cr.top)},${Math.round(cr.right)},${Math.round(cr.bottom)}] vis=[${Math.round(visL)},${Math.round(visT)},${Math.round(visR)},${Math.round(visB)}]`);
+          }
+        }
+      }
+      if (isZoomingOut) {
+        // No partial .pdf-crop-canvas should remain mounted during zoom-out
+        for (const c of document.querySelectorAll('.pdf-crop-canvas')) {
+          const swPct = parseFloat(c.style.width || '100');
+          const shPct = parseFloat(c.style.height || '100');
+          if (swPct < 98 || shPct < 98) {
+            violations.push(`${label}: partial host cropCanvas (${swPct}%x${shPct}%) left mounted during zoom-out!`);
+          }
+        }
+      }
+    };
+
+    // Cycle 1: Rapid in -> hold -> rapid reverse out (past minZoom!) -> rapid back in -> out + release
+    const baseSW1 = sc.scrollWidth;
+    const baseSL1 = sc.scrollLeft;
+    fireTouch('touchstart', [[1, cx - 30, cy], [2, cx + 30, cy]]);
+    for (const half of [55, 85, 115, 140]) {
+      fireTouch('touchmove', [[1, cx - half, cy], [2, cx + half, cy]]);
+      await new Promise((res) => setTimeout(res, 30));
+      checkInvariants(`osc_in_${half}`, baseSW1, baseSL1, false);
+    }
+    await new Promise((res) => setTimeout(res, 90));
+    checkInvariants('osc_hold', baseSW1, baseSL1, false);
+    // Reverse rapidly ALL the way OUT past minZoom!
+    for (const half of [90, 45, 22, 12]) {
+      fireTouch('touchmove', [[1, cx - half, cy], [2, cx + half, cy]]);
+      await new Promise((res) => setTimeout(res, 20));
+      checkInvariants(`osc_out_${half}`, baseSW1, baseSL1, half < 28);
+    }
+    // Release -> triggers 190ms rAF bounce! Interrupt mid-bounce at 60ms with a NEW pinch-in!
+    fireTouch('touchend', []);
+    await new Promise((res) => setTimeout(res, 60));
+    fireTouch('touchstart', [[1, cx - 30, cy], [2, cx + 30, cy]]);
+    for (const half of [60, 100]) {
+      fireTouch('touchmove', [[1, cx - half, cy], [2, cx + half, cy]]);
+      await new Promise((res) => setTimeout(res, 25));
+      checkInvariants(`regrab_in_${half}`, baseSW1, baseSL1, false);
+    }
+    // Now reverse out to minZoom and release -> let bounce finish cleanly!
+    for (const half of [40, 14]) {
+      fireTouch('touchmove', [[1, cx - half, cy], [2, cx + half, cy]]);
+      await new Promise((res) => setTimeout(res, 20));
+    }
+    fireTouch('touchend', []);
+    await new Promise((res) => setTimeout(res, 320));
+
+    // Verify page is centered cleanly (zero horizontal fly-off like f_23.jpg!)
+    const viewR = sc.getBoundingClientRect();
+    const p200 = document.querySelector('.pdf-page[data-page-index="199"]')?.getBoundingClientRect();
+    const centerDeltaPx = p200 ? Math.abs((p200.left + p200.right) / 2 - (viewR.left + viewR.right) / 2) : 999;
+    return {
+      sawLiveOverlay,
+      maxScrollWidthDrift,
+      maxScrollLeftDrift,
+      centerDeltaPx: Math.round(centerDeltaPx * 10) / 10,
+      trackRestored: !st.classList.contains('is-gpu-zooming'),
+      leftoverOverlays: document.querySelectorAll('.pinch-sharpen-canvas').length,
+      violations,
+    };
+  });
+
+  assert.equal(zoomTorture.violations.length, 0, `[Mobile-WebKit] Zoom torture violations: ${zoomTorture.violations.join(' | ')}`);
+  assert.equal(zoomTorture.sawLiveOverlay, true, `[Mobile-WebKit] Expected live 1:1 pinch overlay during pinch-in`);
+  assert.ok(zoomTorture.centerDeltaPx <= 2.5, `[Mobile-WebKit] Page off-center after rapid pinch/bounce: ${zoomTorture.centerDeltaPx}px`);
+  assert.equal(zoomTorture.trackRestored, true, `[Mobile-WebKit] .is-gpu-zooming not cleaned up`);
+  assert.equal(zoomTorture.leftoverOverlays, 0, `[Mobile-WebKit] Leftover pinch overlay canvases after release`);
+
+  // T3: Deep-page staggered-lift zoom-out (never jumps to last page!)
+  const deepPage = Math.min(1500, expectedPages - 50);
+  await page.evaluate((pg) => {
+    document.querySelector('.scroll-page-btn')?.click();
+    const inp = document.querySelector('.scroll-page-input');
+    inp.value = String(pg);
+    document.querySelector('.scroll-page-form')?.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+  }, deepPage);
+  await page.waitForTimeout(200);
+  const deepOut = await page.evaluate(async () => {
+    const zin = document.querySelector('[data-m-zoom-in]');
+    for (let i = 0; i < 14; i++) zin.click();
+    await new Promise((r) => setTimeout(r, 150));
+    const sc = document.querySelector('.viewer-scroll');
+    const r = sc.getBoundingClientRect();
+    const cx = r.left + r.width / 2;
+    const cy = r.top + r.height / 2;
+    const fireTouch = (type, pts) => {
+      const ev = new Event(type, { cancelable: true, bubbles: true });
+      const touches = pts.map(([id, x, y]) => ({ identifier: id, target: sc, clientX: x, clientY: y, pageX: x, pageY: y }));
+      Object.defineProperty(ev, 'touches', { value: touches });
+      Object.defineProperty(ev, 'targetTouches', { value: touches });
+      Object.defineProperty(ev, 'changedTouches', { value: touches });
+      sc.dispatchEvent(ev);
+    };
+    fireTouch('touchstart', [[1, cx - 150, cy], [2, cx + 150, cy]]);
+    for (const half of [90, 45, 18]) {
+      fireTouch('touchmove', [[1, cx - half, cy], [2, cx + half, cy]]);
+      await new Promise((res) => setTimeout(res, 20));
+    }
+    // Staggered lift: lift finger 1 ONLY for 90ms, then lift finger 2
+    fireTouch('touchend', [[2, cx + 18, cy]]);
+    await new Promise((res) => setTimeout(res, 90));
+    fireTouch('touchend', []);
+    await new Promise((res) => setTimeout(res, 320));
+    return {
+      badge: document.querySelector('.scroll-page-btn')?.textContent?.trim(),
+      zoom: document.querySelector('[data-m-zoom-fit]')?.textContent?.trim(),
+    };
+  });
+  const landedPage = parseInt(deepOut.badge?.match(/Page (\d+)/)?.[1] || '0', 10);
+  assert.ok(
+    Math.abs(landedPage - deepPage) <= 3,
+    `[Mobile-WebKit] Deep zoom-out jumped off Page ${deepPage}: got ${JSON.stringify(deepOut)}`
+  );
+
+  // T5: Sidebar preview speed (open, +6, +15, cold +55, AND disk-cached reopen!)
+  await page.waitForTimeout(450);
+  const sbStats = await page.evaluate(async () => {
+    const btn = document.querySelector('[data-sidebar-toggle]');
+    const waitAll = async (label) => {
+      const t0 = performance.now();
+      let ready0 = 0;
+      let vis0 = 0;
+      const check0 = Array.from(document.querySelectorAll('.thumb-card')).filter((c) => {
+        const r = c.getBoundingClientRect();
+        return r.bottom > 0 && r.top < innerHeight;
+      });
+      vis0 = check0.length;
+      ready0 = check0.filter((c) => {
+        const cv = c.querySelector('.thumb-canvas:not(.is-pending)');
+        return cv && cv.width > 4;
+      }).length;
+      while (performance.now() - t0 < 2500) {
+        const vis = Array.from(document.querySelectorAll('.thumb-card')).filter((c) => {
+          const r = c.getBoundingClientRect();
+          return r.bottom > 0 && r.top < innerHeight;
+        });
+        if (vis.length > 0 && vis.every((c) => {
+          const cv = c.querySelector('.thumb-canvas:not(.is-pending)');
+          return cv && cv.width > 4;
+        })) break;
+        await new Promise((r) => requestAnimationFrame(r));
+      }
+      return { label, ms: Math.round(performance.now() - t0), vis0, ready0 };
+    };
+    btn.click();
+    const rOpen = await waitAll('open');
+    const list = document.querySelector('.sidebar-list');
+    list.scrollTop += 184 * 6;
+    const r6 = await waitAll('scroll_+6');
+    list.scrollTop += 184 * 60;
+    const rCold = await waitAll('scroll_+60_cold');
+    btn.click();
+    return { rOpen, r6, rCold };
+  });
+  assert.ok(sbStats.rOpen.ms <= 20, `[Mobile-WebKit] Sidebar open too slow: ${JSON.stringify(sbStats)}`);
+  assert.ok(sbStats.r6.ms <= 25, `[Mobile-WebKit] Sidebar scroll +6 too slow: ${JSON.stringify(sbStats)}`);
+  assert.ok(sbStats.rCold.ms <= 90, `[Mobile-WebKit] Sidebar cold batch scroll too slow: ${JSON.stringify(sbStats)}`);
+  assert.equal(errors.length, 0, `[Mobile-WebKit] Page errors: ${errors.join('; ')}`);
+
+  await browser.close();
+  console.log(`PASS [Mobile-WebKit-3x-Dark] zoom=${JSON.stringify(zoomTorture)} deepOut=${JSON.stringify(deepOut)} sb=${JSON.stringify(sbStats)}`);
+}
+
+async function runMacDesktopTorture(name, browserType, launchOpts = {}) {
+  const browser = await browserType.launch(launchOpts);
+  const ctx = await browser.newContext({
+    viewport: { width: 1440, height: 900 },
+    deviceScaleFactor: 2,
+    colorScheme: 'dark',
+  });
+  const page = await ctx.newPage();
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(String(e)));
+
+  await openSampleAndRotatePage2(page);
+
+  const track = await page.evaluate(() => ({
+    uniform: document.querySelector('.viewer-stack')?.classList.contains('is-uniform-track'),
+    winBg: getComputedStyle(document.querySelector('.viewer-window')).backgroundColor,
+    stackOverflow: getComputedStyle(document.querySelector('.viewer-stack')).overflow,
+  }));
+  assert.equal(track.uniform, true, `[${name}] Rotated page must keep .is-uniform-track`);
+  assert.equal(track.winBg, 'rgb(14, 14, 17)', `[${name}] Dark viewer-window bg mismatch`);
+  assert.ok(track.stackOverflow.includes('clip') || track.stackOverflow.includes('hidden'), `[${name}] stack must isolate overflow`);
+
+  // Jump to Page 200 and torture rapid ctrl+wheel in -> out -> in -> out
+  await page.evaluate(() => {
+    document.querySelector('.scroll-page-btn')?.click();
+    const inp = document.querySelector('.scroll-page-input');
+    inp.value = '200';
+    document.querySelector('.scroll-page-form')?.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+  });
+  await page.waitForFunction(() => document.querySelector('.pdf-page[data-page-index="199"] canvas:not(.is-pending)'));
+
+  const macWheel = await page.evaluate(async () => {
+    const sc = document.querySelector('.viewer-scroll');
+    const r = sc.getBoundingClientRect();
+    const cx = r.left + r.width / 2;
+    const cy = r.top + r.height / 2;
+    const baseSW = sc.scrollWidth;
+    const baseSL = sc.scrollLeft;
+    let maxDrift = 0;
+    let sawOverlay = false;
+    for (let i = 0; i < 8; i++) {
+      sc.dispatchEvent(new WheelEvent('wheel', { ctrlKey: true, deltaY: -14, clientX: cx, clientY: cy, cancelable: true, bubbles: true }));
+      await new Promise((res) => setTimeout(res, 14));
+      maxDrift = Math.max(maxDrift, Math.abs(sc.scrollWidth - baseSW), Math.abs(sc.scrollLeft - baseSL));
+    }
+    await new Promise((res) => setTimeout(res, 65));
+    sawOverlay = document.querySelectorAll('.pinch-sharpen-canvas').length > 0;
+    // Reverse rapidly out in the same gesture!
+    for (let i = 0; i < 12; i++) {
+      sc.dispatchEvent(new WheelEvent('wheel', { ctrlKey: true, deltaY: 16, clientX: cx, clientY: cy, cancelable: true, bubbles: true }));
+      await new Promise((res) => setTimeout(res, 10));
+      maxDrift = Math.max(maxDrift, Math.abs(sc.scrollWidth - baseSW), Math.abs(sc.scrollLeft - baseSL));
+    }
+    const overlayAfterReverse = document.querySelectorAll('.pinch-sharpen-canvas').length;
+    await new Promise((res) => setTimeout(res, 180));
+    const p200 = document.querySelector('.pdf-page[data-page-index="199"]')?.getBoundingClientRect();
+    const centerDelta = p200 ? Math.abs((p200.left + p200.right) / 2 - (r.left + r.right) / 2) : 999;
+    return { maxDrift, sawOverlay, overlayAfterReverse, centerDelta: Math.round(centerDelta * 10) / 10 };
+  });
+  assert.ok(macWheel.maxDrift <= 1, `[${name}] ScrollWidth/ScrollLeft drifted during wheel zoom: ${JSON.stringify(macWheel)}`);
+  assert.equal(macWheel.sawOverlay, true, `[${name}] Expected live 1:1 overlay on Mac wheel zoom-in`);
+  assert.equal(macWheel.overlayAfterReverse, 0, `[${name}] Reversing to zoom-out must drop live crop immediately to prevent seams`);
+  assert.ok(macWheel.centerDelta <= 2.5, `[${name}] Page off-center after Mac wheel reversal: ${JSON.stringify(macWheel)}`);
+
+  // Sidebar cold batch scroll on Mac Desktop
+  const sbMac = await page.evaluate(async () => {
+    const list = document.querySelector('.sidebar-list');
+    const t0 = performance.now();
+    list.scrollTop = 184 * 500;
+    while (performance.now() - t0 < 2000) {
+      const vis = Array.from(document.querySelectorAll('.thumb-card')).filter((c) => {
+        const r = c.getBoundingClientRect();
+        return r.bottom > 0 && r.top < innerHeight;
+      });
+      if (vis.length > 0 && vis.every((c) => {
+        const cv = c.querySelector('.thumb-canvas:not(.is-pending)');
+        return cv && cv.width > 4;
+      })) break;
+      await new Promise((r) => requestAnimationFrame(r));
+    }
+    return { coldBatchMs: Math.round(performance.now() - t0) };
+  });
+  assert.ok(sbMac.coldBatchMs <= 80, `[${name}] Mac sidebar cold batch too slow: ${JSON.stringify(sbMac)}`);
+  assert.equal(errors.length, 0, `[${name}] Page errors: ${errors.join('; ')}`);
+
+  await browser.close();
+  console.log(`PASS [${name}] wheel=${JSON.stringify(macWheel)} sb=${JSON.stringify(sbMac)}`);
+}
+
+try {
+  await runMobileWebKitTorture();
+  const chromePath = findChrome();
+  await runMacDesktopTorture('Mac-Chrome-2x-Dark', chromium, chromePath ? { executablePath: chromePath } : {});
+  await runMacDesktopTorture('Mac-WebKit-2x-Dark', webkit);
+  console.log('\nALL DUAL-PLATFORM TORTURE TESTS PASSED!');
+} finally {
+  server.close();
+}
