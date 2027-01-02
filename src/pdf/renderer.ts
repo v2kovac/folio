@@ -14,6 +14,7 @@ interface WorkerJob {
 
 interface LoadedDocInfo {
   numPages: number;
+  pageSizes?: Record<number, { width: number; height: number; baseRotation: number }>;
 }
 
 let sharedWorker: Worker | null = null;
@@ -136,7 +137,7 @@ export function loadPdfBuffer(docId: string, buffer: ArrayBuffer): Promise<Loade
   const copy = buffer.slice(0);
   const promise = callWorker<LoadedDocInfo>(
     'loadDoc',
-    { docId, buffer: copy },
+    { docId, buffer: copy, eagerPages: [0, 1] },
     { priority: true, transfer: [copy] }
   ).catch((err) => {
     docCache.delete(docId);
@@ -146,9 +147,17 @@ export function loadPdfBuffer(docId: string, buffer: ArrayBuffer): Promise<Loade
   return promise;
 }
 
-export function loadPdfDocument(doc: DocRecord, srcId: string): Promise<LoadedDocInfo> {
+export function loadPdfDocument(doc: DocRecord, srcId: string, eagerPages?: number[]): Promise<LoadedDocInfo> {
   const existing = docCache.get(srcId);
-  if (existing) return existing;
+  if (existing) {
+    if (!eagerPages?.length) return existing;
+    return existing.then((info) => {
+      if (info.pageSizes && eagerPages.every((p) => p in info.pageSizes!)) {
+        return info;
+      }
+      return callWorker<LoadedDocInfo>('loadDoc', { docId: srcId, eagerPages }, { priority: true });
+    });
+  }
 
   const isOpfs = Boolean(doc.opfsSources?.includes(srcId));
   const memBuf = doc.sourceDocs[srcId];
@@ -158,6 +167,7 @@ export function loadPdfDocument(doc: DocRecord, srcId: string): Promise<LoadedDo
 
   let transfer: Transferable[] | undefined;
   const payload: Record<string, unknown> = { docId: srcId };
+  if (eagerPages?.length) payload.eagerPages = eagerPages;
   if (isOpfs) {
     // Zero-copy OPFS byte-range open inside worker via FPDF_LoadCustomDocument!
     payload.opfsKey = srcId;

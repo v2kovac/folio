@@ -264,6 +264,10 @@ class AppStore {
     this.emit('doc');
   }
 
+  get needsInitialSave(): boolean {
+    return this.pendingInitialSave;
+  }
+
   flushInitialSave(precomputedThumb?: string): void {
     if (!this.pendingInitialSave || !this.doc) return;
     this.pendingInitialSave = false;

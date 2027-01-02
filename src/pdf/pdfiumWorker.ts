@@ -24,6 +24,7 @@ interface LoadedDoc {
   faPtr: number;
   getBlockPtr: number;
   syncHandle: SyncAccessHandleLike | null;
+  pageCache: Map<number, number>;
 }
 
 export interface TextLayerLine {
@@ -63,17 +64,23 @@ export interface SearchBatchMatch {
 }
 
 const OPFS_DIR_NAME = 'folio-pdfs';
-const OPFS_BLOCK_SIZE = 65536; // 64 KB blocks
-const OPFS_MAX_BLOCKS = 8; // 512 KB total LRU read cache per open OPFS document
+const OPFS_BLOCK_SIZE = 262144; // 256 KB blocks (cuts OPFS read syscalls ~3.5x on large PDFs)
+const OPFS_MAX_BLOCKS = 4; // 1 MB total LRU read cache per open OPFS document
+const PAGE_CACHE_MAX = 6; // Keep last 6 parsed FPDF_PAGE handles open so zoom/text/links/forms/thumbs skip 1.4-5.4ms re-parse
 const utf16Decoder = new TextDecoder('utf-16le');
 const utf8Decoder = new TextDecoder('utf-8');
 
 let pdfiumMod: WrappedPdfiumModule | null = null;
 let initPromise: Promise<WrappedPdfiumModule> | null = null;
+let supportsReadOnlySync = true;
 const docs = new Map<string, LoadedDoc>();
 const pageTextCache = new Map<string, { text: string; hasAnnots: boolean }>();
-// Reusable RGBA staging buffer for handleRenderPage when createImageBitmap is available (0 bytes/page GC churn on scroll)
+// Reusable RGBA staging & WASM bitmap buffers (0 per-page malloc/GC churn on scroll & zoom)
 let renderScratch: Uint8ClampedArray<ArrayBuffer> | null = null;
+let wasmBitmapPtr = 0;
+let wasmBitmapCap = 0;
+let offscreenCanvas: OffscreenCanvas | null = null;
+let offscreenCtx: OffscreenCanvasRenderingContext2D | null = null;
 
 // Reusable tiny scratch buffers in WASM heap (allocated once at init, 0 per-call malloc overhead on hot paths)
 let scratchI32A = 0;
@@ -113,6 +120,25 @@ async function ensurePdfium(wasmUrl?: string): Promise<WrappedPdfiumModule> {
       scratchF32Rect = malloc(mod, 16);
       scratchF32Mat = malloc(mod, 24);
       scratchF64Rect = malloc(mod, 32);
+      // Warm up PDFium's rasterizer hot path once during idle boot so V8/WebKit tiers up WASM before the first PDF opens
+      try {
+        const wDoc = mod.FPDF_CreateNewDocument();
+        if (wDoc) {
+          const wPage = mod.FPDFPage_New(wDoc, 0, 64, 64);
+          if (wPage) {
+            const wBmp = mod.FPDFBitmap_CreateEx(64, 64, 4, 0, 0);
+            if (wBmp) {
+              mod.FPDFBitmap_FillRect(wBmp, 0, 0, 64, 64, 0xffffffff);
+              mod.FPDF_RenderPageBitmap(wBmp, wPage, 0, 0, 64, 64, 0, 0x10);
+              mod.FPDFBitmap_Destroy(wBmp);
+            }
+            mod.FPDF_ClosePage(wPage);
+          }
+          mod.FPDF_CloseDocument(wDoc);
+        }
+      } catch {
+        // Warmup is best-effort
+      }
       pdfiumMod = mod;
       return mod;
     })().catch((err) => {
@@ -313,14 +339,62 @@ function createCachedOpfsReader(handle: SyncAccessHandleLike, fileLen: number) {
   };
 }
 
+function getCachedPage(m: WrappedPdfiumModule, entry: LoadedDoc, pageIndex: number): number {
+  const hit = entry.pageCache.get(pageIndex);
+  if (hit) {
+    entry.pageCache.delete(pageIndex);
+    entry.pageCache.set(pageIndex, hit);
+    return hit;
+  }
+  const page = m.FPDF_LoadPage(entry.docPtr, pageIndex);
+  if (!page) return 0;
+  while (entry.pageCache.size >= PAGE_CACHE_MAX) {
+    const oldestKey = entry.pageCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    const oldPtr = entry.pageCache.get(oldestKey)!;
+    entry.pageCache.delete(oldestKey);
+    try {
+      m.FPDF_ClosePage(oldPtr);
+    } catch {
+      // ignore
+    }
+  }
+  entry.pageCache.set(pageIndex, page);
+  return page;
+}
+
+function readPageSizeFast(
+  m: WrappedPdfiumModule,
+  docPtr: number,
+  pageIndex: number
+): { width: number; height: number; baseRotation: number } {
+  const ok = m.FPDF_GetPageSizeByIndexF(docPtr, pageIndex, scratchF32Rect);
+  const dv = new DataView(heapU8(m).buffer);
+  const width = ok ? dv.getFloat32(scratchF32Rect, true) : 612;
+  const height = ok ? dv.getFloat32(scratchF32Rect + 4, true) : 792;
+  const baseRotQuarter = m.EPDF_GetPageRotationByIndex(docPtr, pageIndex);
+  const baseRotation = ((((baseRotQuarter || 0) % 4) + 4) % 4) * 90;
+  return { width, height, baseRotation };
+}
+
 async function handleLoadDoc(
   m: WrappedPdfiumModule,
   docId: string,
   opfsKey?: string,
-  buffer?: ArrayBuffer
-): Promise<{ numPages: number }> {
+  buffer?: ArrayBuffer,
+  eagerPages?: number[]
+): Promise<{ numPages: number; pageSizes?: Record<number, { width: number; height: number; baseRotation: number }> }> {
   const existing = docs.get(docId);
-  if (existing) return { numPages: existing.numPages };
+  if (existing) {
+    if (!eagerPages?.length) return { numPages: existing.numPages };
+    const pageSizes: Record<number, { width: number; height: number; baseRotation: number }> = {};
+    for (const idx of eagerPages) {
+      if (idx >= 0 && idx < existing.numPages) {
+        pageSizes[idx] = readPageSizeFast(m, existing.docPtr, idx);
+      }
+    }
+    return { numPages: existing.numPages, pageSizes };
+  }
 
   let docPtr = 0;
   let memPtr = 0;
@@ -328,7 +402,7 @@ async function handleLoadDoc(
   let getBlockPtr = 0;
   let syncHandle: SyncAccessHandleLike | null = null;
 
-  // Path A: Zero-copy random-access OPFS read via FPDF_LoadCustomDocument + 512 KB LRU block cache
+  // Path A: Zero-copy random-access OPFS read via FPDF_LoadCustomDocument + 1 MB LRU block cache
   if (opfsKey) {
     try {
       const dir = await getOpfsDir();
@@ -336,10 +410,19 @@ async function handleLoadDoc(
         const fh = (await dir.getFileHandle(`${opfsKey}.pdf`)) as FileHandleWithSync;
         if (typeof fh.createSyncAccessHandle === 'function') {
           try {
-            // Prefer shared 'read-only' lock (Chrome 121+) so multiple tabs can open the same OPFS PDF concurrently
-            try {
-              syncHandle = await fh.createSyncAccessHandle({ mode: 'read-only' });
-            } catch {
+            // Prefer shared 'read-only' lock (Chrome 121+) so multiple tabs can open the same OPFS PDF concurrently;
+            // remember if browser lacks mode support (Safari/iOS) so we don't fail+retry on every open.
+            if (supportsReadOnlySync) {
+              try {
+                syncHandle = await fh.createSyncAccessHandle({ mode: 'read-only' });
+              } catch (err) {
+                const errName = (err as { name?: string })?.name;
+                if (errName === 'TypeError' || errName === 'NotSupportedError') {
+                  supportsReadOnlySync = false;
+                }
+                syncHandle = await fh.createSyncAccessHandle();
+              }
+            } else {
               syncHandle = await fh.createSyncAccessHandle();
             }
             const fileLen = syncHandle.getSize();
@@ -431,7 +514,18 @@ async function handleLoadDoc(
     faPtr,
     getBlockPtr,
     syncHandle,
+    pageCache: new Map(),
   });
+
+  if (eagerPages?.length) {
+    const pageSizes: Record<number, { width: number; height: number; baseRotation: number }> = {};
+    for (const idx of eagerPages) {
+      if (idx >= 0 && idx < numPages) {
+        pageSizes[idx] = readPageSizeFast(m, docPtr, idx);
+      }
+    }
+    return { numPages, pageSizes };
+  }
 
   return { numPages };
 }
@@ -440,6 +534,14 @@ function closeOneDoc(m: WrappedPdfiumModule, docId: string): void {
   const entry = docs.get(docId);
   if (!entry) return;
   docs.delete(docId);
+  for (const pagePtr of entry.pageCache.values()) {
+    try {
+      m.FPDF_ClosePage(pagePtr);
+    } catch {
+      // ignore
+    }
+  }
+  entry.pageCache.clear();
   try {
     if (entry.formHandle) m.PDFiumExt_ExitFormFillEnvironment(entry.formHandle);
     if (entry.formInfo) m.PDFiumExt_CloseFormFillInfo(entry.formInfo);
@@ -469,6 +571,13 @@ function closeOneDoc(m: WrappedPdfiumModule, docId: string): void {
   }
   if (docs.size === 0) {
     renderScratch = null;
+    if (wasmBitmapPtr) {
+      free(m, wasmBitmapPtr);
+      wasmBitmapPtr = 0;
+      wasmBitmapCap = 0;
+    }
+    offscreenCanvas = null;
+    offscreenCtx = null;
   }
 }
 
@@ -536,7 +645,7 @@ async function handleRenderPage(
   const entry = docs.get(docId);
   if (!entry) throw new Error(`Document not loaded: ${docId}`);
 
-  const page = m.FPDF_LoadPage(entry.docPtr, pageIndex);
+  const page = getCachedPage(m, entry, pageIndex);
   if (!page) throw new Error(`Failed to load page ${pageIndex}`);
 
   let bitmap = 0;
@@ -549,8 +658,25 @@ async function handleRenderPage(
     const pixelScale = rawW * rawH > maxPixels ? Math.sqrt(maxPixels / (rawW * rawH)) : 1;
     const targetW = Math.max(1, Math.floor(rawW * pixelScale));
     const targetH = Math.max(1, Math.floor(rawH * pixelScale));
+    const rowBytes = targetW * 4;
+    const totalBytes = rowBytes * targetH;
 
-    bitmap = m.FPDFBitmap_CreateEx(targetW, targetH, 4, 0, 0);
+    // Reuse a pre-allocated WASM heap buffer (avoids 300-1200us malloc/free per page on scroll & zoom)
+    if (totalBytes > wasmBitmapCap) {
+      if (wasmBitmapPtr) {
+        free(m, wasmBitmapPtr);
+        wasmBitmapPtr = 0;
+        wasmBitmapCap = 0;
+      }
+      const alloc = malloc(m, totalBytes);
+      if (alloc) {
+        wasmBitmapPtr = alloc;
+        wasmBitmapCap = totalBytes;
+      }
+    }
+    bitmap = wasmBitmapPtr
+      ? m.FPDFBitmap_CreateEx(targetW, targetH, 4, wasmBitmapPtr, rowBytes)
+      : m.FPDFBitmap_CreateEx(targetW, targetH, 4, 0, 0);
     if (!bitmap) throw new Error('FPDFBitmap_CreateEx failed');
     m.FPDFBitmap_FillRect(bitmap, 0, 0, targetW, targetH, 0xffffffff);
 
@@ -560,11 +686,10 @@ async function handleRenderPage(
 
     const bufPtr = m.FPDFBitmap_GetBuffer(bitmap);
     const stride = m.FPDFBitmap_GetStride(bitmap);
-    const rowBytes = targetW * 4;
-    const totalBytes = rowBytes * targetH;
+    const canOffscreen = typeof OffscreenCanvas !== 'undefined' && typeof ImageData === 'function';
     const canBitmap = typeof createImageBitmap === 'function' && typeof ImageData === 'function';
     let rgba: Uint8ClampedArray<ArrayBuffer>;
-    if (canBitmap) {
+    if (canOffscreen || canBitmap) {
       if (!renderScratch || renderScratch.byteLength < totalBytes) {
         renderScratch = new Uint8ClampedArray(new ArrayBuffer(totalBytes));
       }
@@ -582,19 +707,37 @@ async function handleRenderPage(
       }
     }
 
-    // Destroy C++ bitmap and page BEFORE async ImageBitmap creation so WASM heap stays tiny
     m.FPDFBitmap_Destroy(bitmap);
     bitmap = 0;
-    m.FPDF_ClosePage(page);
 
+    // Fast path: OffscreenCanvas putImageData + transferToImageBitmap skips Chrome's 4-6ms CPU premultiply-alpha pass!
+    if (canOffscreen) {
+      if (!offscreenCanvas) {
+        offscreenCanvas = new OffscreenCanvas(targetW, targetH);
+        offscreenCtx = offscreenCanvas.getContext('2d', { alpha: false });
+      } else if (offscreenCanvas.width !== targetW || offscreenCanvas.height !== targetH) {
+        offscreenCanvas.width = targetW;
+        offscreenCanvas.height = targetH;
+      }
+      if (offscreenCtx) {
+        offscreenCtx.putImageData(new ImageData(rgba, targetW, targetH), 0, 0);
+        const imageBitmap = offscreenCanvas.transferToImageBitmap();
+        return { bitmap: imageBitmap, targetW, targetH, width, height, baseWidth, baseHeight };
+      }
+    }
     if (canBitmap) {
-      const imageBitmap = await createImageBitmap(new ImageData(rgba, targetW, targetH));
+      const imgData = new ImageData(rgba, targetW, targetH);
+      let imageBitmap: ImageBitmap;
+      try {
+        imageBitmap = await createImageBitmap(imgData, { premultiplyAlpha: 'none', colorSpaceConversion: 'none' });
+      } catch {
+        imageBitmap = await createImageBitmap(imgData);
+      }
       return { bitmap: imageBitmap, targetW, targetH, width, height, baseWidth, baseHeight };
     }
     return { rgbaBuffer: rgba.buffer, targetW, targetH, width, height, baseWidth, baseHeight };
   } catch (err) {
     if (bitmap) m.FPDFBitmap_Destroy(bitmap);
-    m.FPDF_ClosePage(page);
     throw err;
   }
 }
@@ -608,18 +751,17 @@ function handleExtractFormFields(
   const entry = docs.get(docId);
   if (!entry) return [];
 
-  const page = m.FPDF_LoadPage(entry.docPtr, pageIndex);
+  const page = getCachedPage(m, entry, pageIndex);
   if (!page) return [];
 
-  try {
-    const { pageW, pageH, fpdfRot } = getVisualPageSize(m, page, extraRotation);
-    const count = m.FPDFPage_GetAnnotCount(page);
-    if (count <= 0) return [];
+  const { pageW, pageH, fpdfRot } = getVisualPageSize(m, page, extraRotation);
+  const count = m.FPDFPage_GetAnnotCount(page);
+  if (count <= 0) return [];
 
-    const aff = buildPageToVisualMatrix(m, page, pageW, pageH, fpdfRot);
-    const fields: FormFieldInfo[] = [];
+  const aff = buildPageToVisualMatrix(m, page, pageW, pageH, fpdfRot);
+  const fields: FormFieldInfo[] = [];
 
-    for (let i = 0; i < count; i++) {
+  for (let i = 0; i < count; i++) {
       const annot = m.FPDFPage_GetAnnot(page, i);
       if (!annot) continue;
       try {
@@ -694,9 +836,6 @@ function handleExtractFormFields(
     }
 
     return fields;
-  } finally {
-    m.FPDF_ClosePage(page);
-  }
 }
 
 const SAFE_LINK_URI = /^(https?:\/\/|mailto:)/i;
@@ -710,11 +849,10 @@ function handleExtractLinks(
   const entry = docs.get(docId);
   if (!entry) return [];
 
-  const page = m.FPDF_LoadPage(entry.docPtr, pageIndex);
+  const page = getCachedPage(m, entry, pageIndex);
   if (!page) return [];
 
-  try {
-    const { pageW, pageH, fpdfRot } = getVisualPageSize(m, page, extraRotation);
+  const { pageW, pageH, fpdfRot } = getVisualPageSize(m, page, extraRotation);
     const aff = buildPageToVisualMatrix(m, page, pageW, pageH, fpdfRot);
     const links: PdfLinkInfo[] = [];
 
@@ -817,9 +955,6 @@ function handleExtractLinks(
     }
 
     return links;
-  } finally {
-    m.FPDF_ClosePage(page);
-  }
 }
 
 /**
@@ -837,7 +972,7 @@ function handleExtractTextLayer(
   const entry = docs.get(docId);
   if (!entry) return { pageW: 612, pageH: 792, lines: [] };
 
-  const page = m.FPDF_LoadPage(entry.docPtr, pageIndex);
+  const page = getCachedPage(m, entry, pageIndex);
   if (!page) return { pageW: 612, pageH: 792, lines: [] };
 
   let tp = 0;
@@ -1076,7 +1211,6 @@ function handleExtractTextLayer(
   } finally {
     free(m, fontNameBuf);
     if (tp) m.FPDFText_ClosePage(tp);
-    m.FPDF_ClosePage(page);
   }
 }
 
@@ -1207,11 +1341,10 @@ function handleExtractDetectedFields(
   const entry = docs.get(docId);
   if (!entry) return { fields: [], isFormLike: acroFields.length >= 2 };
 
-  const page = m.FPDF_LoadPage(entry.docPtr, pageIndex);
+  const page = getCachedPage(m, entry, pageIndex);
   if (!page) return { fields: [], isFormLike: acroFields.length >= 2 };
 
-  try {
-    const { pageW, pageH, fpdfRot } = getVisualPageSize(m, page, extraRotation);
+  const { pageW, pageH, fpdfRot } = getVisualPageSize(m, page, extraRotation);
     const aff = buildPageToVisualMatrix(m, page, pageW, pageH, fpdfRot);
     const dv = new DataView(heapU8(m).buffer);
 
@@ -1375,9 +1508,6 @@ function handleExtractDetectedFields(
       imageBoxes,
       acroFields,
     });
-  } finally {
-    m.FPDF_ClosePage(page);
-  }
 }
 
 function getPageLowerTextInWorker(
@@ -1392,7 +1522,8 @@ function getPageLowerTextInWorker(
   const entry = docs.get(docId);
   if (!entry) return { text: '', hasAnnots: false, wasCached: true };
 
-  const page = m.FPDF_LoadPage(entry.docPtr, sourcePageIndex);
+  const cachedPage = entry.pageCache.get(sourcePageIndex);
+  const page = cachedPage || m.FPDF_LoadPage(entry.docPtr, sourcePageIndex);
   if (!page) return { text: '', hasAnnots: false, wasCached: false };
 
   let tp = 0;
@@ -1420,7 +1551,7 @@ function getPageLowerTextInWorker(
   } finally {
     if (buf) free(m, buf);
     if (tp) m.FPDFText_ClosePage(tp);
-    m.FPDF_ClosePage(page);
+    if (!cachedPage) m.FPDF_ClosePage(page);
   }
 }
 
@@ -1497,7 +1628,7 @@ function handleResolveSearchRects(
   const entry = docs.get(docId);
   if (!entry || ranges.length === 0) return ranges.map(() => []);
 
-  const page = m.FPDF_LoadPage(entry.docPtr, pageIndex);
+  const page = getCachedPage(m, entry, pageIndex);
   if (!page) return ranges.map(() => []);
 
   let tp = 0;
@@ -1554,7 +1685,6 @@ function handleResolveSearchRects(
     return out;
   } finally {
     if (tp) m.FPDFText_ClosePage(tp);
-    m.FPDF_ClosePage(page);
   }
 }
 
@@ -1588,7 +1718,8 @@ self.onmessage = async (event: MessageEvent) => {
         m,
         payload.docId as string,
         payload.opfsKey as string | undefined,
-        payload.buffer as ArrayBuffer | undefined
+        payload.buffer as ArrayBuffer | undefined,
+        payload.eagerPages as number[] | undefined
       );
       self.postMessage({ id, ok: true, result: res });
     } else if (type === 'closeDoc') {

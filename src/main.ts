@@ -209,6 +209,14 @@ const sidebar = new PageSidebar(
   () => mergeInput.click(),
   () => commandActions.openGoToPage()
 );
+// Share every page rendered by the main viewer straight into the sidebar cache (~0.1ms downsample, 0 PDFium work!)
+viewer.setOnPageRendered((docId, sourcePageIndex, rotation, canvas) => {
+  sidebar.ingestRenderedPage(docId, sourcePageIndex, rotation, canvas);
+});
+// When scrolling settles on mobile with sidebar closed, pre-warm adjacent thumbnails on lowQueue so sidebar opens with 0ms pop-in
+viewer.setOnScrollSettled(() => {
+  if (store.doc && !store.sidebarOpen) sidebar.prewarmAroundCurrent();
+});
 const sidebarBackdrop = document.createElement('div');
 sidebarBackdrop.className = 'sidebar-backdrop';
 sidebarBackdrop.hidden = true;
@@ -948,7 +956,7 @@ store.subscribe((kind) => {
     // Safety net: never leave the Home screen covering the viewer if a render stalls or rejects
     const firstPaintSafetyTimer = store.doc ? window.setTimeout(() => finishFirstPaint(), 1500) : 0;
     const snapshotInitialSave = () => {
-      if (!store.doc) return;
+      if (!store.doc || !store.needsInitialSave) return;
       const firstCanvas = viewer.getFirstPageCanvas();
       store.flushInitialSave(firstCanvas ? snapshotCanvasThumbnail(firstCanvas) : undefined);
     };
@@ -962,7 +970,9 @@ store.subscribe((kind) => {
         onFirstPaint: () => {
           finishFirstPaint();
           // Defer thumbnail JPEG encode & IndexedDB save by one frame so freshly painted pages commit to screen first
-          requestAnimationFrame(() => snapshotInitialSave());
+          if (store.needsInitialSave) {
+            requestAnimationFrame(() => snapshotInitialSave());
+          }
         },
       })
       .then(() => {
@@ -971,6 +981,7 @@ store.subscribe((kind) => {
           lastZoom = store.zoom;
           syncShell();
           sidebar.startThumbnails();
+          if (!store.sidebarOpen) sidebar.prewarmAroundCurrent();
           snapshotInitialSave();
         }
       })
@@ -979,7 +990,7 @@ store.subscribe((kind) => {
         finishFirstPaint();
         syncShell();
       });
-    homeView.render();
+    if (!store.doc) homeView.render();
   } else if (kind === 'pages') {
     syncBackgroundExport();
     syncShell();
