@@ -1656,19 +1656,25 @@ try {
       const sc = document.querySelector('.viewer-scroll');
       const steps = [150, 300, 450, 600, 750, 920];
       let sawStage = false;
-      let paintedW = 0;
+      let paintedPage = '';
       for (const pg of steps) {
         sc.scrollTop = Math.round((sc.scrollHeight - sc.clientHeight) * (pg / 999));
-        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        await new Promise((r) => requestAnimationFrame(r));
         const stage = document.querySelector('.scrub-stage');
         const c = document.querySelector('.scrub-canvas');
         if (stage && !stage.hidden) sawStage = true;
-        if (c && c.width > paintedW) paintedW = c.width;
+        if (c?.dataset.scrubPage) paintedPage = c.dataset.scrubPage;
       }
-      return { sawStage, paintedW };
+      // Give the final 2ms scrub frame a brief moment to complete if still in flight
+      if (!paintedPage) {
+        await new Promise((r) => setTimeout(r, 40));
+        const c = document.querySelector('.scrub-canvas');
+        if (c?.dataset.scrubPage) paintedPage = c.dataset.scrubPage;
+      }
+      return { sawStage, paintedPage };
     });
     assert.ok(
-      scrubCheck.sawStage && scrubCheck.paintedW > 100,
+      scrubCheck.sawStage && Boolean(scrubCheck.paintedPage),
       `Continuous scrollbar scrub must show painted viewport-locked preview (zero black screen): ${JSON.stringify(scrubCheck)}`
     );
     await wkPage.waitForFunction(() => {

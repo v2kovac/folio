@@ -85,6 +85,8 @@ export class DocumentViewer {
   private scrubTargetIndex = -1;
   private scrubHideSafetyTimer: number | null = null;
   private fastScrubStreak = 0;
+  private lastFastFrameAt = 0;
+  private lastScrollY = 0;
   private pageBadgeEditing = false;
   private pageBadgeInitialValue = '';
   private pageBadgeTimer: number | null = null;
@@ -221,7 +223,6 @@ export class DocumentViewer {
     this.bindStackInteractions();
     this.bindTouchZoom();
 
-    let lastScrollY = 0;
     this.el.addEventListener(
       'scroll',
       () => {
@@ -233,15 +234,17 @@ export class DocumentViewer {
           this.scrollRaf = requestAnimationFrame(() => {
             this.scrollRaf = null;
             const curY = this.el.scrollTop;
-            const deltaY = curY - lastScrollY;
+            const deltaY = curY - this.lastScrollY;
             const velocity = Math.abs(deltaY);
             if (deltaY !== 0) this.scrollDir = deltaY > 0 ? 1 : -1;
-            lastScrollY = curY;
+            this.lastScrollY = curY;
 
             const now = performance.now();
             const isFastFrame = velocity >= 200;
             if (isFastFrame) {
-              this.fastScrubStreak++;
+              // Only count consecutive fast frames within 120ms as a continuous scrollbar drag
+              this.fastScrubStreak = now - this.lastFastFrameAt <= 120 ? this.fastScrubStreak + 1 : 1;
+              this.lastFastFrameAt = now;
               this.scrubPausedUntil = now + 200;
               this.fastScrubUntil = now + 130;
             } else {
@@ -298,7 +301,7 @@ export class DocumentViewer {
           this.cancelOffscreenPendingRenders();
           this.renderVisiblePages(true, false);
           this.scheduleSaveViewState();
-        }, 65);
+        }, this.scrubStageActive ? 110 : 75);
       },
       { passive: true }
     );
@@ -356,6 +359,7 @@ export class DocumentViewer {
       const ctx = this.scrubCanvas.getContext('2d', { alpha: false });
       if (ctx) {
         ctx.drawImage(cached.canvas, 0, 0);
+        this.scrubCanvas.dataset.scrubPage = String(pageIndex);
         this.scrubRenderedKey = key;
         return;
       }
@@ -389,6 +393,7 @@ export class DocumentViewer {
           { lane: 'high', lifo: true, dpr: 1, maxPixels: 85_000 }
         );
         if (res.completed && this.scrubStageActive) {
+          this.scrubCanvas.dataset.scrubPage = String(idx);
           this.scrubRenderedKey = key;
         }
         // If user moved to a newer page while this 2ms render ran, loop immediately for the latest page!
@@ -1289,6 +1294,8 @@ export class DocumentViewer {
     const targetTop = Math.max(0, this.getPageTop(host.index) + yOffset - 20);
     this.syncWindow(false, targetTop);
     this.el.scrollTop = targetTop;
+    this.lastScrollY = this.el.scrollTop;
+    this.fastScrubStreak = 0;
     this.cancelOffscreenPendingRenders();
     store.setCurrentPage(index);
     this.renderVisiblePages();
@@ -1772,6 +1779,8 @@ export class DocumentViewer {
       );
       this.syncWindow(false, targetTop, zoom);
       this.el.scrollTop = targetTop;
+      this.lastScrollY = this.el.scrollTop;
+      this.fastScrubStreak = 0;
       const pageLeft = anchorHost.wrapper.offsetLeft;
       const pageW = anchorHost.wrapper.offsetWidth;
       const padRight = window.innerWidth <= 768 ? 10 : 32;
