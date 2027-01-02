@@ -3,9 +3,7 @@ import { registerWorkerOpfsWriter } from '../storage';
 import type { DetectionResult } from './detector';
 import type { SearchBatchMatch, SearchBatchPage, SearchRect, TextLayerLine } from './pdfiumWorker';
 
-export type RenderLane = 'high' | 'thumb' | 'low';
-
-interface PrimaryJob {
+interface WorkerJob {
   type: string;
   payload: Record<string, unknown>;
   transfer?: Transferable[];
@@ -14,282 +12,82 @@ interface PrimaryJob {
   reject: (err: unknown) => void;
 }
 
-interface PoolRenderJob {
-  doc: DocRecord;
-  srcId: string;
-  payload: Record<string, unknown>;
-  lane: RenderLane;
-  isCancelled: () => boolean;
-  resolve: (value: WorkerRenderResult | null) => void;
-  reject: (err: unknown) => void;
-}
-
 interface LoadedDocInfo {
   numPages: number;
 }
 
-interface WorkerSlot {
-  index: number;
-  worker: Worker;
-  busy: boolean;
-  ready: boolean;
-  loadedDocs: Set<string>;
-  pendingReplies: Map<number, { resolve: (v: unknown) => void; reject: (e: unknown) => void }>;
-}
-
-const MAX_SECONDARY_MEM_BYTES = 16 * 1024 * 1024;
-const workerSlots: WorkerSlot[] = [];
+let sharedWorker: Worker | null = null;
 let nextMsgId = 1;
-const primaryHighQueue: PrimaryJob[] = [];
-const primaryLowQueue: PrimaryJob[] = [];
-const highRenderQueue: PoolRenderJob[] = [];
-const thumbRenderQueue: PoolRenderJob[] = [];
-const lowRenderQueue: PoolRenderJob[] = [];
+const pendingReplies = new Map<number, { resolve: (v: unknown) => void; reject: (e: unknown) => void }>();
+const highQueue: WorkerJob[] = [];
+const thumbQueue: WorkerJob[] = [];
+const lowQueue: WorkerJob[] = [];
+let inFlightCount = 0;
 
 const docCache = new Map<string, Promise<LoadedDocInfo>>();
 const allPageSizesCache = new Map<string, Promise<{ widths: Float32Array; heights: Float32Array }>>();
 const renderTokens = new WeakMap<HTMLCanvasElement, number>();
 let activePriorityRenders = 0;
-let poolWarmed = false;
-
-function isSafariWebKit(): boolean {
-  if (typeof navigator === 'undefined') return false;
-  const ua = navigator.userAgent;
-  return /AppleWebKit/i.test(ua) && !/Chrome|Chromium|CriOS|Edg|OPR|FxiOS/i.test(ua);
-}
-
-function getTargetPoolSize(): number {
-  if (typeof window === 'undefined') return 1;
-  // Safari / iOS WebKit does not support createSyncAccessHandle({ mode: 'read-only' }), so a 2nd worker
-  // hits exclusive OPFS lock contention and copies the entire PDF into RAM + compiles a 2nd 4.65MB WASM.
-  // Keep 1 lean, zero-copy OPFS worker on WebKit; scale up to 4 parallel read-only OPFS workers on Chromium!
-  if (isSafariWebKit()) return 1;
-  if (window.innerWidth <= 768) return 2;
-  const cores = typeof navigator !== 'undefined' ? navigator.hardwareConcurrency || 4 : 4;
-  return Math.min(4, Math.max(2, Math.floor(cores / 2)));
-}
 
 function getWasmUrl(): string {
   if (typeof window === 'undefined') return './pdfium.wasm';
   return new URL('./pdfium.wasm', document.baseURI).href;
 }
 
-function createWorkerSlot(index: number): WorkerSlot {
-  const worker = new Worker(new URL('./pdfiumWorker.ts', import.meta.url), { type: 'module' });
-  const slot: WorkerSlot = {
-    index,
-    worker,
-    busy: false,
-    ready: index === 0,
-    loadedDocs: new Set<string>(),
-    pendingReplies: new Map(),
-  };
-
-  worker.onmessage = (event: MessageEvent) => {
-    const msg = event.data as { id: number; ok: boolean; result?: unknown; error?: string };
-    const entry = slot.pendingReplies.get(msg.id);
-    if (entry) {
-      slot.pendingReplies.delete(msg.id);
-      if (slot.pendingReplies.size === 0) slot.busy = false;
-      if (msg.ok) entry.resolve(msg.result);
-      else entry.reject(new Error(msg.error || 'PDFium worker error'));
-      pumpQueues();
-    }
-  };
-  worker.onerror = (err) => {
-    const e = new Error(err.message || 'PDFium worker crashed');
-    for (const [, p] of slot.pendingReplies) p.reject(e);
-    slot.pendingReplies.clear();
-    slot.busy = false;
-    pumpQueues();
-  };
-
-  workerSlots[index] = slot;
-  return slot;
-}
-
-function getPrimarySlot(): WorkerSlot {
-  return workerSlots[0] ?? createWorkerSlot(0);
-}
-
-function sendToSlot<T>(
-  slot: WorkerSlot,
-  type: string,
-  payload: Record<string, unknown> = {},
-  transfer?: Transferable[]
-): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const id = nextMsgId++;
-    slot.pendingReplies.set(id, { resolve: resolve as (v: unknown) => void, reject });
-    slot.busy = true;
-    const msgPayload = { ...payload, wasmUrl: getWasmUrl() };
-    if (transfer && transfer.length > 0) {
-      slot.worker.postMessage({ id, type, payload: msgPayload }, transfer);
-    } else {
-      slot.worker.postMessage({ id, type, payload: msgPayload });
-    }
-  });
-}
-
-/** Lazily spawn & warm secondary render workers after first document opens (zero impact on cold Page 1 open). */
-export function warmRenderPool(): void {
-  if (poolWarmed || typeof window === 'undefined') return;
-  poolWarmed = true;
-  const target = getTargetPoolSize();
-  for (let i = 1; i < target; i++) {
-    const slot = workerSlots[i] ?? createWorkerSlot(i);
-    void sendToSlot<boolean>(slot, 'init', {})
-      .then(() => {
-        slot.ready = true;
-        pumpQueues();
-      })
-      .catch(() => {
-        slot.ready = false;
-      });
+function getWorker(): Worker {
+  if (!sharedWorker) {
+    sharedWorker = new Worker(new URL('./pdfiumWorker.ts', import.meta.url), { type: 'module' });
+    sharedWorker.onmessage = (event: MessageEvent) => {
+      const msg = event.data as { id: number; ok: boolean; result?: unknown; error?: string };
+      const entry = pendingReplies.get(msg.id);
+      if (entry) {
+        pendingReplies.delete(msg.id);
+        inFlightCount = Math.max(0, inFlightCount - 1);
+        if (msg.ok) entry.resolve(msg.result);
+        else entry.reject(new Error(msg.error || 'PDFium worker error'));
+        pumpQueue();
+      }
+    };
+    sharedWorker.onerror = (err) => {
+      const e = new Error(err.message || 'PDFium worker crashed');
+      for (const [, p] of pendingReplies) p.reject(e);
+      pendingReplies.clear();
+      inFlightCount = 0;
+    };
   }
+  return sharedWorker;
 }
 
-function canSecondaryOpenDoc(doc: DocRecord, srcId: string): boolean {
-  if (doc.opfsSources?.includes(srcId)) return true;
-  const mem = doc.sourceDocs[srcId];
-  return Boolean(mem && mem.byteLength <= MAX_SECONDARY_MEM_BYTES);
-}
-
-function takeNextRenderJob(queue: PoolRenderJob[], forSecondary: boolean): PoolRenderJob | null {
-  while (queue.length > 0) {
-    const job = queue[0];
-    if (job.isCancelled()) {
-      queue.shift();
-      job.resolve(null);
-      continue;
-    }
-    if (forSecondary && !canSecondaryOpenDoc(job.doc, job.srcId)) {
-      const altIdx = queue.findIndex((j) => !j.isCancelled() && canSecondaryOpenDoc(j.doc, j.srcId));
-      if (altIdx < 0) return null;
-      const [alt] = queue.splice(altIdx, 1);
-      return alt;
-    }
-    queue.shift();
-    return job;
-  }
-  return null;
-}
-
-function dispatchRenderToSlot(slot: WorkerSlot, job: PoolRenderJob): void {
-  if (job.isCancelled()) {
-    job.resolve(null);
-    return;
-  }
-
-  const runRender = () => {
-    if (job.isCancelled()) {
-      job.resolve(null);
-      pumpQueues();
-      return;
-    }
-    void sendToSlot<WorkerRenderResult>(slot, 'renderPage', job.payload).then(
-      (res) => job.resolve(res),
-      (err) => job.reject(err)
-    );
-  };
-
-  if (slot.index === 0 || slot.loadedDocs.has(job.srcId)) {
-    runRender();
-    return;
-  }
-
-  // Secondary worker lazily opens the doc via zero-copy shared OPFS handle (or small buffer slice)
-  const isOpfs = Boolean(job.doc.opfsSources?.includes(job.srcId));
-  const memBuf = job.doc.sourceDocs[job.srcId];
-  let transfer: Transferable[] | undefined;
-  const loadPayload: Record<string, unknown> = { docId: job.srcId };
-  if (isOpfs) {
-    loadPayload.opfsKey = job.srcId;
-  } else if (memBuf) {
-    const copy = memBuf.slice(0);
-    loadPayload.buffer = copy;
-    transfer = [copy];
-  } else {
-    // Re-queue onto Worker 0 if neither OPFS nor buffer is ready yet
-    highRenderQueue.push(job);
-    pumpQueues();
-    return;
-  }
-
-  void sendToSlot<LoadedDocInfo>(slot, 'loadDoc', loadPayload, transfer).then(
-    () => {
-      slot.loadedDocs.add(job.srcId);
-      runRender();
-    },
-    (err) => job.reject(err)
-  );
-}
-
-function pumpQueues(): void {
-  // 1. Dispatch secondary workers FIRST for viewport renders, sidebar thumbnails, and lookahead (true multi-core!)
-  for (let i = 1; i < workerSlots.length; i++) {
-    const slot = workerSlots[i];
-    if (!slot || slot.busy || !slot.ready) continue;
+function pumpQueue(): void {
+  if (inFlightCount >= 1) return;
+  while (highQueue.length > 0 || thumbQueue.length > 0 || lowQueue.length > 0) {
     const job =
-      takeNextRenderJob(highRenderQueue, true) ??
-      takeNextRenderJob(thumbRenderQueue, true) ??
-      takeNextRenderJob(lowRenderQueue, true);
-    if (job) {
-      dispatchRenderToSlot(slot, job);
-    }
-  }
-
-  // 2. Dispatch Primary Worker (Worker 0): control/metadata high priority -> viewport renders -> low control -> thumbs -> lookahead
-  const primary = workerSlots[0];
-  if (!primary || primary.busy) return;
-
-  while (primaryHighQueue.length > 0) {
-    const job = primaryHighQueue.shift()!;
+      highQueue.length > 0 ? highQueue.shift()! : thumbQueue.length > 0 ? thumbQueue.shift()! : lowQueue.shift()!;
     if (job.isCancelled?.()) {
       job.resolve(null);
       continue;
     }
-    void sendToSlot(primary, job.type, job.payload, job.transfer).then(job.resolve, job.reject);
-    return;
-  }
-
-  const highRender = takeNextRenderJob(highRenderQueue, false);
-  if (highRender) {
-    dispatchRenderToSlot(primary, highRender);
-    return;
-  }
-
-  // Visible sidebar thumbnails (~1ms each) always jump ahead of invisible background text/form/link extraction & lookahead!
-  const thumbRender = takeNextRenderJob(thumbRenderQueue, false);
-  if (thumbRender) {
-    dispatchRenderToSlot(primary, thumbRender);
-    return;
-  }
-
-  while (primaryLowQueue.length > 0) {
-    const job = primaryLowQueue.shift()!;
-    if (job.isCancelled?.()) {
-      job.resolve(null);
-      continue;
+    const id = nextMsgId++;
+    pendingReplies.set(id, { resolve: job.resolve, reject: job.reject });
+    inFlightCount++;
+    const worker = getWorker();
+    const payload = { ...job.payload, wasmUrl: getWasmUrl() };
+    if (job.transfer && job.transfer.length > 0) {
+      worker.postMessage({ id, type: job.type, payload }, job.transfer);
+    } else {
+      worker.postMessage({ id, type: job.type, payload });
     }
-    void sendToSlot(primary, job.type, job.payload, job.transfer).then(job.resolve, job.reject);
     return;
-  }
-
-  const lowRender = takeNextRenderJob(lowRenderQueue, false);
-  if (lowRender) {
-    dispatchRenderToSlot(primary, lowRender);
   }
 }
 
 function callWorker<T>(
   type: string,
   payload: Record<string, unknown> = {},
-  options: { priority?: boolean; transfer?: Transferable[]; isCancelled?: () => boolean } = {}
+  options: { priority?: boolean; lane?: 'high' | 'thumb' | 'low'; transfer?: Transferable[]; isCancelled?: () => boolean } = {}
 ): Promise<T> {
-  getPrimarySlot();
   return new Promise<T>((resolve, reject) => {
-    const job: PrimaryJob = {
+    const job: WorkerJob = {
       type,
       payload,
       transfer: options.transfer,
@@ -297,34 +95,11 @@ function callWorker<T>(
       resolve: resolve as (v: unknown) => void,
       reject,
     };
-    if (options.priority) primaryHighQueue.push(job);
-    else primaryLowQueue.push(job);
-    pumpQueues();
-  });
-}
-
-function callRenderPool(
-  doc: DocRecord,
-  srcId: string,
-  payload: Record<string, unknown>,
-  options: { lane: RenderLane; isCancelled: () => boolean }
-): Promise<WorkerRenderResult | null> {
-  getPrimarySlot();
-  // Never spawn secondary workers mid-cold-open — warmRenderPool() runs from main.ts AFTER Page 1 paints!
-  return new Promise<WorkerRenderResult | null>((resolve, reject) => {
-    const job: PoolRenderJob = {
-      doc,
-      srcId,
-      payload,
-      lane: options.lane,
-      isCancelled: options.isCancelled,
-      resolve,
-      reject,
-    };
-    if (options.lane === 'high') highRenderQueue.push(job);
-    else if (options.lane === 'thumb') thumbRenderQueue.push(job);
-    else lowRenderQueue.push(job);
-    pumpQueues();
+    const lane = options.lane ?? (options.priority ? 'high' : 'low');
+    if (lane === 'high') highQueue.push(job);
+    else if (lane === 'thumb') thumbQueue.push(job);
+    else lowQueue.push(job);
+    pumpQueue();
   });
 }
 
@@ -403,30 +178,16 @@ export function clearPdfProxyCache(docId?: string): void {
   if (docId) {
     docCache.delete(docId);
     allPageSizesCache.delete(docId);
-    if (workerSlots[0]) {
+    if (sharedWorker) {
       // High priority so closeDoc always executes in FIFO order BEFORE any subsequent loadDoc
       void callWorker('closeDoc', { docId }, { priority: true }).catch(() => {});
-    }
-    for (let i = 1; i < workerSlots.length; i++) {
-      const slot = workerSlots[i];
-      if (slot && slot.loadedDocs.has(docId)) {
-        slot.loadedDocs.delete(docId);
-        void sendToSlot(slot, 'closeDoc', { docId }).catch(() => {});
-      }
     }
   } else {
     docCache.clear();
     allPageSizesCache.clear();
-    if (workerSlots[0]) {
+    if (sharedWorker) {
       // High priority so closeDoc({}) never jumps behind a newly queued loadDoc and wipes it!
       void callWorker('closeDoc', {}, { priority: true }).catch(() => {});
-    }
-    for (let i = 1; i < workerSlots.length; i++) {
-      const slot = workerSlots[i];
-      if (slot && slot.loadedDocs.size > 0) {
-        slot.loadedDocs.clear();
-        void sendToSlot(slot, 'closeDoc', {}).catch(() => {});
-      }
     }
   }
 }
@@ -502,20 +263,13 @@ export async function renderPageToCanvas(
   pageIndex: number,
   extraRotation: Rotation,
   cssScale: number,
-  options: {
-    priority?: boolean;
-    lane?: RenderLane;
-    dpr?: number;
-    maxPixels?: number;
-    onAttach?: () => void;
-    renderAnnotations?: boolean;
-  } = {}
+  options: { priority?: boolean; lane?: 'high' | 'thumb' | 'low'; dpr?: number; maxPixels?: number; onAttach?: () => void; renderAnnotations?: boolean } = {}
 ): Promise<{ width: number; height: number; baseWidth: number; baseHeight: number; completed: boolean }> {
   const token = (renderTokens.get(canvas) ?? 0) + 1;
   renderTokens.set(canvas, token);
   const isCancelled = () => renderTokens.get(canvas) !== token;
 
-  const lane: RenderLane = options.lane ?? (options.priority ? 'high' : 'low');
+  const lane = options.lane ?? (options.priority ? 'high' : 'low');
   const isPriority = lane === 'high';
   if (isPriority) activePriorityRenders++;
   try {
@@ -526,9 +280,8 @@ export async function renderPageToCanvas(
     // Cap per-page megapixels so high zoom on iOS WebKit stays safely under GPU canvas memory limits.
     const maxPixels = options.maxPixels ?? (window.innerWidth <= 768 ? 2_500_000 : 6_000_000);
 
-    const res = await callRenderPool(
-      doc,
-      srcId,
+    const res = await callWorker<WorkerRenderResult | null>(
+      'renderPage',
       {
         docId: srcId,
         pageIndex,
@@ -785,7 +538,7 @@ export async function workerResolveSearchRects(
 }
 
 export function workerClearSearchCache(): void {
-  if (!workerSlots[0]) return;
+  if (!sharedWorker) return;
   void callWorker('clearSearchCache', {}, { priority: false }).catch(() => {});
 }
 

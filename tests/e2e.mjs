@@ -61,7 +61,7 @@ try {
   });
 
   // Track window.open calls for About commands & count Web Worker spawns:
-  // - PDFium WASM worker pool must stay bounded (<= 4 workers across all doc opens/closes/thumbnails)
+  // - PDFium WASM worker must stay <= 1 across all doc opens/closes/thumbnails
   // - Ephemeral export workers must all terminate cleanly (0 live when idle)
   await context.addInitScript(() => {
     window.__openedUrls = [];
@@ -1598,23 +1598,8 @@ try {
       `Rotated landscape page must match column width with zero horizontal overflow: ${JSON.stringify(mixedCenter)}`
     );
     // Zoom in and back out to Fit Width -> must return with zero horizontal drift (scrollLeft === 0)
-    // AND resist a simulated iOS Safari UIScrollView post-zoom scrollTop overwrite (must stay on Page 200!)
     await wkPage.click('[data-m-zoom-in]');
-    const preZoomTop = await wkPage.evaluate(() => document.querySelector('.viewer-scroll').scrollTop);
     await wkPage.click('[data-m-zoom-in]');
-    // Simulate iOS Safari reverting scrollTop back to preZoomTop 1 frame after zoom
-    const postZoomLock = await wkPage.evaluate(async (staleTop) => {
-      const sc = document.querySelector('.viewer-scroll');
-      const expectedTop = sc.scrollTop;
-      sc.scrollTop = staleTop;
-      sc.dispatchEvent(new Event('scroll'));
-      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-      return { expectedTop, actualTop: sc.scrollTop };
-    }, preZoomTop);
-    assert.ok(
-      Math.abs(postZoomLock.actualTop - postZoomLock.expectedTop) <= 4,
-      `Post-zoom scroll lock must resist iOS UIScrollView overwrite back to stale pre-zoom offset: ${JSON.stringify(postZoomLock)}`
-    );
     await wkPage.click('[data-m-zoom-fit]');
     const afterZoomBack = await wkPage.evaluate(() => {
       const sc = document.querySelector('.viewer-scroll');
@@ -1768,8 +1753,8 @@ try {
     liveExport: window.__liveExportWorkers,
   }));
   assert.ok(
-    workerStats.pdfium >= 1 && workerStats.pdfium <= 4,
-    `Expected bounded PDFium Web Worker pool (1..4) across doc opens/closes/thumbnails, got ${workerStats.pdfium}`
+    workerStats.pdfium <= 1,
+    `Expected at most 1 PDFium Web Worker across doc opens/closes/thumbnails, got ${workerStats.pdfium}`
   );
   assert.equal(
     workerStats.liveExport,

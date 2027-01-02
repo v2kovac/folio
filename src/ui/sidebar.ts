@@ -7,7 +7,7 @@ import { iconSvg } from '../icons';
 const CARD_HEIGHT = 172;
 const CARD_GAP = 12;
 const SLOT_HEIGHT = CARD_HEIGHT + CARD_GAP;
-const BUFFER_CARDS = 6;
+const BUFFER_CARDS = 4;
 
 export class PageSidebar {
   el: HTMLElement;
@@ -25,7 +25,6 @@ export class PageSidebar {
   private lastDocId: string | null = null;
   private lastActiveIndex = -1;
   private scrollRaf: number | null = null;
-  private renderTimer: number | null = null;
   private renderToken = 0;
   private thumbnailsEnabled = false;
   private templateCard: HTMLDivElement | null = null;
@@ -73,7 +72,6 @@ export class PageSidebar {
           this.scrollRaf = requestAnimationFrame(() => {
             this.scrollRaf = null;
             this.syncWindow(false);
-            // Zero debounce: dedicated secondary PDFium worker(s) render thumbnails in parallel immediately!
             this.renderVisibleThumbnails();
           });
         }
@@ -121,10 +119,6 @@ export class PageSidebar {
 
   private clearMounted(): void {
     this.renderToken++;
-    if (this.renderTimer !== null) {
-      window.clearTimeout(this.renderTimer);
-      this.renderTimer = null;
-    }
     for (const card of this.mountedCards.values()) {
       this.releaseCard(card);
     }
@@ -327,20 +321,14 @@ export class PageSidebar {
 
     const viewTop = this.listEl.scrollTop;
     const viewH = Math.max(400, this.listEl.clientHeight);
-    const visStart = Math.max(this.mountedStart, Math.floor(viewTop / SLOT_HEIGHT));
-    const visEnd = Math.min(this.mountedEnd, Math.ceil((viewTop + viewH) / SLOT_HEIGHT));
+    // Queue ONLY visible cards (+1 immediate edge card) so fast sidebar scrolling never stalls behind off-screen buffer cards
+    const visStart = Math.max(this.mountedStart, Math.floor(viewTop / SLOT_HEIGHT) - 1);
+    const visEnd = Math.min(this.mountedEnd, Math.ceil((viewTop + viewH) / SLOT_HEIGHT) + 1);
     const center = Math.round((visStart + visEnd) / 2);
 
-    // Order visible cards first (center-outward), then the full mounted ±6 buffer so scrolling hits warm canvases
     const ordered: number[] = [];
     for (let i = visStart; i <= visEnd; i++) ordered.push(i);
     ordered.sort((a, b) => Math.abs(a - center) - Math.abs(b - center));
-    for (let d = 1; d <= BUFFER_CARDS; d++) {
-      const below = visEnd + d;
-      if (below <= this.mountedEnd) ordered.push(below);
-      const above = visStart - d;
-      if (above >= this.mountedStart) ordered.push(above);
-    }
 
     for (const i of ordered) {
       const card = this.mountedCards.get(i);
