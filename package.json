@@ -9,7 +9,8 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
-    "test": "npm run build && node tests/e2e.mjs"
+    "test": "npm run build && node tests/e2e.mjs",
+    "bench": "npm run build && node tests/bench.mjs"
   },
   "dependencies": {
     "@embedpdf/pdfium": "^2.15.1",
