@@ -1743,6 +1743,76 @@ try {
       `Merged 2400x3200 page must match 612x792 column width with zero overflow: ${JSON.stringify(mergedSizes)}`
     );
 
+    // 6) Live 1:1 pinch sharpening BEFORE release + staggered 1-finger lift + rotated page keeps .is-uniform-track!
+    await wkPage.setInputFiles('#file-open-input', {
+      name: 'book-1000-live-pinch.pdf',
+      mimeType: 'application/pdf',
+      buffer: globalThis.__perfBookBytes,
+    });
+    await wkPage.waitForFunction(() => Number(document.querySelector('.viewer-stack')?.dataset.totalPages) === 1000);
+    // Rotate page 1 (index 0) and confirm .viewer-stack KEEPS .is-uniform-track and .viewer-window has opaque bg
+    await wkPage.keyboard.press('r');
+    await wkPage.waitForTimeout(200);
+    const trackWithRot = await wkPage.evaluate(() => {
+      const stack = document.querySelector('.viewer-stack');
+      const win = document.querySelector('.viewer-window');
+      return {
+        uniform: stack?.classList.contains('is-uniform-track'),
+        winBg: win ? getComputedStyle(win).backgroundColor : '',
+      };
+    });
+    assert.equal(trackWithRot.uniform, true, `Rotated page must NOT disable .is-uniform-track: ${JSON.stringify(trackWithRot)}`);
+    assert.ok(trackWithRot.winBg && trackWithRot.winBg !== 'rgba(0, 0, 0, 0)', `viewer-window must have opaque canvas bg: ${JSON.stringify(trackWithRot)}`);
+
+    // Jump to page 400, pinch IN continuously, verify 1:1 .pinch-sharpen-canvas paints BEFORE touchend,
+    // verify lifting 1 finger (touches.length === 1) does NOT prematurely commit zoom, then release final finger!
+    await wkPage.evaluate(() => {
+      const sc = document.querySelector('.viewer-scroll');
+      if (sc) sc.scrollTop = Math.round((sc.scrollHeight - sc.clientHeight) * 0.4);
+    });
+    await wkPage.waitForFunction(() => document.querySelector('.pdf-page[data-page-index="400"] canvas:not(.is-pending)'));
+    const pinchRes = await wkPage.evaluate(async () => {
+      const sc = document.querySelector('.viewer-scroll');
+      const rect = sc.getBoundingClientRect();
+      const cx = rect.left + rect.width / 2;
+      const cy = rect.top + rect.height / 2;
+      const fireTouch = (type, pts) => {
+        const ev = new Event(type, { cancelable: true, bubbles: true });
+        const touches = pts.map(([id, x, y]) => ({ identifier: id, target: sc, clientX: x, clientY: y, pageX: x, pageY: y }));
+        Object.defineProperty(ev, 'touches', { value: touches });
+        Object.defineProperty(ev, 'targetTouches', { value: touches });
+        Object.defineProperty(ev, 'changedTouches', { value: touches });
+        sc.dispatchEvent(ev);
+      };
+      fireTouch('touchstart', [[1, cx - 25, cy], [2, cx + 25, cy]]);
+      for (let step = 1; step <= 6; step++) {
+        const half = 25 + step * 25;
+        fireTouch('touchmove', [[1, cx - half, cy], [2, cx + half, cy]]);
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      await new Promise((r) => setTimeout(r, 140));
+      const overlayWhileHolding = Array.from(document.querySelectorAll('.pinch-sharpen-canvas')).map((c) => ({
+        w: c.width,
+        h: c.height,
+        inOverlay: Boolean(c.closest('.pinch-sharpen-layer')),
+        insideWindow: Boolean(c.closest('.viewer-window')),
+      }));
+      // Lift finger 1 ONLY (1 finger still touching): must keep GPU zoom active and NOT commit yet!
+      fireTouch('touchend', [[2, cx + 175, cy]]);
+      const stillInGpuAfterOneFingerLift = Boolean(document.querySelector('.viewer-window')?.style.transform);
+      // Now lift final finger (touches.length === 0): commits zoom and promotes crop canvas synchronously!
+      fireTouch('touchend', []);
+      const promotedCrops = Array.from(document.querySelectorAll('.pdf-crop-canvas')).map((c) => ({ w: c.width, h: c.height }));
+      const overlayAfterRelease = document.querySelectorAll('.pinch-sharpen-canvas').length;
+      return { overlayWhileHolding, stillInGpuAfterOneFingerLift, promotedCrops, overlayAfterRelease };
+    });
+    assert.ok(
+      pinchRes.overlayWhileHolding.length >= 1 && pinchRes.overlayWhileHolding[0].w > 400 && !pinchRes.overlayWhileHolding[0].insideWindow,
+      `1:1 pinch-sharpen-canvas must paint OUTSIDE .viewer-window BEFORE release: ${JSON.stringify(pinchRes)}`
+    );
+    assert.equal(pinchRes.stillInGpuAfterOneFingerLift, true, `Lifting 1 of 2 fingers must defer commitGpuZoom until all fingers lift: ${JSON.stringify(pinchRes)}`);
+    assert.ok(pinchRes.promotedCrops.length >= 1 && pinchRes.overlayAfterRelease === 0, `Final release must promote live crop into .pdf-crop-canvas with zero leftover overlay: ${JSON.stringify(pinchRes)}`);
+
     await wkCtx.close();
     await wkBrowser.close();
     wkBrowser = null;

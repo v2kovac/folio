@@ -994,8 +994,29 @@ button:focus:not(:focus-visible) {
   align-items: flex-start;
   gap: 20px;
   width: 100%;
+  min-width: max-content;
+  background: var(--bg-canvas);
   margin-top: var(--virt-top, 0px);
   margin-bottom: var(--virt-bottom, 0px);
+}
+
+/* 1:1 viewport-space pinch sharpening layer: sits OUTSIDE .viewer-window's CSS scale() so iOS
+   CoreAnimation & WebKit composite native-Retina crops at scale(1) while fingers are still down! */
+.pinch-sharpen-layer {
+  position: fixed;
+  pointer-events: none;
+  overflow: hidden;
+  z-index: 4;
+}
+
+.pinch-sharpen-canvas {
+  position: absolute;
+  left: 0;
+  top: 0;
+  display: block;
+  pointer-events: none;
+  transform-origin: 0 0;
+  border-radius: 3px;
 }
 
 .pdf-page {

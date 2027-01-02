@@ -1,4 +1,4 @@
-const CACHE_NAME = 'folio-v107';
+const CACHE_NAME = 'folio-v108';
 const ASSET_CACHE = 'folio-assets-v1';
 const WASM_CACHE = 'folio-wasm-2.15.1';
 const SHARE_CACHE = 'folio-share-target';
