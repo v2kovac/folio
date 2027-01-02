@@ -322,7 +322,7 @@ const findBar = new FindBar({
   },
 });
 
-editorShellEl.append(sidebarBackdrop, sidebar.el, viewer.el, findBar.el);
+editorShellEl.append(sidebarBackdrop, sidebar.el, viewer.stageEl, findBar.el);
 
 const homeView = new HomeView({
   onOpenPicker: () => void io.openLocalFilePicker(),

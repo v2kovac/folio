@@ -67,7 +67,11 @@ interface ReadyPageHost extends PageHost {
 }
 
 export class DocumentViewer {
+  stageEl: HTMLDivElement;
   el: HTMLDivElement;
+  private backdropEl: HTMLDivElement;
+  private backdropTrackEl: HTMLDivElement;
+  private backdropLayoutSig = '';
   private stack: HTMLDivElement;
   private windowEl: HTMLDivElement;
   private pinchOverlayEl: HTMLDivElement;
@@ -130,6 +134,15 @@ export class DocumentViewer {
   constructor(onNeedSignature: () => void) {
     this.onNeedSignature = onNeedSignature;
 
+    this.stageEl = document.createElement('div');
+    this.stageEl.className = 'viewer-stage';
+    this.backdropEl = document.createElement('div');
+    this.backdropEl.className = 'viewer-backdrop';
+    this.backdropEl.hidden = true;
+    this.backdropTrackEl = document.createElement('div');
+    this.backdropTrackEl.className = 'viewer-backdrop-track';
+    this.backdropEl.appendChild(this.backdropTrackEl);
+
     this.el = document.createElement('div');
     this.el.className = 'viewer-scroll';
     this.stack = document.createElement('div');
@@ -138,6 +151,14 @@ export class DocumentViewer {
     this.windowEl.className = 'viewer-window';
     this.stack.appendChild(this.windowEl);
     this.el.appendChild(this.stack);
+    this.stageEl.append(this.backdropEl, this.el);
+
+    if (typeof ResizeObserver !== 'undefined') {
+      const ro = new ResizeObserver(() => {
+        this.updateBackdrop();
+      });
+      ro.observe(this.el);
+    }
 
     this.pinchOverlayEl = document.createElement('div');
     this.pinchOverlayEl.className = 'pinch-sharpen-layer';
@@ -237,6 +258,7 @@ export class DocumentViewer {
         const expected = this.expectedZoomScrollTop;
         this.suppressZoomScrollUntil = Math.max(this.suppressZoomScrollUntil, now + 90);
         this.el.scrollTop = expected;
+        this.updateBackdrop();
         this.syncWindow(false, expected, store.zoom);
         this.syncActivePageFromScroll();
         lastScrollY = expected;
@@ -257,6 +279,7 @@ export class DocumentViewer {
       const velocity = Math.abs(deltaY);
       if (deltaY !== 0) this.scrollDir = deltaY > 0 ? 1 : -1;
       lastScrollY = curY;
+      this.updateBackdrop();
       this.syncWindow();
       this.cancelOffscreenPendingRenders();
       // Chrome PDF viewer style scrub: ONLY pause mid-flight renders on true multi-page scrollbar jumps
@@ -308,6 +331,7 @@ export class DocumentViewer {
           this.scrubPausedUntil = 0;
           this.fastScrubUntil = 0;
           this.lastScrollRenderAt = performance.now();
+          this.updateBackdrop();
           this.syncWindow();
           this.cancelOffscreenPendingRenders();
           this.renderVisiblePages(true);
@@ -622,25 +646,73 @@ export class DocumentViewer {
     } else {
       this.uniformPageBaseH = 0;
     }
-    this.updateStackPageTrack();
+    this.updateBackdrop();
   }
 
-  private updateStackPageTrack(zoom = store.zoom): void {
-    if (this.uniformPageBaseH <= 0 || this.hostList.length <= 1) {
-      this.stack.classList.remove('is-uniform-track');
+  private updateBackdrop(zoom = store.zoom): void {
+    const n = this.hostList.length;
+    if (this.uniformPageBaseH <= 0 || n <= 1 || this.gpuZoomActive) {
+      if (!this.backdropEl.hidden) this.backdropEl.hidden = true;
       return;
     }
+    const clientW = this.el.clientWidth;
+    const clientH = this.el.clientHeight;
+    const totalDocH = this.totalBaseHeight * zoom;
+    if (clientW <= 0 || clientH <= 0 || totalDocH <= clientH) {
+      if (!this.backdropEl.hidden) this.backdropEl.hidden = true;
+      return;
+    }
+    const scrollTop = this.el.scrollTop;
+    const maxScroll = Math.max(0, this.el.scrollHeight - clientH);
+    // Hide during iOS rubber-band overscroll past top/bottom document edges so white never peeks outside the book
+    if (scrollTop < -1 || (maxScroll > 0 && scrollTop > maxScroll + 1)) {
+      if (!this.backdropEl.hidden) this.backdropEl.hidden = true;
+      return;
+    }
+
+    const padTop = this.getStackPaddingTop();
+    const padX = window.innerWidth <= 768 ? 10 : 32;
     const pageW = this.refWidth * zoom;
     const pageH = this.uniformPageBaseH * zoom;
     const gap = 20 * zoom;
     const pitch = pageH + gap;
-    const padX = window.innerWidth <= 768 ? 10 : 32;
-    const availW = Math.max(0, this.el.clientWidth - padX * 2);
-    this.stack.style.setProperty('--track-page-w', `${pageW.toFixed(2)}px`);
-    this.stack.style.setProperty('--track-page-h', `${pageH.toFixed(2)}px`);
-    this.stack.style.setProperty('--track-pitch', `${pitch.toFixed(2)}px`);
-    this.stack.style.setProperty('--track-x', pageW <= availW ? 'center' : '0px');
-    this.stack.classList.add('is-uniform-track');
+    if (pitch <= 4) {
+      if (!this.backdropEl.hidden) this.backdropEl.hidden = true;
+      return;
+    }
+
+    const availW = Math.max(0, clientW - padX * 2);
+    const trackX = pageW <= availW ? (clientW - pageW) / 2 : padX - this.el.scrollLeft;
+    const visLeft = Math.max(0, trackX);
+    const visRight = Math.min(clientW, trackX + pageW);
+    const visW = Math.max(0, visRight - visLeft);
+    const clipTop = Math.max(0, Math.min(clientH, padTop - scrollTop));
+    const clipBot = Math.max(clipTop, Math.min(clientH, padTop + totalDocH - scrollTop));
+    const clipH = Math.max(0, clipBot - clipTop);
+
+    if (visW < 2 || clipH < 2) {
+      if (!this.backdropEl.hidden) this.backdropEl.hidden = true;
+      return;
+    }
+
+    if (this.backdropEl.hidden) this.backdropEl.hidden = false;
+
+    const layoutSig = `${visLeft.toFixed(1)}|${visW.toFixed(1)}|${clipTop.toFixed(1)}|${clipH.toFixed(1)}|${pageH.toFixed(2)}|${pitch.toFixed(2)}`;
+    if (layoutSig !== this.backdropLayoutSig) {
+      this.backdropLayoutSig = layoutSig;
+      this.backdropEl.style.left = `${visLeft.toFixed(1)}px`;
+      this.backdropEl.style.top = `${clipTop.toFixed(1)}px`;
+      this.backdropEl.style.width = `${visW.toFixed(1)}px`;
+      this.backdropEl.style.height = `${clipH.toFixed(1)}px`;
+      this.backdropTrackEl.style.setProperty('--track-page-h', `${pageH.toFixed(2)}px`);
+      this.backdropTrackEl.style.setProperty('--track-pitch', `${pitch.toFixed(2)}px`);
+    }
+
+    // Phase-lock repeating white pages + gaps to the actual page at scrollTop (stays sub-pixel exact even after rotated pages!)
+    const anchorIdx = this.findHostIndexNearY(scrollTop + clipTop, zoom);
+    const anchorTop = anchorIdx >= 0 ? this.getPageTop(anchorIdx, zoom) : padTop;
+    const phase = (((scrollTop + clipTop - anchorTop) % pitch) + pitch) % pitch;
+    this.backdropTrackEl.style.transform = `translate3d(0, ${(-phase).toFixed(2)}px, 0)`;
   }
 
   private getPageTop(index: number, zoom = store.zoom): number {
@@ -1623,7 +1695,7 @@ export class DocumentViewer {
 
       this.windowEl.style.transformOrigin = '0 0';
       this.windowEl.style.willChange = 'transform';
-      this.stack.classList.add('is-gpu-zooming');
+      this.backdropEl.hidden = true;
     };
 
     // Synchronous GPU matrix update: 0ms rAF lag, 0 DOM layout mutations, pure GPU composite!
@@ -1730,7 +1802,6 @@ export class DocumentViewer {
       this.windowEl.style.transform = '';
       this.windowEl.style.transformOrigin = '';
       this.windowEl.style.willChange = '';
-      this.stack.classList.remove('is-gpu-zooming');
       if (Math.abs(committed - startZoom) >= 0.005) {
         if (committed >= startZoom) {
           this.el.scrollLeft = startScrollLeft;
@@ -1750,6 +1821,7 @@ export class DocumentViewer {
       } else {
         this.el.scrollLeft = startScrollLeft;
         this.el.scrollTop = startScrollTop;
+        this.updateBackdrop();
       }
     };
 
@@ -2075,6 +2147,7 @@ export class DocumentViewer {
     this.zoomOutClampGuardUntil = 0;
     this.syncWindow(false, targetTop);
     this.el.scrollTop = targetTop;
+    this.updateBackdrop();
     this.cancelOffscreenPendingRenders();
     store.setCurrentPage(index);
     this.renderVisiblePages();
@@ -2110,7 +2183,7 @@ export class DocumentViewer {
       this.baseTops = new Float64Array(0);
       this.totalBaseHeight = 0;
       this.uniformPageBaseH = 0;
-      this.stack.classList.remove('is-uniform-track');
+      this.backdropEl.hidden = true;
       this.mountedStart = 0;
       this.mountedEnd = -1;
       this.stack.dataset.totalPages = '0';
@@ -2362,6 +2435,7 @@ export class DocumentViewer {
     this.syncWindow(true, initialScrollTop);
     this.el.scrollTop = initialScrollTop;
     if (!preservePage) this.el.scrollLeft = initialScrollLeft;
+    this.updateBackdrop();
 
     this.syncCursorClass();
     if (this.searchMatchesByPage.size > 0) {
@@ -2486,8 +2560,10 @@ export class DocumentViewer {
       if (Math.abs(this.el.scrollTop - nextScrollTop) > 1) {
         this.el.scrollTop = nextScrollTop;
       }
+      this.updateBackdrop();
     } else {
       this.updateVirtualSpacers();
+      this.updateBackdrop();
     }
   }
 
@@ -2589,7 +2665,6 @@ export class DocumentViewer {
     // Apply non-inherited width/height/transform directly to ONLY the ~6-12 mounted pages (0 style recalc on 3,000 text spans!)
     this.currentZoom = zoom;
     this.windowEl.style.gap = `${(20 * zoom).toFixed(2)}px`;
-    this.updateStackPageTrack(zoom);
     if (this.mountedEnd >= this.mountedStart) {
       for (let i = this.mountedStart; i <= Math.min(this.mountedEnd, this.hostList.length - 1); i++) {
         const h = this.hostList[i];
@@ -2639,9 +2714,11 @@ export class DocumentViewer {
         this.el.scrollLeft = 0;
       }
       this.syncActivePageFromScroll();
+      this.updateBackdrop(zoom);
       this.scheduleSaveViewState();
     } else {
       this.syncWindow(false, undefined, zoom);
+      this.updateBackdrop(zoom);
       this.scheduleSaveViewState();
     }
 
@@ -2816,6 +2893,7 @@ export class DocumentViewer {
           );
           this.syncWindow(false, targetY);
           this.el.scrollTop = targetY;
+          this.updateBackdrop();
           if (activeRect && this.el.scrollWidth > this.el.clientWidth + 2 && host.wrapper?.isConnected) {
             const targetX =
               host.wrapper.offsetLeft + activeRect.x * host.wrapper.offsetWidth - this.el.clientWidth * 0.25;

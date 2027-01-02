@@ -123,16 +123,28 @@ async function runMobileWebKitTorture() {
 
   await openSampleAndRotatePage2(page);
 
-  // T4: Rotated page keeps .is-uniform-track & opaque .viewer-window
+  // T4: Rotated page keeps viewport-locked .viewer-backdrop OUTSIDE .viewer-scroll & opaque .viewer-window
   const track = await page.evaluate(() => {
-    const st = document.querySelector('.viewer-stack');
+    const sc = document.querySelector('.viewer-scroll');
+    const bd = document.querySelector('.viewer-backdrop');
+    const tr = document.querySelector('.viewer-backdrop-track');
     const win = document.querySelector('.viewer-window');
+    const st = document.querySelector('.viewer-stack');
+    const p1 = document.querySelector('.pdf-page');
     return {
-      uniform: st?.classList.contains('is-uniform-track'),
+      outsideScroll: Boolean(bd && sc && !sc.contains(bd)),
+      backdropVisible: Boolean(bd && !bd.hidden && bd.getBoundingClientRect().width > 50),
+      widthDelta: bd && p1 ? Math.abs(bd.getBoundingClientRect().width - p1.getBoundingClientRect().width) : 999,
+      trackBg: tr ? getComputedStyle(tr).backgroundImage : '',
+      stackBg: st ? getComputedStyle(st).backgroundImage : '',
       winBg: win ? getComputedStyle(win).backgroundColor : '',
     };
   });
-  assert.equal(track.uniform, true, `[Mobile-WebKit] Rotated page must keep .is-uniform-track`);
+  assert.equal(track.outsideScroll, true, `[Mobile-WebKit] .viewer-backdrop must sit outside .viewer-scroll`);
+  assert.equal(track.backdropVisible, true, `[Mobile-WebKit] Rotated page must keep .viewer-backdrop visible`);
+  assert.ok(track.widthDelta <= 2, `[Mobile-WebKit] Backdrop width must match page column (delta=${track.widthDelta})`);
+  assert.ok(track.trackBg.includes('gradient'), `[Mobile-WebKit] .viewer-backdrop-track must paint white page gradient`);
+  assert.equal(track.stackBg, 'none', `[Mobile-WebKit] 1.14M-px .viewer-stack must NOT paint a giant tiled background`);
   assert.equal(track.winBg, 'rgb(14, 14, 17)', `[Mobile-WebKit] Dark mode viewer-window must be #0e0e11, got ${track.winBg}`);
 
   // Jump to Page 200
@@ -174,8 +186,9 @@ async function runMobileWebKitTorture() {
       if (swDrift > 2 || slDrift > 2) {
         violations.push(`${label}: scroll drift sw=${sc.scrollWidth}(base ${baseSW}) sl=${sc.scrollLeft}(base ${baseSL})`);
       }
-      if (!st.classList.contains('is-gpu-zooming')) {
-        violations.push(`${label}: .is-gpu-zooming missing during active pinch`);
+      const bd = document.querySelector('.viewer-backdrop');
+      if (bd && !bd.hidden) {
+        violations.push(`${label}: .viewer-backdrop must stay hidden during active pinch`);
       }
       // Every visible .pinch-sharpen-canvas must cover 100% of its page's visible viewport (0 exposed seam edges!)
       const viewR = sc.getBoundingClientRect();
@@ -254,7 +267,7 @@ async function runMobileWebKitTorture() {
       maxScrollWidthDrift,
       maxScrollLeftDrift,
       centerDeltaPx: Math.round(centerDeltaPx * 10) / 10,
-      trackRestored: !st.classList.contains('is-gpu-zooming'),
+      trackRestored: Boolean(document.querySelector('.viewer-backdrop') && !document.querySelector('.viewer-backdrop')?.hidden),
       leftoverOverlays: document.querySelectorAll('.pinch-sharpen-canvas').length,
       violations,
     };
@@ -374,14 +387,53 @@ async function runMacDesktopTorture(name, browserType, launchOpts = {}) {
 
   await openSampleAndRotatePage2(page);
 
-  const track = await page.evaluate(() => ({
-    uniform: document.querySelector('.viewer-stack')?.classList.contains('is-uniform-track'),
-    winBg: getComputedStyle(document.querySelector('.viewer-window')).backgroundColor,
-    stackOverflow: getComputedStyle(document.querySelector('.viewer-stack')).overflow,
-  }));
-  assert.equal(track.uniform, true, `[${name}] Rotated page must keep .is-uniform-track`);
+  const track = await page.evaluate(() => {
+    const sc = document.querySelector('.viewer-scroll');
+    const bd = document.querySelector('.viewer-backdrop');
+    const tr = document.querySelector('.viewer-backdrop-track');
+    const p1 = document.querySelector('.pdf-page');
+    return {
+      outsideScroll: Boolean(bd && sc && !sc.contains(bd)),
+      backdropVisible: Boolean(bd && !bd.hidden && bd.getBoundingClientRect().width > 50),
+      widthDelta: bd && p1 ? Math.abs(bd.getBoundingClientRect().width - p1.getBoundingClientRect().width) : 999,
+      trackBg: tr ? getComputedStyle(tr).backgroundImage : '',
+      stackBg: getComputedStyle(document.querySelector('.viewer-stack')).backgroundImage,
+      winBg: getComputedStyle(document.querySelector('.viewer-window')).backgroundColor,
+      stackOverflow: getComputedStyle(document.querySelector('.viewer-stack')).overflow,
+    };
+  });
+  assert.equal(track.outsideScroll, true, `[${name}] .viewer-backdrop must sit outside .viewer-scroll`);
+  assert.equal(track.backdropVisible, true, `[${name}] Rotated page must keep .viewer-backdrop visible`);
+  assert.ok(track.widthDelta <= 2, `[${name}] Backdrop width must match page column (delta=${track.widthDelta})`);
+  assert.ok(track.trackBg.includes('gradient'), `[${name}] .viewer-backdrop-track must paint white page gradient`);
+  assert.equal(track.stackBg, 'none', `[${name}] 1.14M-px .viewer-stack must NOT paint a giant tiled background`);
   assert.equal(track.winBg, 'rgb(14, 14, 17)', `[${name}] Dark viewer-window bg mismatch`);
   assert.ok(track.stackOverflow.includes('clip') || track.stackOverflow.includes('hidden'), `[${name}] stack must isolate overflow`);
+
+  // Desktop sidebar toggle + bottom-of-book clamping check for viewport-locked backdrop
+  const desktopBackdropCheck = await page.evaluate(async () => {
+    const sc = document.querySelector('.viewer-scroll');
+    const bd = document.querySelector('.viewer-backdrop');
+    const toggle = document.querySelector('[data-sidebar-toggle]');
+    toggle?.click();
+    await new Promise((r) => setTimeout(r, 220));
+    const p1Open = document.querySelector('.pdf-page')?.getBoundingClientRect();
+    const bdOpen = bd?.getBoundingClientRect();
+    const alignDeltaSidebarOpen = p1Open && bdOpen ? Math.abs(p1Open.left - bdOpen.left) : 999;
+    toggle?.click();
+    await new Promise((r) => setTimeout(r, 220));
+    // Scroll to very bottom of the 2,076-page book: backdrop must NOT extend below the last page!
+    sc.scrollTop = sc.scrollHeight;
+    await new Promise((r) => setTimeout(r, 150));
+    const lastPage = document.querySelector('.pdf-page[data-page-index="2075"]')?.getBoundingClientRect();
+    const bdBot = bd?.getBoundingClientRect();
+    const bottomLeakPx = lastPage && bdBot && !bd.hidden ? bdBot.bottom - lastPage.bottom : 0;
+    sc.scrollTop = 0;
+    await new Promise((r) => setTimeout(r, 100));
+    return { alignDeltaSidebarOpen, bottomLeakPx };
+  });
+  assert.ok(desktopBackdropCheck.alignDeltaSidebarOpen <= 2, `[${name}] Backdrop misaligned when sidebar open: ${JSON.stringify(desktopBackdropCheck)}`);
+  assert.ok(desktopBackdropCheck.bottomLeakPx <= 2, `[${name}] Backdrop leaked below last page: ${JSON.stringify(desktopBackdropCheck)}`);
 
   // Jump to Page 200 and torture rapid ctrl+wheel in -> out -> in -> out
   await page.evaluate(() => {

@@ -1750,18 +1750,24 @@ try {
       buffer: globalThis.__perfBookBytes,
     });
     await wkPage.waitForFunction(() => Number(document.querySelector('.viewer-stack')?.dataset.totalPages) === 1000);
-    // Rotate page 1 (index 0) and confirm .viewer-stack KEEPS .is-uniform-track and .viewer-window has opaque bg
+    // Rotate page 1 (index 0) and confirm viewport-locked .viewer-backdrop stays active OUTSIDE .viewer-scroll and .viewer-window has opaque bg
     await wkPage.keyboard.press('r');
     await wkPage.waitForTimeout(200);
     const trackWithRot = await wkPage.evaluate(() => {
-      const stack = document.querySelector('.viewer-stack');
+      const sc = document.querySelector('.viewer-scroll');
+      const bd = document.querySelector('.viewer-backdrop');
+      const tr = document.querySelector('.viewer-backdrop-track');
       const win = document.querySelector('.viewer-window');
       return {
-        uniform: stack?.classList.contains('is-uniform-track'),
+        outsideScroll: Boolean(bd && sc && !sc.contains(bd)),
+        backdropVisible: Boolean(bd && !bd.hidden && bd.getBoundingClientRect().width > 50),
+        trackBg: tr ? getComputedStyle(tr).backgroundImage : '',
         winBg: win ? getComputedStyle(win).backgroundColor : '',
       };
     });
-    assert.equal(trackWithRot.uniform, true, `Rotated page must NOT disable .is-uniform-track: ${JSON.stringify(trackWithRot)}`);
+    assert.equal(trackWithRot.outsideScroll, true, `.viewer-backdrop must sit outside .viewer-scroll to avoid CoreAnimation tile eviction: ${JSON.stringify(trackWithRot)}`);
+    assert.equal(trackWithRot.backdropVisible, true, `Rotated page must NOT disable .viewer-backdrop: ${JSON.stringify(trackWithRot)}`);
+    assert.ok(trackWithRot.trackBg.includes('gradient'), `.viewer-backdrop-track must paint white page gradient: ${JSON.stringify(trackWithRot)}`);
     assert.ok(trackWithRot.winBg && trackWithRot.winBg !== 'rgba(0, 0, 0, 0)', `viewer-window must have opaque canvas bg: ${JSON.stringify(trackWithRot)}`);
 
     // Jump to page 400, pinch IN continuously, verify 1:1 .pinch-sharpen-canvas paints BEFORE touchend,
@@ -1797,7 +1803,7 @@ try {
         inOverlay: Boolean(c.closest('.pinch-sharpen-layer')),
         insideWindow: Boolean(c.closest('.viewer-window')),
       }));
-      const trackHiddenDuringPinch = Boolean(document.querySelector('.viewer-stack.is-gpu-zooming'));
+      const trackHiddenDuringPinch = Boolean(document.querySelector('.viewer-backdrop')?.hidden);
       // Lift finger 1 ONLY (1 finger still touching): must keep GPU zoom active and NOT commit yet!
       fireTouch('touchend', [[2, cx + 119, cy]]);
       const stillInGpuAfterOneFingerLift = Boolean(document.querySelector('.viewer-window')?.style.transform);
@@ -1806,7 +1812,7 @@ try {
       await new Promise((r) => setTimeout(r, 260));
       const promotedCrops = Array.from(document.querySelectorAll('.pdf-crop-canvas')).map((c) => ({ w: c.width, h: c.height }));
       const overlayAfterRelease = document.querySelectorAll('.pinch-sharpen-canvas').length;
-      const trackRestoredAfterRelease = !document.querySelector('.viewer-stack.is-gpu-zooming');
+      const trackRestoredAfterRelease = Boolean(document.querySelector('.viewer-backdrop') && !document.querySelector('.viewer-backdrop')?.hidden);
       return {
         overlayWhileHolding,
         trackHiddenDuringPinch,

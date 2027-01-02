@@ -918,6 +918,44 @@ button:focus:not(:focus-visible) {
   font-weight: 600;
 }
 
+.viewer-stage {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+}
+
+.viewer-stage:has(> .viewer-scroll.is-opening) .viewer-backdrop {
+  opacity: 0;
+}
+
+/* Viewport-locked GPU page track sitting OUTSIDE UIScrollView's 1M-px tiled backing store so iOS CoreAnimation
+   can NEVER evict it into black voids during fast flick-scrolling or scrollbar scrubbing! */
+.viewer-backdrop {
+  position: absolute;
+  pointer-events: none;
+  overflow: hidden;
+}
+
+.viewer-backdrop-track {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  height: calc(100% + var(--track-pitch, 812px));
+  background-image: linear-gradient(
+    to bottom,
+    #ffffff 0,
+    #ffffff var(--track-page-h, 792px),
+    transparent var(--track-page-h, 792px),
+    transparent var(--track-pitch, 812px)
+  );
+  background-size: 100% var(--track-pitch, 812px);
+  background-repeat: repeat-y;
+  will-change: transform;
+}
+
 /* Document Viewer */
 .viewer-scroll {
   flex: 1;
@@ -929,6 +967,7 @@ button:focus:not(:focus-visible) {
   overscroll-behavior: contain;
   touch-action: pan-x pan-y;
   position: relative;
+  background: transparent;
 }
 
 .viewer-scroll[data-tool='ink'] .pdf-page,
@@ -971,27 +1010,6 @@ button:focus:not(:focus-visible) {
   min-width: max-content;
   box-sizing: border-box;
   overflow: clip;
-}
-
-/* Chrome-style continuous GPU page track: keeps crisp white page boundaries painted across the entire
-   document height even when dragging the iOS scrollbar far ahead of JS virtualization (0 black void, 0 flashing!). */
-.viewer-stack.is-uniform-track {
-  background-image: linear-gradient(
-    to bottom,
-    #ffffff 0,
-    #ffffff var(--track-page-h, 792px),
-    transparent var(--track-page-h, 792px),
-    transparent var(--track-pitch, 812px)
-  );
-  background-size: var(--track-page-w, 612px) var(--track-pitch, 812px);
-  background-position: var(--track-x, center) 0;
-  background-repeat: repeat-y;
-  background-origin: content-box;
-  background-clip: content-box;
-}
-
-.viewer-stack.is-uniform-track.is-gpu-zooming {
-  background-image: none;
 }
 
 .viewer-window {
