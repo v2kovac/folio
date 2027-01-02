@@ -1125,6 +1125,17 @@ body:has(.find-bar:not([hidden])) .scroll-page-badge:not(.is-editing) {
   pointer-events: none;
 }
 
+.pdf-crop-canvas {
+  position: absolute;
+  display: block;
+  pointer-events: none;
+  border-radius: 3px;
+}
+
+.pdf-crop-canvas.is-pending {
+  opacity: 0;
+}
+
 .pdf-stage {
   position: absolute;
   top: 0;

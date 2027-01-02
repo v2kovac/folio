@@ -217,6 +217,11 @@ viewer.setOnPageRendered((docId, sourcePageIndex, rotation, canvas) => {
 viewer.setOnScrollSettled(() => {
   if (store.doc && !store.sidebarOpen) sidebar.prewarmAroundCurrent();
 });
+viewer.setOnLiveZoom((z) => {
+  const txt = `${Math.round(z * 100)}%`;
+  zoomLabelEl.textContent = txt;
+  mobileZoomLabelEl.textContent = txt;
+});
 const sidebarBackdrop = document.createElement('div');
 sidebarBackdrop.className = 'sidebar-backdrop';
 sidebarBackdrop.hidden = true;

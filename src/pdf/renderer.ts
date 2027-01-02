@@ -1,7 +1,7 @@
 import type { DocRecord, FormFieldInfo, PdfLinkInfo, Rotation } from '../types';
 import { registerWorkerOpfsWriter } from '../storage';
 import type { DetectionResult } from './detector';
-import type { SearchBatchMatch, SearchBatchPage, SearchRect, TextLayerLine } from './pdfiumWorker';
+import type { NormalizedRect, SearchBatchMatch, SearchBatchPage, SearchRect, TextLayerLine } from './pdfiumWorker';
 
 interface WorkerJob {
   type: string;
@@ -244,12 +244,25 @@ interface WorkerRenderResult {
   height: number;
   baseWidth: number;
   baseHeight: number;
+  cropNorm?: NormalizedRect;
 }
 
-function paintResultToCanvas(canvas: HTMLCanvasElement, res: WorkerRenderResult, onAttach?: () => void): boolean {
+function paintResultToCanvas(
+  canvas: HTMLCanvasElement,
+  res: WorkerRenderResult,
+  onAttach?: () => void,
+  useBitmapRenderer = false
+): boolean {
   canvas.width = res.targetW;
   canvas.height = res.targetH;
   onAttach?.();
+  if (useBitmapRenderer && res.bitmap) {
+    const bctx = canvas.getContext('bitmaprenderer');
+    if (bctx) {
+      bctx.transferFromImageBitmap(res.bitmap);
+      return true;
+    }
+  }
   const ctx = canvas.getContext('2d', { alpha: false });
   if (!ctx) {
     res.bitmap?.close();
@@ -275,8 +288,17 @@ export async function renderPageToCanvas(
   pageIndex: number,
   extraRotation: Rotation,
   cssScale: number,
-  options: { priority?: boolean; lane?: 'high' | 'thumb' | 'low'; dpr?: number; maxPixels?: number; onAttach?: () => void; renderAnnotations?: boolean } = {}
-): Promise<{ width: number; height: number; baseWidth: number; baseHeight: number; completed: boolean }> {
+  options: {
+    priority?: boolean;
+    lane?: 'high' | 'thumb' | 'low';
+    dpr?: number;
+    maxPixels?: number;
+    onAttach?: () => void;
+    renderAnnotations?: boolean;
+    crop?: NormalizedRect;
+    useBitmapRenderer?: boolean;
+  } = {}
+): Promise<{ width: number; height: number; baseWidth: number; baseHeight: number; completed: boolean; cropNorm?: NormalizedRect }> {
   const token = (renderTokens.get(canvas) ?? 0) + 1;
   renderTokens.set(canvas, token);
   const isCancelled = () => renderTokens.get(canvas) !== token;
@@ -302,6 +324,7 @@ export async function renderPageToCanvas(
         dpr,
         maxPixels,
         renderAnnotations: Boolean(options.renderAnnotations),
+        crop: options.crop,
       },
       { lane, isCancelled }
     );
@@ -317,11 +340,18 @@ export async function renderPageToCanvas(
       };
     }
 
-    const painted = paintResultToCanvas(canvas, res, options.onAttach);
+    const painted = paintResultToCanvas(canvas, res, options.onAttach, Boolean(options.useBitmapRenderer));
     if (!painted || isCancelled()) {
       return { width: res.width, height: res.height, baseWidth: res.baseWidth, baseHeight: res.baseHeight, completed: false };
     }
-    return { width: res.width, height: res.height, baseWidth: res.baseWidth, baseHeight: res.baseHeight, completed: true };
+    return {
+      width: res.width,
+      height: res.height,
+      baseWidth: res.baseWidth,
+      baseHeight: res.baseHeight,
+      completed: true,
+      cropNorm: res.cropNorm,
+    };
   } finally {
     if (isPriority) activePriorityRenders = Math.max(0, activePriorityRenders - 1);
   }

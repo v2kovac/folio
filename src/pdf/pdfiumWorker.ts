@@ -623,6 +623,13 @@ function handleGetAllPageSizes(
   return { widths, heights };
 }
 
+export interface NormalizedRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
 async function handleRenderPage(
   m: WrappedPdfiumModule,
   docId: string,
@@ -631,7 +638,8 @@ async function handleRenderPage(
   cssScale: number,
   dpr: number,
   maxPixels: number,
-  renderAnnotations: boolean
+  renderAnnotations: boolean,
+  crop?: NormalizedRect
 ): Promise<{
   bitmap?: ImageBitmap;
   rgbaBuffer?: ArrayBuffer;
@@ -641,6 +649,7 @@ async function handleRenderPage(
   height: number;
   baseWidth: number;
   baseHeight: number;
+  cropNorm?: NormalizedRect;
 }> {
   const entry = docs.get(docId);
   if (!entry) throw new Error(`Document not loaded: ${docId}`);
@@ -653,11 +662,40 @@ async function handleRenderPage(
     const { pageW: baseWidth, pageH: baseHeight, fpdfRot } = getVisualPageSize(m, page, extraRotation);
     const width = baseWidth * cssScale;
     const height = baseHeight * cssScale;
-    const rawW = width * dpr;
-    const rawH = height * dpr;
-    const pixelScale = rawW * rawH > maxPixels ? Math.sqrt(maxPixels / (rawW * rawH)) : 1;
-    const targetW = Math.max(1, Math.floor(rawW * pixelScale));
-    const targetH = Math.max(1, Math.floor(rawH * pixelScale));
+    const fullW = Math.max(1, Math.round(width * dpr));
+    const fullH = Math.max(1, Math.round(height * dpr));
+
+    let targetW: number;
+    let targetH: number;
+    let startX = 0;
+    let startY = 0;
+    let sizeX: number;
+    let sizeY: number;
+    let cropNorm: NormalizedRect | undefined;
+
+    if (crop) {
+      const cx0 = Math.max(0, Math.min(fullW - 1, Math.floor(Math.max(0, crop.x) * fullW)));
+      const cy0 = Math.max(0, Math.min(fullH - 1, Math.floor(Math.max(0, crop.y) * fullH)));
+      const cx1 = Math.max(cx0 + 1, Math.min(fullW, Math.ceil(Math.min(1, crop.x + crop.w) * fullW)));
+      const cy1 = Math.max(cy0 + 1, Math.min(fullH, Math.ceil(Math.min(1, crop.y + crop.h) * fullH)));
+      const rawCropW = cx1 - cx0;
+      const rawCropH = cy1 - cy0;
+      const pixelScale = rawCropW * rawCropH > maxPixels ? Math.sqrt(maxPixels / (rawCropW * rawCropH)) : 1;
+      targetW = Math.max(1, Math.floor(rawCropW * pixelScale));
+      targetH = Math.max(1, Math.floor(rawCropH * pixelScale));
+      sizeX = Math.max(1, Math.round(fullW * pixelScale));
+      sizeY = Math.max(1, Math.round(fullH * pixelScale));
+      startX = -Math.round(cx0 * pixelScale);
+      startY = -Math.round(cy0 * pixelScale);
+      cropNorm = { x: cx0 / fullW, y: cy0 / fullH, w: rawCropW / fullW, h: rawCropH / fullH };
+    } else {
+      const pixelScale = fullW * fullH > maxPixels ? Math.sqrt(maxPixels / (fullW * fullH)) : 1;
+      targetW = Math.max(1, Math.floor(fullW * pixelScale));
+      targetH = Math.max(1, Math.floor(fullH * pixelScale));
+      sizeX = targetW;
+      sizeY = targetH;
+    }
+
     const rowBytes = targetW * 4;
     const totalBytes = rowBytes * targetH;
 
@@ -682,7 +720,7 @@ async function handleRenderPage(
 
     // 0x10 = FPDF_REVERSE_BYTE_ORDER (outputs RGBA instead of BGRA); 0x01 = FPDF_ANNOT
     const flags = 0x10 | (renderAnnotations ? 0x01 : 0);
-    m.FPDF_RenderPageBitmap(bitmap, page, 0, 0, targetW, targetH, fpdfRot, flags);
+    m.FPDF_RenderPageBitmap(bitmap, page, startX, startY, sizeX, sizeY, fpdfRot, flags);
 
     const bufPtr = m.FPDFBitmap_GetBuffer(bitmap);
     const stride = m.FPDFBitmap_GetStride(bitmap);
@@ -722,7 +760,7 @@ async function handleRenderPage(
       if (offscreenCtx) {
         offscreenCtx.putImageData(new ImageData(rgba, targetW, targetH), 0, 0);
         const imageBitmap = offscreenCanvas.transferToImageBitmap();
-        return { bitmap: imageBitmap, targetW, targetH, width, height, baseWidth, baseHeight };
+        return { bitmap: imageBitmap, targetW, targetH, width, height, baseWidth, baseHeight, cropNorm };
       }
     }
     if (canBitmap) {
@@ -733,9 +771,9 @@ async function handleRenderPage(
       } catch {
         imageBitmap = await createImageBitmap(imgData);
       }
-      return { bitmap: imageBitmap, targetW, targetH, width, height, baseWidth, baseHeight };
+      return { bitmap: imageBitmap, targetW, targetH, width, height, baseWidth, baseHeight, cropNorm };
     }
-    return { rgbaBuffer: rgba.buffer, targetW, targetH, width, height, baseWidth, baseHeight };
+    return { rgbaBuffer: rgba.buffer, targetW, targetH, width, height, baseWidth, baseHeight, cropNorm };
   } catch (err) {
     if (bitmap) m.FPDFBitmap_Destroy(bitmap);
     throw err;
@@ -1750,7 +1788,8 @@ self.onmessage = async (event: MessageEvent) => {
         payload.cssScale as number,
         payload.dpr as number,
         payload.maxPixels as number,
-        Boolean(payload.renderAnnotations)
+        Boolean(payload.renderAnnotations),
+        payload.crop as NormalizedRect | undefined
       );
       const transfer: Transferable[] = [];
       if (res.bitmap) transfer.push(res.bitmap);
