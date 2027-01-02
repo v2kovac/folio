@@ -1125,47 +1125,6 @@ body:has(.find-bar:not([hidden])) .scroll-page-badge:not(.is-editing) {
   pointer-events: none;
 }
 
-.pdf-tile-canvas {
-  position: absolute;
-  display: block;
-  pointer-events: none;
-}
-
-.pdf-tile-canvas.is-pending {
-  opacity: 0;
-}
-
-/* Viewport-locked fast-scrub preview layer: immune to WebKit async tile drop during 100k px/sec scrollbar drags */
-.scrub-stage {
-  position: fixed;
-  z-index: 15;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  pointer-events: none;
-  background: var(--bg);
-}
-
-.scrub-stage[hidden] {
-  display: none;
-}
-
-.scrub-card {
-  position: relative;
-  background: #ffffff;
-  border-radius: 3px;
-  box-shadow: var(--page-shadow);
-  overflow: hidden;
-  max-width: calc(100% - 20px);
-  max-height: calc(100% - 24px);
-}
-
-.scrub-canvas {
-  display: block;
-  width: 100%;
-  height: 100%;
-}
-
 .pdf-stage {
   position: absolute;
   top: 0;

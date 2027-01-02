@@ -1,9 +1,8 @@
 import type { DocRecord, FormFieldInfo, PdfLinkInfo, Rotation } from '../types';
 import { registerWorkerOpfsWriter } from '../storage';
 import type { DetectionResult } from './detector';
-import type { RenderCropRect, SearchBatchMatch, SearchBatchPage, SearchRect, TextLayerLine } from './pdfiumWorker';
+import type { SearchBatchMatch, SearchBatchPage, SearchRect, TextLayerLine } from './pdfiumWorker';
 
-export type { RenderCropRect };
 export type RenderLane = 'high' | 'thumb' | 'low';
 
 interface PrimaryJob {
@@ -20,7 +19,6 @@ interface PoolRenderJob {
   srcId: string;
   payload: Record<string, unknown>;
   lane: RenderLane;
-  lifo: boolean;
   isCancelled: () => boolean;
   resolve: (value: WorkerRenderResult | null) => void;
   reject: (err: unknown) => void;
@@ -159,22 +157,19 @@ function canSecondaryOpenDoc(doc: DocRecord, srcId: string): boolean {
 
 function takeNextRenderJob(queue: PoolRenderJob[], forSecondary: boolean): PoolRenderJob | null {
   while (queue.length > 0) {
-    // LIFO for fast-scroll/zoom viewport renders: always pick the freshest visible request first!
-    const peekIdx = queue[queue.length - 1].lifo ? queue.length - 1 : 0;
-    const job = queue[peekIdx];
+    const job = queue[0];
     if (job.isCancelled()) {
-      queue.splice(peekIdx, 1);
+      queue.shift();
       job.resolve(null);
       continue;
     }
     if (forSecondary && !canSecondaryOpenDoc(job.doc, job.srcId)) {
-      // Find another eligible job in this queue without stalling this secondary core
       const altIdx = queue.findIndex((j) => !j.isCancelled() && canSecondaryOpenDoc(j.doc, j.srcId));
       if (altIdx < 0) return null;
       const [alt] = queue.splice(altIdx, 1);
       return alt;
     }
-    queue.splice(peekIdx, 1);
+    queue.shift();
     return job;
   }
   return null;
@@ -306,7 +301,7 @@ function callRenderPool(
   doc: DocRecord,
   srcId: string,
   payload: Record<string, unknown>,
-  options: { lane: RenderLane; lifo?: boolean; isCancelled: () => boolean }
+  options: { lane: RenderLane; isCancelled: () => boolean }
 ): Promise<WorkerRenderResult | null> {
   getPrimarySlot();
   // Never spawn secondary workers mid-cold-open — warmRenderPool() runs from main.ts AFTER Page 1 paints!
@@ -316,7 +311,6 @@ function callRenderPool(
       srcId,
       payload,
       lane: options.lane,
-      lifo: Boolean(options.lifo),
       isCancelled: options.isCancelled,
       resolve,
       reject,
@@ -471,10 +465,6 @@ interface WorkerRenderResult {
   height: number;
   baseWidth: number;
   baseHeight: number;
-  cropX?: number;
-  cropY?: number;
-  cropW?: number;
-  cropH?: number;
 }
 
 function paintResultToCanvas(canvas: HTMLCanvasElement, res: WorkerRenderResult, onAttach?: () => void): boolean {
@@ -509,24 +499,12 @@ export async function renderPageToCanvas(
   options: {
     priority?: boolean;
     lane?: RenderLane;
-    lifo?: boolean;
     dpr?: number;
     maxPixels?: number;
-    crop?: RenderCropRect;
     onAttach?: () => void;
     renderAnnotations?: boolean;
   } = {}
-): Promise<{
-  width: number;
-  height: number;
-  baseWidth: number;
-  baseHeight: number;
-  cropX?: number;
-  cropY?: number;
-  cropW?: number;
-  cropH?: number;
-  completed: boolean;
-}> {
+): Promise<{ width: number; height: number; baseWidth: number; baseHeight: number; completed: boolean }> {
   const token = (renderTokens.get(canvas) ?? 0) + 1;
   renderTokens.set(canvas, token);
   const isCancelled = () => renderTokens.get(canvas) !== token;
@@ -553,9 +531,8 @@ export async function renderPageToCanvas(
         dpr,
         maxPixels,
         renderAnnotations: Boolean(options.renderAnnotations),
-        crop: options.crop,
       },
-      { lane, lifo: options.lifo, isCancelled }
+      { lane, isCancelled }
     );
 
     if (!res || isCancelled()) {
@@ -573,17 +550,7 @@ export async function renderPageToCanvas(
     if (!painted || isCancelled()) {
       return { width: res.width, height: res.height, baseWidth: res.baseWidth, baseHeight: res.baseHeight, completed: false };
     }
-    return {
-      width: res.width,
-      height: res.height,
-      baseWidth: res.baseWidth,
-      baseHeight: res.baseHeight,
-      cropX: res.cropX,
-      cropY: res.cropY,
-      cropW: res.cropW,
-      cropH: res.cropH,
-      completed: true,
-    };
+    return { width: res.width, height: res.height, baseWidth: res.baseWidth, baseHeight: res.baseHeight, completed: true };
   } finally {
     if (isPriority) activePriorityRenders = Math.max(0, activePriorityRenders - 1);
   }

@@ -1598,16 +1598,9 @@ try {
       `Rotated landscape page must match column width with zero horizontal overflow: ${JSON.stringify(mixedCenter)}`
     );
     // Zoom in and back out to Fit Width -> must return with zero horizontal drift (scrollLeft === 0)
-    // and trigger high-zoom PDFium viewport tile rendering cleanly above threshold, then release tile on Fit Width!
-    for (let z = 0; z < 8; z++) await wkPage.click('[data-m-zoom-in]');
-    await wkPage.waitForSelector('.pdf-page canvas.pdf-tile-canvas:not(.is-pending)', { timeout: 5000 });
-    const tileInfo = await wkPage.evaluate(() => {
-      const t = document.querySelector('.pdf-page canvas.pdf-tile-canvas:not(.is-pending)');
-      return t ? { w: t.width, h: t.height, styleW: t.style.width, styleH: t.style.height } : null;
-    });
-    assert.ok(tileInfo && tileInfo.w > 100 && tileInfo.h > 100, `High zoom must render crisp viewport tile: ${JSON.stringify(tileInfo)}`);
+    await wkPage.click('[data-m-zoom-in]');
+    await wkPage.click('[data-m-zoom-in]');
     await wkPage.click('[data-m-zoom-fit]');
-    await wkPage.waitForFunction(() => document.querySelectorAll('canvas.pdf-tile-canvas').length === 0, undefined, { timeout: 4000 });
     const afterZoomBack = await wkPage.evaluate(() => {
       const sc = document.querySelector('.viewer-scroll');
       return { scrollLeft: sc.scrollLeft, scrollW: sc.scrollWidth, vw: sc.clientWidth };
@@ -1650,38 +1643,15 @@ try {
       const c = document.querySelector('.pdf-page[data-page-index="349"] canvas:not(.is-pending)');
       return c && c.width > 100 && getComputedStyle(c).opacity === '1';
     }, { timeout: 8000 });
-    // Continuous high-velocity scrollbar drag across 1,000 pages must engage viewport-locked .scrub-stage
-    // with painted live page previews (zero black screen!), then hand off cleanly to crisp Retina on stop.
-    const scrubCheck = await wkPage.evaluate(async () => {
+    // Jump back to 921 for composited screenshot verification
+    await wkPage.evaluate(() => {
       const sc = document.querySelector('.viewer-scroll');
-      const steps = [150, 300, 450, 600, 750, 920];
-      let sawStage = false;
-      let paintedPage = '';
-      for (const pg of steps) {
-        sc.scrollTop = Math.round((sc.scrollHeight - sc.clientHeight) * (pg / 999));
-        await new Promise((r) => requestAnimationFrame(r));
-        const stage = document.querySelector('.scrub-stage');
-        const c = document.querySelector('.scrub-canvas');
-        if (stage && !stage.hidden) sawStage = true;
-        if (c?.dataset.scrubPage) paintedPage = c.dataset.scrubPage;
-      }
-      // Give the final 2ms scrub frame a brief moment to complete if still in flight
-      if (!paintedPage) {
-        await new Promise((r) => setTimeout(r, 40));
-        const c = document.querySelector('.scrub-canvas');
-        if (c?.dataset.scrubPage) paintedPage = c.dataset.scrubPage;
-      }
-      return { sawStage, paintedPage };
+      if (sc) sc.scrollTop = Math.round((sc.scrollHeight - sc.clientHeight) * (920 / 999));
     });
-    assert.ok(
-      scrubCheck.sawStage && Boolean(scrubCheck.paintedPage),
-      `Continuous scrollbar scrub must show painted viewport-locked preview (zero black screen): ${JSON.stringify(scrubCheck)}`
-    );
     await wkPage.waitForFunction(() => {
-      const stage = document.querySelector('.scrub-stage');
-      const c = document.querySelector('.pdf-page[data-page-index="920"] canvas.pdf-canvas:not(.is-pending)');
-      return stage?.hidden && c && c.width > 100 && getComputedStyle(c).opacity === '1';
-    }, undefined, { timeout: 8000 });
+      const c = document.querySelector('.pdf-page[data-page-index="920"] canvas:not(.is-pending)');
+      return c && c.width > 100 && getComputedStyle(c).opacity === '1';
+    }, { timeout: 8000 });
 
     // Verify composited WebKit screenshot on page 921 isn't black or blank!
     const p921Png = await wkPage.locator('.pdf-page[data-page-index="920"]').screenshot({ type: 'png' });
