@@ -22,6 +22,7 @@ export class HomeView {
   private searchInput: HTMLInputElement;
   private searchClearBtn: HTMLButtonElement;
   private filterQuery = '';
+  private lastRenderSig = '';
 
   private handlers: {
     onOpenPicker: () => void;
@@ -305,6 +306,13 @@ export class HomeView {
     }
 
     const docs = this.getFilteredDocs();
+    const minuteBucket = Math.floor(Date.now() / 60000);
+    const sig = `${minuteBucket}|${this.filterQuery.trim()}|${docs
+      .map((d) => `${d.id}:${d.updatedAt}:${d.name}:${d.pageCount}:${d.editCount}:${d.thumbnailDataUrl.length}`)
+      .join(',')}`;
+    if (sig === this.lastRenderSig) return;
+    this.lastRenderSig = sig;
+
     this.recentGrid.innerHTML = '';
 
     if (allDocs.length > 0 && docs.length === 0) {
@@ -322,7 +330,7 @@ export class HomeView {
         <div class="recent-thumb">
           ${
             doc.thumbnailDataUrl
-              ? `<img src="${doc.thumbnailDataUrl}" alt="${this.escape(doc.name)}" loading="lazy" />`
+              ? `<img src="${doc.thumbnailDataUrl}" alt="${this.escape(doc.name)}" decoding="sync" />`
               : `<div class="recent-thumb-fallback">${iconSvg('file-text', 24)}</div>`
           }
           <button type="button" class="recent-del-btn" data-del title="Remove from recent" aria-label="Remove">${iconSvg('trash', 13)}</button>

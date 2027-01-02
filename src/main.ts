@@ -1207,5 +1207,4 @@ void (async () => {
   }
   await initPromise;
   syncShell();
-  homeView.render();
 })();
