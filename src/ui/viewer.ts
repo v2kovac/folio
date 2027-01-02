@@ -2036,12 +2036,14 @@ export class DocumentViewer {
       // Record exact programmatic scrollTop so the async scroll event NEVER hijacks zoom with stale intermediate renders!
       this.expectedZoomScrollTop = this.el.scrollTop;
       this.suppressZoomScrollUntil = performance.now() + 140;
-      // Guard against async iOS UIScrollView contentOffset clamp on zoom-out!
+      // Guard ONLY against an async iOS UIScrollView clamp to the literal bottom of the PDF on zoom-out
       if (zoom < prevZoom) {
         const expected = targetTop;
         const tok = zoomToken;
         requestAnimationFrame(() => {
-          if (tok === this.zoomSessionToken && !this.gpuZoomActive && Math.abs(this.el.scrollTop - expected) > 25) {
+          const maxScroll = Math.max(0, this.el.scrollHeight - this.el.clientHeight);
+          const clampedToBottom = maxScroll > 400 && this.el.scrollTop >= maxScroll - 40 && expected < maxScroll - 300;
+          if (tok === this.zoomSessionToken && !this.gpuZoomActive && clampedToBottom) {
             this.expectedZoomScrollTop = expected;
             this.suppressZoomScrollUntil = performance.now() + 90;
             this.el.scrollTop = expected;
