@@ -5,6 +5,7 @@ import {
   clearPdfProxyCache,
   prewarmPdfWorker,
   snapshotCanvasThumbnail,
+  warmRenderPool,
 } from './pdf/renderer';
 import { clearSearchIndexCache, searchDocumentIncremental, type SearchMatch } from './pdf/search';
 import { invalidateExportCache, scheduleBackgroundExport } from './pdf/exportCache';
@@ -961,8 +962,11 @@ store.subscribe((kind) => {
         },
         onFirstPaint: () => {
           finishFirstPaint();
-          // Defer thumbnail JPEG encode & IndexedDB save by one frame so freshly painted pages commit to screen first
-          requestAnimationFrame(() => snapshotInitialSave());
+          // Defer thumbnail JPEG encode, pool warm-up & IndexedDB save by one frame so Page 1 commits first
+          requestAnimationFrame(() => {
+            warmRenderPool();
+            snapshotInitialSave();
+          });
         },
       })
       .then(() => {

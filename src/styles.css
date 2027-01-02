@@ -1125,6 +1125,16 @@ body:has(.find-bar:not([hidden])) .scroll-page-badge:not(.is-editing) {
   pointer-events: none;
 }
 
+.pdf-tile-canvas {
+  position: absolute;
+  display: block;
+  pointer-events: none;
+}
+
+.pdf-tile-canvas.is-pending {
+  opacity: 0;
+}
+
 .pdf-stage {
   position: absolute;
   top: 0;

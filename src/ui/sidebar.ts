@@ -1,13 +1,13 @@
 import { store } from '../state';
 import { hasSourceDoc } from '../storage';
-import { cancelPageRender, hasActiveViewerRenders, renderPageToCanvas } from '../pdf/renderer';
+import { cancelPageRender, renderPageToCanvas } from '../pdf/renderer';
 import { iconSvg } from '../icons';
 
 // Fixed card layout: 152px canvas wrap + 5px gap + 15px label = 172px card + 12px gap = 184px slot
 const CARD_HEIGHT = 172;
 const CARD_GAP = 12;
 const SLOT_HEIGHT = CARD_HEIGHT + CARD_GAP;
-const BUFFER_CARDS = 4;
+const BUFFER_CARDS = 6;
 
 export class PageSidebar {
   el: HTMLElement;
@@ -73,20 +73,10 @@ export class PageSidebar {
           this.scrollRaf = requestAnimationFrame(() => {
             this.scrollRaf = null;
             this.syncWindow(false);
+            // Zero debounce: dedicated secondary PDFium worker(s) render thumbnails in parallel immediately!
+            this.renderVisibleThumbnails();
           });
         }
-        if (this.renderTimer !== null) window.clearTimeout(this.renderTimer);
-        this.renderTimer = window.setTimeout(() => {
-          this.renderTimer = null;
-          if (hasActiveViewerRenders()) {
-            this.renderTimer = window.setTimeout(() => {
-              this.renderTimer = null;
-              this.renderVisibleThumbnails();
-            }, 120);
-            return;
-          }
-          this.renderVisibleThumbnails();
-        }, 90);
       },
       { passive: true }
     );
@@ -180,8 +170,8 @@ export class PageSidebar {
     this.thumbCacheBytes += bytes;
 
     const isMobile = window.innerWidth <= 768;
-    const maxThumbs = isMobile ? 80 : 140;
-    const maxBytes = isMobile ? 24 * 1024 * 1024 : 40 * 1024 * 1024;
+    const maxThumbs = isMobile ? 200 : 400;
+    const maxBytes = isMobile ? 36 * 1024 * 1024 : 72 * 1024 * 1024;
     while (this.thumbCache.size > 1 && (this.thumbCache.size > maxThumbs || this.thumbCacheBytes > maxBytes)) {
       const oldest = this.thumbCache.keys().next().value;
       if (oldest === undefined) break;
@@ -337,11 +327,22 @@ export class PageSidebar {
 
     const viewTop = this.listEl.scrollTop;
     const viewH = Math.max(400, this.listEl.clientHeight);
-    const visStart = Math.max(this.mountedStart, Math.floor(viewTop / SLOT_HEIGHT) - 1);
-    const visEnd = Math.min(this.mountedEnd, Math.ceil((viewTop + viewH) / SLOT_HEIGHT) + 1);
+    const visStart = Math.max(this.mountedStart, Math.floor(viewTop / SLOT_HEIGHT));
+    const visEnd = Math.min(this.mountedEnd, Math.ceil((viewTop + viewH) / SLOT_HEIGHT));
+    const center = Math.round((visStart + visEnd) / 2);
 
-    // Render currently visible cards first, then 1-2 immediate buffer cards
-    for (let i = visStart; i <= visEnd; i++) {
+    // Order visible cards first (center-outward), then the full mounted ±6 buffer so scrolling hits warm canvases
+    const ordered: number[] = [];
+    for (let i = visStart; i <= visEnd; i++) ordered.push(i);
+    ordered.sort((a, b) => Math.abs(a - center) - Math.abs(b - center));
+    for (let d = 1; d <= BUFFER_CARDS; d++) {
+      const below = visEnd + d;
+      if (below <= this.mountedEnd) ordered.push(below);
+      const above = visStart - d;
+      if (above >= this.mountedStart) ordered.push(above);
+    }
+
+    for (const i of ordered) {
       const card = this.mountedCards.get(i);
       if (!card || card.dataset.rendered === '1') continue;
       const page = doc.pages[i];
@@ -354,10 +355,11 @@ export class PageSidebar {
       canvas.className = 'thumb-canvas is-pending';
       const cacheKey = this.getThumbCacheKey(page.docId, page.sourcePageIndex, page.rotation);
 
-      // Cap thumbnails strictly to ~60K pixels (~1ms in PDFium WASM even for huge 2400x3200 scanned PDFs!)
-      void renderPageToCanvas(canvas, doc, page.docId, page.sourcePageIndex, page.rotation, 0.35, {
+      // Cap thumbnails strictly to 48K pixels (~1ms in PDFium WASM on secondary worker pool!)
+      void renderPageToCanvas(canvas, doc, page.docId, page.sourcePageIndex, page.rotation, 0.32, {
+        lane: 'thumb',
         dpr: 1,
-        maxPixels: 60_000,
+        maxPixels: 48_000,
         onAttach: () => {
           if (token === this.renderToken && card.dataset.rendered === '1' && card.isConnected) {
             wrap.prepend(canvas);
@@ -533,6 +535,7 @@ export class PageSidebar {
     if (activeChanged) {
       const nextTop = this.computeScrollTopForIndex(store.currentPageIndex, false);
       this.syncWindow(false, nextTop);
+      this.renderVisibleThumbnails();
     }
     this.mountedCards.get(store.currentPageIndex)?.classList.add('is-active');
   }

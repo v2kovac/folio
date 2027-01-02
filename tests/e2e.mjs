@@ -61,7 +61,7 @@ try {
   });
 
   // Track window.open calls for About commands & count Web Worker spawns:
-  // - PDFium WASM worker must stay <= 1 across all doc opens/closes/thumbnails
+  // - PDFium WASM worker pool must stay bounded (<= 4 workers across all doc opens/closes/thumbnails)
   // - Ephemeral export workers must all terminate cleanly (0 live when idle)
   await context.addInitScript(() => {
     window.__openedUrls = [];
@@ -563,7 +563,7 @@ try {
     assert.equal(await page.locator('.thumb-card').nth(1).evaluate((el) => el.classList.contains('is-active')), true, 'Zooming Out on Page 2 must stay on Page 2');
 
     // Desktop trackpad pinch (ctrlKey wheel) must zoom the PDF (not browser page) and keep Page 2 active
-    const canvasWidthBeforeZoomOut = await page.locator('.pdf-page').nth(1).locator('canvas').evaluate((c) => c.width);
+    const canvasWidthBeforeZoomOut = await page.locator('.pdf-page').nth(1).locator('canvas.pdf-canvas').evaluate((c) => c.width);
     const pinchResult = await page.evaluate(() => {
       const el = document.querySelector('.viewer-scroll');
       const r = el.getBoundingClientRect();
@@ -584,7 +584,7 @@ try {
     const zoomedPct = parseInt(await page.locator('[data-zoom-fit]').innerText(), 10);
     assert.ok(zoomedPct > 110, `Expected trackpad pinch-in to zoom PDF above 110%, got ${zoomedPct}%`);
     await page.waitForTimeout(200);
-    const canvasWidthHigh = await page.locator('.pdf-page').nth(1).locator('canvas').evaluate((c) => c.width);
+    const canvasWidthHigh = await page.locator('.pdf-page').nth(1).locator('canvas.pdf-canvas').evaluate((c) => c.width);
     assert.ok(canvasWidthHigh >= canvasWidthBeforeZoomOut, 'Zooming in should sharpen or keep canvas resolution');
 
     // Zooming OUT via trackpad must NOT downgrade/blur the already-sharp canvas
@@ -603,7 +603,7 @@ try {
       );
     });
     await page.waitForTimeout(200);
-    const canvasWidthAfterZoomOut = await page.locator('.pdf-page').nth(1).locator('canvas').evaluate((c) => c.width);
+    const canvasWidthAfterZoomOut = await page.locator('.pdf-page').nth(1).locator('canvas.pdf-canvas').evaluate((c) => c.width);
     assert.equal(canvasWidthAfterZoomOut, canvasWidthHigh, 'Zooming out must keep existing high-res canvas without re-rendering blurry');
 
     await runCommand('Fit Page to Width', 'Fit Page to Width');
@@ -1598,9 +1598,16 @@ try {
       `Rotated landscape page must match column width with zero horizontal overflow: ${JSON.stringify(mixedCenter)}`
     );
     // Zoom in and back out to Fit Width -> must return with zero horizontal drift (scrollLeft === 0)
-    await wkPage.click('[data-m-zoom-in]');
-    await wkPage.click('[data-m-zoom-in]');
+    // and trigger high-zoom PDFium viewport tile rendering cleanly above threshold, then release tile on Fit Width!
+    for (let z = 0; z < 8; z++) await wkPage.click('[data-m-zoom-in]');
+    await wkPage.waitForSelector('.pdf-page canvas.pdf-tile-canvas:not(.is-pending)', { timeout: 5000 });
+    const tileInfo = await wkPage.evaluate(() => {
+      const t = document.querySelector('.pdf-page canvas.pdf-tile-canvas:not(.is-pending)');
+      return t ? { w: t.width, h: t.height, styleW: t.style.width, styleH: t.style.height } : null;
+    });
+    assert.ok(tileInfo && tileInfo.w > 100 && tileInfo.h > 100, `High zoom must render crisp viewport tile: ${JSON.stringify(tileInfo)}`);
     await wkPage.click('[data-m-zoom-fit]');
+    await wkPage.waitForFunction(() => document.querySelectorAll('canvas.pdf-tile-canvas').length === 0, undefined, { timeout: 4000 });
     const afterZoomBack = await wkPage.evaluate(() => {
       const sc = document.querySelector('.viewer-scroll');
       return { scrollLeft: sc.scrollLeft, scrollW: sc.scrollWidth, vw: sc.clientWidth };
@@ -1753,8 +1760,8 @@ try {
     liveExport: window.__liveExportWorkers,
   }));
   assert.ok(
-    workerStats.pdfium <= 1,
-    `Expected at most 1 PDFium Web Worker across doc opens/closes/thumbnails, got ${workerStats.pdfium}`
+    workerStats.pdfium >= 1 && workerStats.pdfium <= 4,
+    `Expected bounded PDFium Web Worker pool (1..4) across doc opens/closes/thumbnails, got ${workerStats.pdfium}`
   );
   assert.equal(
     workerStats.liveExport,
