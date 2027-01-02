@@ -7,7 +7,8 @@ import { iconSvg } from '../icons';
 const CARD_HEIGHT = 172;
 const CARD_GAP = 12;
 const SLOT_HEIGHT = CARD_HEIGHT + CARD_GAP;
-const BUFFER_CARDS = 4;
+const BUFFER_CARDS = 6;
+const THUMB_MAX_PIXELS = 28_000;
 
 export class PageSidebar {
   el: HTMLElement;
@@ -27,7 +28,7 @@ export class PageSidebar {
   private renderToken = 0;
   private thumbnailsEnabled = false;
   private scrollDir: 1 | -1 = 1;
-  private prewarmingKeys = new Set<string>();
+  private prewarmingJobs = new Map<string, { index: number; canvas: HTMLCanvasElement }>();
   private templateCard: HTMLDivElement | null = null;
   private templateCanDelete = false;
 
@@ -153,14 +154,30 @@ export class PageSidebar {
     this.windowEl.style.setProperty('--sb-bottom', '0px');
   }
 
+  private cancelStalePrewarms(keepMin: number, keepMax: number): void {
+    for (const [key, job] of this.prewarmingJobs) {
+      if (job.index < keepMin || job.index > keepMax) {
+        cancelPageRender(job.canvas);
+        job.canvas.width = 0;
+        job.canvas.height = 0;
+        this.prewarmingJobs.delete(key);
+      }
+    }
+  }
+
   private clearThumbCache(): void {
+    for (const job of this.prewarmingJobs.values()) {
+      cancelPageRender(job.canvas);
+      job.canvas.width = 0;
+      job.canvas.height = 0;
+    }
+    this.prewarmingJobs.clear();
     for (const entry of this.thumbCache.values()) {
       entry.canvas.width = 0;
       entry.canvas.height = 0;
     }
     this.thumbCache.clear();
     this.thumbCacheBytes = 0;
-    this.prewarmingKeys.clear();
   }
 
   private getThumbCacheKey(docId: string, sourcePageIndex: number, rotation: number): string {
@@ -169,7 +186,7 @@ export class PageSidebar {
 
   private evictThumbCache(): void {
     const isMobile = window.innerWidth <= 768;
-    const maxThumbs = isMobile ? 200 : 400;
+    const maxThumbs = isMobile ? 350 : 600;
     const maxBytes = isMobile ? 36 * 1024 * 1024 : 72 * 1024 * 1024;
     while (this.thumbCache.size > 1 && (this.thumbCache.size > maxThumbs || this.thumbCacheBytes > maxBytes)) {
       const oldest = this.thumbCache.keys().next().value;
@@ -389,16 +406,20 @@ export class PageSidebar {
       const page = doc.pages[i];
       if (!page || !hasSourceDoc(doc, page.docId)) continue;
       const cacheKey = this.getThumbCacheKey(page.docId, page.sourcePageIndex, page.rotation);
-      if (this.thumbCache.has(cacheKey) || this.prewarmingKeys.has(cacheKey)) continue;
-      this.prewarmingKeys.add(cacheKey);
+      if (this.thumbCache.has(cacheKey) || this.prewarmingJobs.has(cacheKey)) continue;
       const canvas = document.createElement('canvas');
-      void renderPageToCanvas(canvas, doc, page.docId, page.sourcePageIndex, page.rotation, 0.32, {
+      this.prewarmingJobs.set(cacheKey, { index: i, canvas });
+      void renderPageToCanvas(canvas, doc, page.docId, page.sourcePageIndex, page.rotation, 0.28, {
         lane: 'low',
         dpr: 1,
-        maxPixels: 48_000,
+        maxPixels: THUMB_MAX_PIXELS,
+        renderAnnotations: false,
+        useBitmapRenderer: true,
       })
         .then((res) => {
-          this.prewarmingKeys.delete(cacheKey);
+          if (this.prewarmingJobs.get(cacheKey)?.canvas === canvas) {
+            this.prewarmingJobs.delete(cacheKey);
+          }
           if (store.doc?.id === docId && res.completed && canvas.width > 0) {
             this.stashThumbCanvas(cacheKey, canvas);
             const card = this.mountedCards.get(i);
@@ -411,20 +432,24 @@ export class PageSidebar {
           }
         })
         .catch(() => {
-          this.prewarmingKeys.delete(cacheKey);
+          if (this.prewarmingJobs.get(cacheKey)?.canvas === canvas) {
+            this.prewarmingJobs.delete(cacheKey);
+          }
           canvas.width = 0;
           canvas.height = 0;
         });
     }
   }
 
-  /** Pre-warm adjacent thumbnails into cache during idle time so opening the sidebar on mobile has 0ms pop-in. */
+  /** Pre-warm ±20 pages around current page during idle time (lowQueue, always preempted by viewer) so sidebar opens & scrolls with 0ms pop-in. */
   prewarmAroundCurrent(): void {
     const doc = store.doc;
     if (!doc || doc.pages.length === 0) return;
     const c = store.currentPageIndex;
+    const radius = 20;
+    this.cancelStalePrewarms(c - radius - 4, c + radius + 4);
     const targets: number[] = [];
-    for (let d = 0; d <= 4; d++) {
+    for (let d = 0; d <= radius; d++) {
       if (d === 0) targets.push(c);
       else {
         if (c + d < doc.pages.length) targets.push(c + d);
@@ -441,9 +466,13 @@ export class PageSidebar {
 
     const viewTop = this.listEl.scrollTop;
     const viewH = Math.max(400, this.listEl.clientHeight);
-    // Queue ONLY visible cards (+1 immediate edge card) on thumbQueue, then pre-warm ahead in scroll direction on lowQueue
+    // Queue ONLY visible cards (+1 immediate edge card) on thumbQueue, cancel stale off-screen prewarms,
+    // and pre-warm +20 cards ahead in scroll direction on lowQueue so scrolling hits warm cache!
     const visStart = Math.max(this.mountedStart, Math.floor(viewTop / SLOT_HEIGHT) - 1);
     const visEnd = Math.min(this.mountedEnd, Math.ceil((viewTop + viewH) / SLOT_HEIGHT) + 1);
+    const keepMin = this.scrollDir > 0 ? visStart - 6 : visStart - 22;
+    const keepMax = this.scrollDir > 0 ? visEnd + 22 : visEnd + 6;
+    this.cancelStalePrewarms(keepMin, keepMax);
     const center = Math.round((visStart + visEnd) / 2);
 
     const ordered: number[] = [];
@@ -461,6 +490,14 @@ export class PageSidebar {
         this.attachCachedCanvasToCard(card, cacheKey, cached.canvas);
         continue;
       }
+      // If this visible card was sitting in lowQueue prewarm, cancel lowQueue job and promote to thumbQueue immediately!
+      const stalePre = this.prewarmingJobs.get(cacheKey);
+      if (stalePre) {
+        cancelPageRender(stalePre.canvas);
+        stalePre.canvas.width = 0;
+        stalePre.canvas.height = 0;
+        this.prewarmingJobs.delete(cacheKey);
+      }
       const wrap = card.querySelector<HTMLElement>('.thumb-canvas-wrap');
       if (!wrap) continue;
 
@@ -468,10 +505,12 @@ export class PageSidebar {
       const canvas = document.createElement('canvas');
       canvas.className = 'thumb-canvas is-pending';
 
-      void renderPageToCanvas(canvas, doc, page.docId, page.sourcePageIndex, page.rotation, 0.32, {
+      void renderPageToCanvas(canvas, doc, page.docId, page.sourcePageIndex, page.rotation, 0.28, {
         lane: 'thumb',
         dpr: 1,
-        maxPixels: 48_000,
+        maxPixels: THUMB_MAX_PIXELS,
+        renderAnnotations: false,
+        useBitmapRenderer: true,
         onAttach: () => {
           if (token === this.renderToken && card.dataset.rendered === '1' && card.isConnected) {
             wrap.prepend(canvas);
@@ -498,10 +537,14 @@ export class PageSidebar {
         });
     }
 
-    // Directional scroll lookahead: pre-warm next 8 cards in scroll direction on lowQueue so scrolling hits 100% cache!
+    // Directional scroll lookahead: pre-warm next 20 cards in scroll direction + 4 behind on lowQueue!
     const ahead: number[] = [];
-    for (let k = 1; k <= 8; k++) {
+    for (let k = 1; k <= 20; k++) {
       const idx = this.scrollDir > 0 ? visEnd + k : visStart - k;
+      if (idx >= 0 && idx < doc.pages.length) ahead.push(idx);
+    }
+    for (let k = 1; k <= 4; k++) {
+      const idx = this.scrollDir > 0 ? visStart - k : visEnd + k;
       if (idx >= 0 && idx < doc.pages.length) ahead.push(idx);
     }
     if (ahead.length > 0) this.prewarmThumbIndices(ahead);

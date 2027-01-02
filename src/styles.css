@@ -988,6 +988,10 @@ button:focus:not(:focus-visible) {
   background-clip: content-box;
 }
 
+.viewer-stack.is-uniform-track.is-gpu-zooming {
+  background-image: none;
+}
+
 .viewer-window {
   display: flex;
   flex-direction: column;

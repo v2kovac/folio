@@ -1784,9 +1784,9 @@ try {
         Object.defineProperty(ev, 'changedTouches', { value: touches });
         sc.dispatchEvent(ev);
       };
-      fireTouch('touchstart', [[1, cx - 25, cy], [2, cx + 25, cy]]);
+      fireTouch('touchstart', [[1, cx - 35, cy], [2, cx + 35, cy]]);
       for (let step = 1; step <= 6; step++) {
-        const half = 25 + step * 25;
+        const half = 35 + step * 14;
         fireTouch('touchmove', [[1, cx - half, cy], [2, cx + half, cy]]);
         await new Promise((r) => setTimeout(r, 25));
       }
@@ -1797,21 +1797,32 @@ try {
         inOverlay: Boolean(c.closest('.pinch-sharpen-layer')),
         insideWindow: Boolean(c.closest('.viewer-window')),
       }));
+      const trackHiddenDuringPinch = Boolean(document.querySelector('.viewer-stack.is-gpu-zooming'));
       // Lift finger 1 ONLY (1 finger still touching): must keep GPU zoom active and NOT commit yet!
-      fireTouch('touchend', [[2, cx + 175, cy]]);
+      fireTouch('touchend', [[2, cx + 119, cy]]);
       const stillInGpuAfterOneFingerLift = Boolean(document.querySelector('.viewer-window')?.style.transform);
-      // Now lift final finger (touches.length === 0): commits zoom and promotes crop canvas synchronously!
+      // Now lift final finger (touches.length === 0): commits zoom and promotes crop canvas!
       fireTouch('touchend', []);
+      await new Promise((r) => setTimeout(r, 260));
       const promotedCrops = Array.from(document.querySelectorAll('.pdf-crop-canvas')).map((c) => ({ w: c.width, h: c.height }));
       const overlayAfterRelease = document.querySelectorAll('.pinch-sharpen-canvas').length;
-      return { overlayWhileHolding, stillInGpuAfterOneFingerLift, promotedCrops, overlayAfterRelease };
+      const trackRestoredAfterRelease = !document.querySelector('.viewer-stack.is-gpu-zooming');
+      return {
+        overlayWhileHolding,
+        trackHiddenDuringPinch,
+        stillInGpuAfterOneFingerLift,
+        promotedCrops,
+        overlayAfterRelease,
+        trackRestoredAfterRelease,
+      };
     });
     assert.ok(
       pinchRes.overlayWhileHolding.length >= 1 && pinchRes.overlayWhileHolding[0].w > 400 && !pinchRes.overlayWhileHolding[0].insideWindow,
       `1:1 pinch-sharpen-canvas must paint OUTSIDE .viewer-window BEFORE release: ${JSON.stringify(pinchRes)}`
     );
+    assert.equal(pinchRes.trackHiddenDuringPinch, true, 'Static uniform track must hide during GPU pinch to prevent left-edge white bars');
     assert.equal(pinchRes.stillInGpuAfterOneFingerLift, true, `Lifting 1 of 2 fingers must defer commitGpuZoom until all fingers lift: ${JSON.stringify(pinchRes)}`);
-    assert.ok(pinchRes.promotedCrops.length >= 1 && pinchRes.overlayAfterRelease === 0, `Final release must promote live crop into .pdf-crop-canvas with zero leftover overlay: ${JSON.stringify(pinchRes)}`);
+    assert.ok(pinchRes.promotedCrops.length >= 1 && pinchRes.overlayAfterRelease === 0 && pinchRes.trackRestoredAfterRelease, `Final release must promote live crop & restore track: ${JSON.stringify(pinchRes)}`);
 
     await wkCtx.close();
     await wkBrowser.close();

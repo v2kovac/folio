@@ -1199,9 +1199,11 @@ export class DocumentViewer {
 
     let gpuActive = false;
     let touchPinching = false;
+    let bounceTimer: number | null = null;
     let startDist = 0;
     let startZoom = 1;
     let targetZoom = 1;
+    let visualZoom = 1;
     let startScrollLeft = 0;
     let startScrollTop = 0;
     let midClientX = 0;
@@ -1242,6 +1244,17 @@ export class DocumentViewer {
     let lastLiveRenderZoom = 1;
 
     const getTouchDist = (t1: Touch, t2: Touch) => Math.hypot(t2.clientX - t1.clientX, t2.clientY - t1.clientY);
+
+    const applyRubberBand = (raw: number, minZ: number, maxZ: number): number => {
+      if (raw < minZ) {
+        const clampedRaw = Math.max(0.06, raw);
+        return minZ / (1 + (minZ / clampedRaw - 1) * 0.38);
+      }
+      if (raw > maxZ) {
+        return maxZ * (1 + (raw / maxZ - 1) * 0.25);
+      }
+      return raw;
+    };
 
     const disposeLiveCrop = (entry: LivePinchCrop) => {
       cancelPageRender(entry.canvas);
@@ -1428,6 +1441,12 @@ export class DocumentViewer {
     };
 
     const beginGpuZoom = (cx: number, cy: number) => {
+      if (bounceTimer !== null) {
+        window.clearTimeout(bounceTimer);
+        bounceTimer = null;
+        this.windowEl.style.transition = '';
+        finalizeCommitGpuZoom();
+      }
       clearLiveCrops();
       gpuActive = true;
       this.gpuZoomActive = true;
@@ -1443,6 +1462,7 @@ export class DocumentViewer {
       }
       startZoom = store.zoom;
       targetZoom = startZoom;
+      visualZoom = startZoom;
       lastLiveRenderZoom = startZoom;
       startScrollLeft = this.el.scrollLeft;
       startScrollTop = this.el.scrollTop;
@@ -1499,15 +1519,17 @@ export class DocumentViewer {
 
       this.windowEl.style.transformOrigin = '0 0';
       this.windowEl.style.willChange = 'transform';
+      this.stack.classList.add('is-gpu-zooming');
     };
 
     // Synchronous GPU matrix update: 0ms rAF lag, 0 DOM layout mutations, pure GPU composite!
-    const updateGpuZoom = (nextZoom: number, cx: number, cy: number) => {
+    const updateGpuZoom = (nextZoom: number, cx: number, cy: number, allowRubberBand = false) => {
       if (!gpuActive) return;
       targetZoom = Math.max(cachedMinZoom, Math.min(3, nextZoom));
+      visualZoom = allowRubberBand ? applyRubberBand(nextZoom, cachedMinZoom, 3) : targetZoom;
       curMidX = cx;
       curMidY = cy;
-      curVisualRatio = targetZoom / startZoom;
+      curVisualRatio = visualZoom / startZoom;
       const originX = (midClientX - cachedRectLeft) - winBaseX;
       const originY = (midClientY - cachedRectTop) - winBaseY;
       curTx = curMidX - midClientX + originX * (1 - curVisualRatio);
@@ -1535,10 +1557,14 @@ export class DocumentViewer {
       }
     };
 
-    const commitGpuZoom = () => {
+    const finalizeCommitGpuZoom = () => {
       if (!gpuActive) return;
       gpuActive = false;
       this.gpuZoomActive = false;
+      if (bounceTimer !== null) {
+        window.clearTimeout(bounceTimer);
+        bounceTimer = null;
+      }
       if (stillTimer !== null) {
         window.clearTimeout(stillTimer);
         stillTimer = null;
@@ -1569,6 +1595,7 @@ export class DocumentViewer {
           const ready = this.ensureHostDom(host);
           const oldCrop = host.cropCanvas;
           canvas.className = 'pdf-crop-canvas';
+          canvas.style.transition = '';
           canvas.style.transform = '';
           canvas.style.transformOrigin = '';
           canvas.style.left = `${(cropNorm.x * 100).toFixed(4)}%`;
@@ -1599,9 +1626,11 @@ export class DocumentViewer {
       this.pinchOverlayEl.replaceChildren();
       this.pinchOverlayEl.hidden = true;
 
+      this.windowEl.style.transition = '';
       this.windowEl.style.transform = '';
       this.windowEl.style.transformOrigin = '';
       this.windowEl.style.willChange = '';
+      this.stack.classList.remove('is-gpu-zooming');
       if (Math.abs(committed - startZoom) >= 0.005) {
         if (committed >= startZoom) {
           this.el.scrollLeft = startScrollLeft;
@@ -1624,19 +1653,96 @@ export class DocumentViewer {
       }
     };
 
+    const commitGpuZoom = (allowSmoothBounce = false) => {
+      if (!gpuActive) return;
+      if (stillTimer !== null) {
+        window.clearTimeout(stillTimer);
+        stillTimer = null;
+      }
+      if (wheelCommitTimer !== null) {
+        window.clearTimeout(wheelCommitTimer);
+        wheelCommitTimer = null;
+      }
+
+      // On touch/trackpad gesture release, smoothly glide back to exact clamped bounds (rubber-band past min/max
+      // OR horizontal centering when zoomed out below viewport width) so release NEVER feels like an abrupt snap!
+      const committed = Math.round(targetZoom * 1000) / 1000;
+      const anchorHost = pinchAnchorHost;
+      const baseRect = anchorHost ? hostBaseRects.get(anchorHost) : null;
+      if (allowSmoothBounce && anchorHost && baseRect) {
+        const finalRatio = committed / startZoom;
+        const padX = window.innerWidth <= 768 ? 10 : 32;
+        const finalPageW = this.refWidth * committed;
+        let finalPageScreenX: number;
+        if (finalPageW + padX * 2 <= cachedRectW) {
+          finalPageScreenX = (cachedRectW - finalPageW) / 2;
+        } else {
+          const maxLeft = Math.max(0, padX + finalPageW + padX - cachedRectW);
+          const targetLeft = Math.max(0, Math.min(maxLeft, padX + anchorRelX * finalPageW - (curMidX - cachedRectLeft)));
+          finalPageScreenX = padX - targetLeft;
+        }
+        const finalPageDocTop = this.getPageTop(anchorHost.index, committed);
+        const finalPageH = this.getPageHeight(anchorHost.index, committed);
+        const maxScroll = Math.max(0, this.getStackPaddingTop() + this.totalBaseHeight * committed + 96 - cachedRectH);
+        const rawTargetTop = finalPageDocTop + anchorRelY * finalPageH - (curMidY - cachedRectTop);
+        const finalScrollTop = Math.max(0, Math.min(maxScroll, rawTargetTop));
+        const finalPageScreenY = finalPageDocTop - finalScrollTop;
+
+        let finalTx: number;
+        let finalTy: number;
+        if (Math.abs(committed - startZoom) < 0.005) {
+          finalTx = 0;
+          finalTy = 0;
+        } else {
+          finalTx = finalPageScreenX - winBaseX - baseRect.x * finalRatio;
+          finalTy = finalPageScreenY - winBaseY - baseRect.y * finalRatio;
+        }
+        const needsBounce =
+          Math.abs(visualZoom - committed) > 0.004 ||
+          Math.abs(finalTx - curTx) > 3 ||
+          Math.abs(finalTy - curTy) > 3;
+
+        if (needsBounce) {
+          curTx = finalTx;
+          curTy = finalTy;
+          curVisualRatio = finalRatio;
+          visualZoom = committed;
+          const ease = 'transform 220ms cubic-bezier(0.22, 1, 0.36, 1)';
+          this.windowEl.style.transition = ease;
+          this.windowEl.style.transform = `translate3d(${finalTx.toFixed(2)}px, ${finalTy.toFixed(2)}px, 0) scale(${finalRatio.toFixed(5)})`;
+          for (const entry of liveCrops.values()) {
+            entry.canvas.style.transition = ease;
+          }
+          if (liveCrops.size > 0) syncLiveOverlayTransforms();
+          if (bounceTimer !== null) window.clearTimeout(bounceTimer);
+          bounceTimer = window.setTimeout(() => {
+            bounceTimer = null;
+            finalizeCommitGpuZoom();
+          }, 225);
+          return;
+        }
+      }
+
+      finalizeCommitGpuZoom();
+    };
+
     this.el.addEventListener(
       'touchstart',
       (e) => {
+        if (e.touches.length === 1 && bounceTimer !== null) {
+          // User started scrolling/tapping mid-bounce -> snap-finish bounce immediately so scroll responds with 0ms lag!
+          finalizeCommitGpuZoom();
+        }
         if (e.touches.length >= 2) {
           e.preventDefault();
           lastTapTime = 0; // Never let finger 1 of a pinch combine with a later tap into a bogus double-tap!
           // If a pinch is already active (e.g. 3rd finger touched down or 2nd finger re-landed before full release),
           // re-anchor the pinch distance smoothly without resetting windowEl or scroll!
-          if (gpuActive) {
+          if (gpuActive && bounceTimer === null) {
             touchPinching = true;
             suppressOneFingerAfterPinch = false;
             const d = Math.max(10, getTouchDist(e.touches[0], e.touches[1]));
-            startDist = d / Math.max(0.05, targetZoom / startZoom);
+            startDist = d / Math.max(0.05, visualZoom / startZoom);
             return;
           }
           touchPinching = true;
@@ -1706,7 +1812,7 @@ export class DocumentViewer {
         const dist = Math.max(10, getTouchDist(e.touches[0], e.touches[1]));
         const cx = (e.touches[0].clientX + e.touches[1].clientX) / 2;
         const cy = (e.touches[0].clientY + e.touches[1].clientY) / 2;
-        updateGpuZoom(startZoom * (dist / startDist), cx, cy);
+        updateGpuZoom(startZoom * (dist / startDist), cx, cy, true);
       },
       { passive: false }
     );
@@ -1724,8 +1830,8 @@ export class DocumentViewer {
       if (remaining === 0) {
         touchPinching = false;
         suppressOneFingerAfterPinch = false;
-        if (gpuActive) {
-          commitGpuZoom();
+        if (gpuActive && bounceTimer === null) {
+          commitGpuZoom(true);
         }
       }
     };
@@ -1734,7 +1840,7 @@ export class DocumentViewer {
     this.el.addEventListener('touchcancel', () => {
       touchPinching = false;
       suppressOneFingerAfterPinch = false;
-      if (gpuActive) commitGpuZoom();
+      if (gpuActive) finalizeCommitGpuZoom();
     });
 
     // Desktop trackpad pinch-to-zoom (Chrome/Edge/Firefox ctrl+wheel): uses the EXACT SAME pure-GPU transform!
@@ -1781,14 +1887,14 @@ export class DocumentViewer {
         const rect = this.el.getBoundingClientRect();
         const cx = typeof ge.clientX === 'number' && ge.clientX > 0 ? ge.clientX : rect.left + rect.width / 2;
         const cy = typeof ge.clientY === 'number' && ge.clientY > 0 ? ge.clientY : rect.top + rect.height / 2;
-        updateGpuZoom(startZoom * ge.scale, cx, cy);
+        updateGpuZoom(startZoom * ge.scale, cx, cy, true);
       },
       { passive: false }
     );
     this.el.addEventListener('gestureend', () => {
       if (!safariGestureActive) return;
       safariGestureActive = false;
-      commitGpuZoom();
+      commitGpuZoom(true);
     });
   }
 
