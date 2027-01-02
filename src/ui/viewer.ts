@@ -76,6 +76,15 @@ export class DocumentViewer {
   private pageBadgeForm: HTMLFormElement;
   private pageBadgeInput: HTMLInputElement;
   private pageBadgeTotalEl: HTMLSpanElement;
+  private scrubStageEl: HTMLDivElement;
+  private scrubCardEl: HTMLDivElement;
+  private scrubCanvas: HTMLCanvasElement;
+  private scrubStageActive = false;
+  private scrubRenderInFlight = false;
+  private scrubRenderedKey: string | null = null;
+  private scrubTargetIndex = -1;
+  private scrubHideSafetyTimer: number | null = null;
+  private fastScrubStreak = 0;
   private pageBadgeEditing = false;
   private pageBadgeInitialValue = '';
   private pageBadgeTimer: number | null = null;
@@ -167,6 +176,17 @@ export class DocumentViewer {
     });
     this.el.appendChild(this.pageBadgeEl);
 
+    this.scrubStageEl = document.createElement('div');
+    this.scrubStageEl.className = 'scrub-stage';
+    this.scrubStageEl.hidden = true;
+    this.scrubCardEl = document.createElement('div');
+    this.scrubCardEl.className = 'scrub-card';
+    this.scrubCanvas = document.createElement('canvas');
+    this.scrubCanvas.className = 'scrub-canvas';
+    this.scrubCardEl.appendChild(this.scrubCanvas);
+    this.scrubStageEl.appendChild(this.scrubCardEl);
+    this.el.appendChild(this.scrubStageEl);
+
     this.el.addEventListener(
       'pointerdown',
       (e) => {
@@ -217,20 +237,43 @@ export class DocumentViewer {
             const velocity = Math.abs(deltaY);
             if (deltaY !== 0) this.scrollDir = deltaY > 0 ? 1 : -1;
             lastScrollY = curY;
+
+            const now = performance.now();
+            const isFastFrame = velocity >= 200;
+            if (isFastFrame) {
+              this.fastScrubStreak++;
+              this.scrubPausedUntil = now + 200;
+              this.fastScrubUntil = now + 130;
+            } else {
+              this.fastScrubStreak = 0;
+            }
+
+            // On large PDFs (>15 pages), continuous high-velocity scrollbar dragging activates the
+            // viewport-locked scrub stage so WebKit's async compositor NEVER drops the viewport to solid black!
+            if (
+              this.hostList.length > 15 &&
+              (this.scrubStageActive || this.fastScrubStreak >= 2) &&
+              now < this.fastScrubUntil
+            ) {
+              this.syncActivePageFromScroll();
+              if (performance.now() >= this.suppressScrollBadgeUntil) {
+                this.showScrollPageBadge();
+              }
+              this.updateScrubStage(store.currentPageIndex);
+              return;
+            }
+
+            if (this.scrubStageActive) {
+              this.finishScrubStage();
+              return;
+            }
+
             this.syncWindow();
             this.syncActivePageFromScroll();
             if (performance.now() >= this.suppressScrollBadgeUntil) {
               this.showScrollPageBadge();
             }
             this.cancelOffscreenPendingRenders();
-            const now = performance.now();
-            const isFastScrub = velocity >= 240;
-            if (isFastScrub) {
-              // Fast-scrub mode: stream ~2ms low-res previews across the multi-worker pool so pages roll by
-              // continuously instead of showing blank white frames, while pausing text/links/forms until velocity drops.
-              this.scrubPausedUntil = now + 200;
-              this.fastScrubUntil = now + 130;
-            }
             const scrubbingNow = now < this.fastScrubUntil;
             const minGapMs = scrubbingNow ? 12 : 24;
             if (!hasActiveViewerRenders() || now - this.lastScrollRenderAt >= minGapMs) {
@@ -244,15 +287,137 @@ export class DocumentViewer {
           this.scrollRenderTimer = null;
           this.scrubPausedUntil = 0;
           this.fastScrubUntil = 0;
+          this.fastScrubStreak = 0;
           this.lastScrollRenderAt = performance.now();
+          if (this.scrubStageActive) {
+            this.finishScrubStage();
+            this.scheduleSaveViewState();
+            return;
+          }
           this.syncWindow();
           this.cancelOffscreenPendingRenders();
           this.renderVisiblePages(true, false);
           this.scheduleSaveViewState();
-        }, 70);
+        }, 65);
       },
       { passive: true }
     );
+  }
+
+  private hideScrubStage(): void {
+    if (this.scrubHideSafetyTimer !== null) {
+      window.clearTimeout(this.scrubHideSafetyTimer);
+      this.scrubHideSafetyTimer = null;
+    }
+    this.scrubStageActive = false;
+    this.scrubTargetIndex = -1;
+    this.scrubRenderedKey = null;
+    this.scrubStageEl.hidden = true;
+    cancelPageRender(this.scrubCanvas);
+  }
+
+  private updateScrubStage(pageIndex: number): void {
+    const doc = store.doc;
+    const host = this.hostList[pageIndex];
+    if (!doc || !host || !hasSourceDoc(doc, host.pageSpec.docId)) return;
+
+    if (!this.scrubStageActive) {
+      this.scrubStageActive = true;
+      const rect = this.el.getBoundingClientRect();
+      this.scrubStageEl.style.left = `${rect.left}px`;
+      this.scrubStageEl.style.top = `${rect.top}px`;
+      this.scrubStageEl.style.width = `${rect.width}px`;
+      this.scrubStageEl.style.height = `${rect.height}px`;
+      this.scrubStageEl.hidden = false;
+    }
+
+    // Match the exact rendered page aspect ratio & width inside the viewport
+    const dispW = Math.min(this.el.clientWidth - 20, this.refWidth * store.zoom);
+    const aspect = host.baseHeight / Math.max(1, host.baseWidth);
+    const maxH = Math.max(120, this.el.clientHeight - 28);
+    let cardW = Math.max(80, dispW);
+    let cardH = cardW * aspect;
+    if (cardH > maxH) {
+      cardH = maxH;
+      cardW = cardH / Math.max(0.1, aspect);
+    }
+    this.scrubCardEl.style.width = `${Math.round(cardW)}px`;
+    this.scrubCardEl.style.height = `${Math.round(cardH)}px`;
+
+    this.scrubTargetIndex = pageIndex;
+    const key = this.getPreviewCacheKey(host);
+    if (this.scrubRenderedKey === key) return;
+
+    // 0ms instant hit if this page is already in previewCache
+    const cached = this.previewCache.get(key);
+    if (cached && cached.canvas.width > 10) {
+      this.scrubCanvas.width = cached.canvas.width;
+      this.scrubCanvas.height = cached.canvas.height;
+      const ctx = this.scrubCanvas.getContext('2d', { alpha: false });
+      if (ctx) {
+        ctx.drawImage(cached.canvas, 0, 0);
+        this.scrubRenderedKey = key;
+        return;
+      }
+    }
+
+    if (!this.scrubRenderInFlight) {
+      void this.pumpScrubRender();
+    }
+  }
+
+  private async pumpScrubRender(): Promise<void> {
+    if (this.scrubRenderInFlight) return;
+    this.scrubRenderInFlight = true;
+    try {
+      while (this.scrubStageActive) {
+        const doc = store.doc;
+        const idx = this.scrubTargetIndex;
+        const host = this.hostList[idx];
+        if (!doc || !host || !hasSourceDoc(doc, host.pageSpec.docId)) break;
+        const key = this.getPreviewCacheKey(host);
+        if (this.scrubRenderedKey === key) break;
+
+        const targetScale = Math.max(0.2, store.zoom * this.getPageDisplayScale(host) * 0.35);
+        const res = await renderPageToCanvas(
+          this.scrubCanvas,
+          doc,
+          host.pageSpec.docId,
+          host.pageSpec.sourcePageIndex,
+          host.pageSpec.rotation,
+          targetScale,
+          { lane: 'high', lifo: true, dpr: 1, maxPixels: 85_000 }
+        );
+        if (res.completed && this.scrubStageActive) {
+          this.scrubRenderedKey = key;
+        }
+        // If user moved to a newer page while this 2ms render ran, loop immediately for the latest page!
+        if (this.scrubTargetIndex === idx) break;
+      }
+    } catch {
+      // ignore transient cancel/close
+    } finally {
+      this.scrubRenderInFlight = false;
+    }
+  }
+
+  private finishScrubStage(): void {
+    if (!this.scrubStageActive) return;
+    this.syncWindow();
+    this.cancelOffscreenPendingRenders();
+    // Safety cap so the scrub overlay can NEVER linger past 450ms
+    if (this.scrubHideSafetyTimer !== null) window.clearTimeout(this.scrubHideSafetyTimer);
+    this.scrubHideSafetyTimer = window.setTimeout(() => this.hideScrubStage(), 450);
+
+    // Paint the real landing Retina canvases underneath, then peel away the scrub stage with zero flash!
+    const viewTop = this.el.scrollTop;
+    const viewBot = viewTop + this.el.clientHeight;
+    const onScreen = this.getHostsInRange(viewTop - 120, viewBot + 120);
+    const jobs = onScreen.map((h) => this.ensureCanvasRendered(h, true));
+    void Promise.all(jobs).finally(() => {
+      this.hideScrubStage();
+      this.renderVisiblePages(true, false);
+    });
   }
 
   private showScrollPageBadge(durationMs = 1500): void {
@@ -880,12 +1045,16 @@ export class DocumentViewer {
       // Live-sharpen the active page UNDERNEATH the GPU pinch transform so text sharpens while pinching!
       // Swapping internal canvas/tile pixels keeps CSS layout 100% unchanged (0 reflow, locked 120fps).
       const now = performance.now();
-      if (targetZoom > lastPinchSharpZoom * 1.32 && now - lastPinchSharpAt >= 120) {
+      if (targetZoom > lastPinchSharpZoom * 1.2 && now - lastPinchSharpAt >= 80) {
         lastPinchSharpZoom = targetZoom;
         lastPinchSharpAt = now;
         const activeHost = this.hostList[store.currentPageIndex];
         if (activeHost && activeHost.wrapper.isConnected) {
-          void this.ensureCanvasRendered(activeHost, true, { overrideZoom: targetZoom });
+          if (this.needsViewportTile(activeHost, targetZoom) && activeHost.canvas) {
+            void this.ensureViewportTile(activeHost, targetZoom);
+          } else {
+            void this.ensureCanvasRendered(activeHost, true, { overrideZoom: targetZoom });
+          }
         }
       }
     };
@@ -1138,6 +1307,7 @@ export class DocumentViewer {
     const { preservePage = false, fitInitialZoom = false, savedView = null, onZoomReady, onFirstPaint } = options;
     const token = ++this.rebuildToken;
     const targetPageIndex = store.currentPageIndex;
+    this.hideScrubStage();
 
     const doc = store.doc;
     if (!doc) {

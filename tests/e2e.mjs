@@ -1650,15 +1650,32 @@ try {
       const c = document.querySelector('.pdf-page[data-page-index="349"] canvas:not(.is-pending)');
       return c && c.width > 100 && getComputedStyle(c).opacity === '1';
     }, { timeout: 8000 });
-    // Jump back to 921 for composited screenshot verification
-    await wkPage.evaluate(() => {
+    // Continuous high-velocity scrollbar drag across 1,000 pages must engage viewport-locked .scrub-stage
+    // with painted live page previews (zero black screen!), then hand off cleanly to crisp Retina on stop.
+    const scrubCheck = await wkPage.evaluate(async () => {
       const sc = document.querySelector('.viewer-scroll');
-      if (sc) sc.scrollTop = Math.round((sc.scrollHeight - sc.clientHeight) * (920 / 999));
+      const steps = [150, 300, 450, 600, 750, 920];
+      let sawStage = false;
+      let paintedW = 0;
+      for (const pg of steps) {
+        sc.scrollTop = Math.round((sc.scrollHeight - sc.clientHeight) * (pg / 999));
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const stage = document.querySelector('.scrub-stage');
+        const c = document.querySelector('.scrub-canvas');
+        if (stage && !stage.hidden) sawStage = true;
+        if (c && c.width > paintedW) paintedW = c.width;
+      }
+      return { sawStage, paintedW };
     });
+    assert.ok(
+      scrubCheck.sawStage && scrubCheck.paintedW > 100,
+      `Continuous scrollbar scrub must show painted viewport-locked preview (zero black screen): ${JSON.stringify(scrubCheck)}`
+    );
     await wkPage.waitForFunction(() => {
-      const c = document.querySelector('.pdf-page[data-page-index="920"] canvas:not(.is-pending)');
-      return c && c.width > 100 && getComputedStyle(c).opacity === '1';
-    }, { timeout: 8000 });
+      const stage = document.querySelector('.scrub-stage');
+      const c = document.querySelector('.pdf-page[data-page-index="920"] canvas.pdf-canvas:not(.is-pending)');
+      return stage?.hidden && c && c.width > 100 && getComputedStyle(c).opacity === '1';
+    }, undefined, { timeout: 8000 });
 
     // Verify composited WebKit screenshot on page 921 isn't black or blank!
     const p921Png = await wkPage.locator('.pdf-page[data-page-index="920"]').screenshot({ type: 'png' });

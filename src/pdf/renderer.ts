@@ -54,8 +54,18 @@ const renderTokens = new WeakMap<HTMLCanvasElement, number>();
 let activePriorityRenders = 0;
 let poolWarmed = false;
 
+function isSafariWebKit(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent;
+  return /AppleWebKit/i.test(ua) && !/Chrome|Chromium|CriOS|Edg|OPR|FxiOS/i.test(ua);
+}
+
 function getTargetPoolSize(): number {
   if (typeof window === 'undefined') return 1;
+  // Safari / iOS WebKit does not support createSyncAccessHandle({ mode: 'read-only' }), so a 2nd worker
+  // hits exclusive OPFS lock contention and copies the entire PDF into RAM + compiles a 2nd 4.65MB WASM.
+  // Keep 1 lean, zero-copy OPFS worker on WebKit; scale up to 4 parallel read-only OPFS workers on Chromium!
+  if (isSafariWebKit()) return 1;
   if (window.innerWidth <= 768) return 2;
   const cores = typeof navigator !== 'undefined' ? navigator.hardwareConcurrency || 4 : 4;
   return Math.min(4, Math.max(2, Math.floor(cores / 2)));
@@ -298,12 +308,8 @@ function callRenderPool(
   payload: Record<string, unknown>,
   options: { lane: RenderLane; lifo?: boolean; isCancelled: () => boolean }
 ): Promise<WorkerRenderResult | null> {
-  const primary = getPrimarySlot();
-  // Defer spawning secondary workers until thumbnails arrive or a concurrent render needs a 2nd core,
-  // so cold Page 1 open keeps 100% exclusive CPU on pre-warmed Worker 0!
-  if (options.lane === 'thumb' || primary.busy || highRenderQueue.length > 0) {
-    warmRenderPool();
-  }
+  getPrimarySlot();
+  // Never spawn secondary workers mid-cold-open — warmRenderPool() runs from main.ts AFTER Page 1 paints!
   return new Promise<WorkerRenderResult | null>((resolve, reject) => {
     const job: PoolRenderJob = {
       doc,
