@@ -96,6 +96,7 @@ export class DocumentViewer {
     endClientX: number;
     endClientY: number;
   } | null = null;
+  private zoomScrollLock: { top: number; left: number; prevTop: number; gestureStartTop: number; expiresAt: number } | null = null;
 
   constructor(onNeedSignature: () => void) {
     this.onNeedSignature = onNeedSignature;
@@ -162,6 +163,7 @@ export class DocumentViewer {
     this.el.addEventListener(
       'pointerdown',
       (e) => {
+        this.zoomScrollLock = null;
         const targetEl = e.target as HTMLElement | null;
         // Clicking/tapping off any active text box or form input exits typing mode immediately (crucial on mobile & desktop)
         const active = document.activeElement as HTMLElement | null;
@@ -197,6 +199,25 @@ export class DocumentViewer {
     this.el.addEventListener(
       'scroll',
       () => {
+        // Guard against iOS Safari's UIScrollView silently overwriting programmatic scrollTop back to a
+        // pre-zoom offset 1 frame after touchend (without ever interfering with intentional scrollbar drags!).
+        if (this.zoomScrollLock) {
+          const nowLock = performance.now();
+          if (nowLock < this.zoomScrollLock.expiresAt) {
+            const { top, left, prevTop, gestureStartTop } = this.zoomScrollLock;
+            const cur = this.el.scrollTop;
+            const revertedToPrev = Math.abs(top - prevTop) > 40 && Math.abs(cur - prevTop) <= 150 && Math.abs(cur - top) > 40;
+            const revertedToStart = Math.abs(top - gestureStartTop) > 40 && Math.abs(cur - gestureStartTop) <= 150 && Math.abs(cur - top) > 40;
+            if (revertedToPrev || revertedToStart) {
+              this.el.scrollTop = top;
+              this.el.scrollLeft = left;
+              lastScrollY = top;
+              return;
+            }
+          } else {
+            this.zoomScrollLock = null;
+          }
+        }
         const nowEvt = performance.now();
         if (nowEvt >= this.suppressScrollBadgeUntil) {
           this.lastUserScrollAt = nowEvt;
@@ -421,7 +442,11 @@ export class DocumentViewer {
 
   private isBackgroundPaused(): boolean {
     const now = performance.now();
-    return now < this.backgroundPausedUntil || now < this.scrubPausedUntil;
+    return (
+      now < this.backgroundPausedUntil ||
+      now < this.scrubPausedUntil ||
+      (window.innerWidth <= 768 && store.sidebarOpen)
+    );
   }
 
   private getStackPaddingTop(): number {
@@ -811,6 +836,7 @@ export class DocumentViewer {
     let cachedWinTop = 0;
     let cachedMinZoom = 0.4;
     let pinchRaf: number | null = null;
+    let suppressOneFingerAfterPinch = false;
     let lastTapTime = 0;
     let lastTapX = 0;
     let lastTapY = 0;
@@ -831,9 +857,12 @@ export class DocumentViewer {
     this.el.addEventListener(
       'touchstart',
       (e) => {
+        // Any fresh touch clears an old post-zoom scroll lock immediately so normal scrolling is never blocked
+        this.zoomScrollLock = null;
         if (e.touches.length === 2) {
           e.preventDefault();
           pinching = true;
+          suppressOneFingerAfterPinch = false;
           this.zoomSessionToken++;
           this.pauseBackgroundWork(600);
           if (this.zoomRenderTimer !== null) {
@@ -888,6 +917,10 @@ export class DocumentViewer {
     this.el.addEventListener(
       'touchmove',
       (e) => {
+        if (suppressOneFingerAfterPinch) {
+          e.preventDefault();
+          return;
+        }
         if (!pinching || e.touches.length !== 2) return;
         e.preventDefault();
         const dist = Math.max(10, getTouchDist(e.touches[0], e.touches[1]));
@@ -901,9 +934,17 @@ export class DocumentViewer {
       { passive: false }
     );
 
-    const finishPinch = () => {
+    const finishPinch = (e?: TouchEvent) => {
+      if (e && e.touches.length === 0) {
+        suppressOneFingerAfterPinch = false;
+      }
       if (!pinching) return;
       pinching = false;
+      // When 1 finger lifts slightly before the 2nd finger, block trailing 1-finger touchmove until all fingers lift
+      // so iOS Safari cannot turn the remaining finger into a phantom scroll fling!
+      if (e && e.touches.length > 0) {
+        suppressOneFingerAfterPinch = true;
+      }
       if (pinchRaf !== null) {
         cancelAnimationFrame(pinchRaf);
         pinchRaf = null;
@@ -942,7 +983,12 @@ export class DocumentViewer {
     this.el.addEventListener(
       'wheel',
       (e) => {
-        if (!e.ctrlKey || !store.doc) return;
+        if (!e.ctrlKey) {
+          // Normal wheel scroll immediately clears any post-zoom scroll lock
+          this.zoomScrollLock = null;
+          return;
+        }
+        if (!store.doc) return;
         e.preventDefault();
         const base = pendingWheelZoom ? pendingWheelZoom.zoom : store.zoom;
         const factor = Math.exp(-e.deltaY * 0.01);
@@ -955,14 +1001,16 @@ export class DocumentViewer {
       { passive: false }
     );
 
-    // Safari desktop trackpad pinch (ignored while touch-pinching on iOS)
+    // Safari desktop trackpad pinch ONLY — disabled on touch devices (iOS/iPadOS) where Safari fires both
+    // touch events AND trailing gesturechange events with stale scale that would jump zoom/scroll!
+    const isTouchDevice = 'ontouchstart' in window && navigator.maxTouchPoints > 0;
     let safariGestureStartZoom = 1;
     let safariGestureActive = false;
     this.el.addEventListener(
       'gesturestart',
       (e) => {
         e.preventDefault();
-        if (pinching || !store.doc) return;
+        if (isTouchDevice || pinching || !store.doc) return;
         safariGestureActive = true;
         safariGestureStartZoom = store.zoom;
       },
@@ -972,7 +1020,7 @@ export class DocumentViewer {
       'gesturechange',
       (e) => {
         e.preventDefault();
-        if (!safariGestureActive || pinching || !store.doc) return;
+        if (isTouchDevice || !safariGestureActive || pinching || !store.doc) return;
         const ge = e as unknown as { scale?: number; clientX?: number; clientY?: number };
         if (typeof ge.scale !== 'number') return;
         const rect = this.el.getBoundingClientRect();
@@ -1048,6 +1096,7 @@ export class DocumentViewer {
     if (!page) return;
     const host = this.hosts.get(page.id);
     if (!host) return;
+    this.zoomScrollLock = null;
     const yOffset =
       destYNorm !== undefined && destYNorm > 0 && page.rotation === 0
         ? destYNorm * this.getPageHeight(host.index)
@@ -1073,6 +1122,7 @@ export class DocumentViewer {
     const { preservePage = false, fitInitialZoom = false, savedView = null, onZoomReady, onFirstPaint } = options;
     const token = ++this.rebuildToken;
     const targetPageIndex = store.currentPageIndex;
+    this.zoomScrollLock = null;
 
     const doc = store.doc;
     if (!doc) {
@@ -1486,8 +1536,17 @@ export class DocumentViewer {
     const startOffsetY = startClientY - viewRect.top;
     const endOffsetX = endClientX - viewRect.left;
     const endOffsetY = endClientY - viewRect.top;
-    const docAnchorX = this.el.scrollLeft + startOffsetX;
-    const docAnchorY = this.el.scrollTop + startOffsetY;
+    // If a rapid zoom step arrives before Safari committed the prior programmatic scrollTop, use the locked true offset
+    const effectiveScrollTop =
+      this.zoomScrollLock && performance.now() < this.zoomScrollLock.expiresAt && Math.abs(this.el.scrollTop - this.zoomScrollLock.top) > 40
+        ? this.zoomScrollLock.top
+        : this.el.scrollTop;
+    const effectiveScrollLeft =
+      this.zoomScrollLock && performance.now() < this.zoomScrollLock.expiresAt && Math.abs(this.el.scrollLeft - this.zoomScrollLock.left) > 40
+        ? this.zoomScrollLock.left
+        : this.el.scrollLeft;
+    const docAnchorX = effectiveScrollLeft + startOffsetX;
+    const docAnchorY = effectiveScrollTop + startOffsetY;
 
     const nearIdx = this.findHostIndexNearY(docAnchorY, prevZoom);
     let anchorHost: PageHost | undefined;
@@ -1537,12 +1596,32 @@ export class DocumentViewer {
       const pageW = anchorHost.wrapper.offsetWidth;
       const padRight = window.innerWidth <= 768 ? 10 : 32;
       const maxAnchorLeft = Math.max(0, pageLeft + pageW + padRight - this.el.clientWidth);
+      let targetLeft = 0;
       if (maxAnchorLeft > 1 && anchorHost.wrapper.isConnected) {
-        const targetLeft = pageLeft + relX * pageW - endOffsetX;
-        this.el.scrollLeft = Math.max(0, Math.min(maxAnchorLeft, targetLeft));
-      } else {
-        this.el.scrollLeft = 0;
+        targetLeft = Math.max(0, Math.min(maxAnchorLeft, pageLeft + relX * pageW - endOffsetX));
       }
+      this.el.scrollLeft = targetLeft;
+      // Lock scroll position across the next ~180ms + 1 rAF so iOS Safari's UIScrollView cannot silently
+      // revert scrollTop to a pre-zoom offset right after touchend and fly to a random page!
+      const nowLock = performance.now();
+      const prevTop = effectiveScrollTop;
+      const gestureStartTop =
+        this.zoomScrollLock && nowLock < this.zoomScrollLock.expiresAt
+          ? this.zoomScrollLock.gestureStartTop
+          : prevTop;
+      this.zoomScrollLock = { top: targetTop, left: targetLeft, prevTop, gestureStartTop, expiresAt: nowLock + 180 };
+      requestAnimationFrame(() => {
+        if (this.zoomSessionToken !== zoomToken || !this.zoomScrollLock) return;
+        const cur = this.el.scrollTop;
+        const reverted =
+          Math.abs(cur - targetTop) > 2 &&
+          ((Math.abs(targetTop - prevTop) > 40 && Math.abs(cur - prevTop) <= 150) ||
+            (Math.abs(targetTop - gestureStartTop) > 40 && Math.abs(cur - gestureStartTop) <= 150));
+        if (reverted) {
+          this.el.scrollTop = targetTop;
+          this.el.scrollLeft = targetLeft;
+        }
+      });
       this.syncActivePageFromScroll();
       this.scheduleSaveViewState();
     } else {

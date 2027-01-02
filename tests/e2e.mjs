@@ -1598,8 +1598,23 @@ try {
       `Rotated landscape page must match column width with zero horizontal overflow: ${JSON.stringify(mixedCenter)}`
     );
     // Zoom in and back out to Fit Width -> must return with zero horizontal drift (scrollLeft === 0)
+    // AND resist a simulated iOS Safari UIScrollView post-zoom scrollTop overwrite (must stay on Page 200!)
     await wkPage.click('[data-m-zoom-in]');
+    const preZoomTop = await wkPage.evaluate(() => document.querySelector('.viewer-scroll').scrollTop);
     await wkPage.click('[data-m-zoom-in]');
+    // Simulate iOS Safari reverting scrollTop back to preZoomTop 1 frame after zoom
+    const postZoomLock = await wkPage.evaluate(async (staleTop) => {
+      const sc = document.querySelector('.viewer-scroll');
+      const expectedTop = sc.scrollTop;
+      sc.scrollTop = staleTop;
+      sc.dispatchEvent(new Event('scroll'));
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      return { expectedTop, actualTop: sc.scrollTop };
+    }, preZoomTop);
+    assert.ok(
+      Math.abs(postZoomLock.actualTop - postZoomLock.expectedTop) <= 4,
+      `Post-zoom scroll lock must resist iOS UIScrollView overwrite back to stale pre-zoom offset: ${JSON.stringify(postZoomLock)}`
+    );
     await wkPage.click('[data-m-zoom-fit]');
     const afterZoomBack = await wkPage.evaluate(() => {
       const sc = document.querySelector('.viewer-scroll');

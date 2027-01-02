@@ -259,6 +259,13 @@ function pumpQueues(): void {
     return;
   }
 
+  // Visible sidebar thumbnails (~1ms each) always jump ahead of invisible background text/form/link extraction & lookahead!
+  const thumbRender = takeNextRenderJob(thumbRenderQueue, false);
+  if (thumbRender) {
+    dispatchRenderToSlot(primary, thumbRender);
+    return;
+  }
+
   while (primaryLowQueue.length > 0) {
     const job = primaryLowQueue.shift()!;
     if (job.isCancelled?.()) {
@@ -269,10 +276,9 @@ function pumpQueues(): void {
     return;
   }
 
-  const fallbackRender =
-    takeNextRenderJob(thumbRenderQueue, false) ?? takeNextRenderJob(lowRenderQueue, false);
-  if (fallbackRender) {
-    dispatchRenderToSlot(primary, fallbackRender);
+  const lowRender = takeNextRenderJob(lowRenderQueue, false);
+  if (lowRender) {
+    dispatchRenderToSlot(primary, lowRender);
   }
 }
 
