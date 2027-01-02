@@ -74,6 +74,7 @@ export class DocumentViewer {
   private hostList: PageHost[] = [];
   private baseTops: Float64Array = new Float64Array(0);
   private totalBaseHeight = 0;
+  private uniformPageBaseH = 0;
   private refWidth = 612;
   private currentZoom = 1;
   private mountedStart = 0;
@@ -568,6 +569,36 @@ export class DocumentViewer {
       y += this.getPageDisplayHeight(this.hostList[i]) + 20;
     }
     this.totalBaseHeight = n > 0 ? y - 20 : 0;
+    // Detect uniform page heights so .viewer-stack can paint a GPU-composited continuous white page track during fast scrollbar scrubs
+    if (n > 1) {
+      const h0 = this.getPageDisplayHeight(this.hostList[0]);
+      let uniform = h0 > 10;
+      for (let i = 1; i < n && uniform; i++) {
+        if (Math.abs(this.getPageDisplayHeight(this.hostList[i]) - h0) > 1.5) uniform = false;
+      }
+      this.uniformPageBaseH = uniform ? h0 : 0;
+    } else {
+      this.uniformPageBaseH = 0;
+    }
+    this.updateStackPageTrack();
+  }
+
+  private updateStackPageTrack(zoom = store.zoom): void {
+    if (this.uniformPageBaseH <= 0 || this.hostList.length <= 1) {
+      this.stack.classList.remove('is-uniform-track');
+      return;
+    }
+    const pageW = this.refWidth * zoom;
+    const pageH = this.uniformPageBaseH * zoom;
+    const gap = 20 * zoom;
+    const pitch = pageH + gap;
+    const padX = window.innerWidth <= 768 ? 10 : 32;
+    const availW = Math.max(0, this.el.clientWidth - padX * 2);
+    this.stack.style.setProperty('--track-page-w', `${pageW.toFixed(2)}px`);
+    this.stack.style.setProperty('--track-page-h', `${pageH.toFixed(2)}px`);
+    this.stack.style.setProperty('--track-pitch', `${pitch.toFixed(2)}px`);
+    this.stack.style.setProperty('--track-x', pageW <= availW ? 'center' : '0px');
+    this.stack.classList.add('is-uniform-track');
   }
 
   private getPageTop(index: number, zoom = store.zoom): number {
@@ -999,7 +1030,8 @@ export class DocumentViewer {
   private isCropSufficient(host: PageHost, zoom: number): boolean {
     if (!host.cropCanvas || !host.cropRect) return false;
     const targetScale = zoom * this.getPageDisplayScale(host);
-    if (host.cropScale < targetScale / 1.04 || host.cropScale > targetScale * 1.18) return false;
+    // Never reject an already-sharper crop when zooming out (eliminates wasted zoom-out re-renders!)
+    if (host.cropScale < targetScale / 1.04) return false;
     const box = this.computeVisibleCropBox(host, 0);
     if (!box) return true;
     const r = host.cropRect;
@@ -1134,6 +1166,7 @@ export class DocumentViewer {
     let lastStillY = 0;
     let suppressOneFingerAfterPinch = false;
     let lastTapTime = 0;
+    let lastDoubleTapAt = 0;
     let lastTapX = 0;
     let lastTapY = 0;
     let tapStartX = 0;
@@ -1145,6 +1178,8 @@ export class DocumentViewer {
       stillTimer = null;
       if (!gpuActive || !pinchAnchorHost) return;
       const z = Math.round(targetZoom * 1000) / 1000;
+      // Zooming OUT already has higher-res pixels on screen — never waste work re-rendering mid-zoom-out!
+      if (z < startZoom * 0.98) return;
       if (this.needsViewportCrop(pinchAnchorHost, z)) {
         void this.ensureCropRendered(pinchAnchorHost, z);
       } else {
@@ -1250,10 +1285,12 @@ export class DocumentViewer {
       this.windowEl.style.transform = '';
       this.windowEl.style.transformOrigin = '';
       this.windowEl.style.willChange = '';
-      this.el.scrollLeft = startScrollLeft;
-      this.el.scrollTop = startScrollTop;
       const committed = Math.round(targetZoom * 1000) / 1000;
       if (Math.abs(committed - startZoom) >= 0.005) {
+        if (committed >= startZoom) {
+          this.el.scrollLeft = startScrollLeft;
+          this.el.scrollTop = startScrollTop;
+        }
         this.pendingZoomAnchor = {
           startClientX: midClientX,
           startClientY: midClientY,
@@ -1265,6 +1302,9 @@ export class DocumentViewer {
         };
         this.nextZoomMode = 'immediate';
         store.setZoom(committed);
+      } else {
+        this.el.scrollLeft = startScrollLeft;
+        this.el.scrollTop = startScrollTop;
       }
     };
 
@@ -1298,9 +1338,16 @@ export class DocumentViewer {
           const t = e.touches[0];
           tapStartX = t.clientX;
           tapStartY = t.clientY;
-          if (now - lastTapTime < 280 && Math.hypot(t.clientX - lastTapX, t.clientY - lastTapY) < 28) {
+          if (now - lastDoubleTapAt < 220) {
+            // Ignore stray 3rd tap immediately after a double-tap
             e.preventDefault();
             lastTapTime = 0;
+            return;
+          }
+          if (now - lastTapTime < 320 && Math.hypot(t.clientX - lastTapX, t.clientY - lastTapY) < 30) {
+            e.preventDefault();
+            lastTapTime = 0;
+            lastDoubleTapAt = now;
             const fit = Math.round(this.getFitWidthScale() * 100) / 100;
             const isNearFit = Math.abs(store.zoom - fit) < 0.08;
             const nextZoom = isNearFit ? Math.min(2.4, Math.round(fit * 2 * 100) / 100) : fit;
@@ -1506,6 +1553,8 @@ export class DocumentViewer {
       this.hostList = [];
       this.baseTops = new Float64Array(0);
       this.totalBaseHeight = 0;
+      this.uniformPageBaseH = 0;
+      this.stack.classList.remove('is-uniform-track');
       this.mountedStart = 0;
       this.mountedEnd = -1;
       this.stack.dataset.totalPages = '0';
@@ -1956,25 +2005,50 @@ export class DocumentViewer {
           ? (docAnchorX - anchorHost.wrapper.offsetLeft) / Math.max(1, anchorHost.wrapper.offsetWidth)
           : 0.5;
 
+    // Compute target scrollTop BEFORE mutating page heights/spacers so zooming OUT never shrinks
+    // scrollHeight underneath a large scrollTop (which causes iOS UIScrollView to clamp to the bottom of the PDF!).
+    const targetTop = anchorHost
+      ? Math.max(
+          0,
+          this.getPageTop(anchorHost.index, zoom) + relY * this.getPageHeight(anchorHost.index, zoom) - endOffsetY
+        )
+      : undefined;
+
+    if (targetTop !== undefined && zoom < prevZoom) {
+      this.expectedZoomScrollTop = targetTop;
+      this.suppressZoomScrollUntil = performance.now() + 140;
+      this.el.scrollTop = targetTop;
+    }
+
     // Apply non-inherited width/height/transform directly to ONLY the ~6-12 mounted pages (0 style recalc on 3,000 text spans!)
     this.currentZoom = zoom;
     this.windowEl.style.gap = `${(20 * zoom).toFixed(2)}px`;
+    this.updateStackPageTrack(zoom);
     if (this.mountedEnd >= this.mountedStart) {
       for (let i = this.mountedStart; i <= Math.min(this.mountedEnd, this.hostList.length - 1); i++) {
         this.applyHostZoom(this.hostList[i], zoom);
       }
     }
 
-    if (anchorHost) {
-      const targetTop = Math.max(
-        0,
-        this.getPageTop(anchorHost.index, zoom) + relY * this.getPageHeight(anchorHost.index, zoom) - endOffsetY
-      );
+    if (anchorHost && targetTop !== undefined) {
       this.syncWindow(false, targetTop, zoom);
       this.el.scrollTop = targetTop;
       // Record exact programmatic scrollTop so the async scroll event NEVER hijacks zoom with stale intermediate renders!
       this.expectedZoomScrollTop = this.el.scrollTop;
-      this.suppressZoomScrollUntil = performance.now() + 90;
+      this.suppressZoomScrollUntil = performance.now() + 140;
+      // Guard against async iOS UIScrollView contentOffset clamp on zoom-out!
+      if (zoom < prevZoom) {
+        const expected = targetTop;
+        const tok = zoomToken;
+        requestAnimationFrame(() => {
+          if (tok === this.zoomSessionToken && !this.gpuZoomActive && Math.abs(this.el.scrollTop - expected) > 25) {
+            this.expectedZoomScrollTop = expected;
+            this.suppressZoomScrollUntil = performance.now() + 90;
+            this.el.scrollTop = expected;
+            this.syncWindow(false, expected, store.zoom);
+          }
+        });
+      }
       const anchorWrap = anchorHost.wrapper;
       const pageLeft = anchorWrap?.isConnected ? anchorWrap.offsetLeft : 0;
       const pageW = anchorWrap?.isConnected ? anchorWrap.offsetWidth : this.refWidth * zoom;
