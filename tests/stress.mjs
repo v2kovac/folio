@@ -1,6 +1,7 @@
-// Systematized dual-platform torture test suite for Folio (Mac Desktop Chrome + Mac Desktop WebKit + Mobile WebKit).
+// Systematized dual-platform stress test suite for Folio (Mac Desktop Chrome + Mac Desktop WebKit + Mobile WebKit).
 // Fails fast on ANY zoom seam/box artifact, scrollWidth/scrollLeft drift, mid-bounce fly-off,
-// deep-page last-page jump, left white-bar bleed, rotated-page dark-track break, or sidebar preview regression.
+// deep-page last-page jump, left white-bar bleed, rotated-page dark-track break, landscape topbar overlap,
+// non-antialiased/low-res sidebar previews, or reload/latency regressions.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -39,7 +40,7 @@ async function buildFallbackLargePdf(pageCount = 600) {
   const font = await doc.embedFont(StandardFonts.Helvetica);
   for (let i = 0; i < pageCount; i++) {
     const p = doc.addPage([612, 792]);
-    p.drawText(`Torture Test Page ${i + 1}`, { x: 60, y: 720, size: 22, font });
+    p.drawText(`Stress Test Page ${i + 1}`, { x: 60, y: 720, size: 22, font });
     for (let l = 0; l < 18; l++) {
       p.drawText(`Line ${l + 1}: The quick brown fox jumps over the lazy dog on page ${i + 1}.`, {
         x: 60,
@@ -55,7 +56,7 @@ async function buildFallbackLargePdf(pageCount = 600) {
 const useFreud = fs.existsSync(FREUD_PATH);
 const testPdfBuffer = useFreud ? fs.readFileSync(FREUD_PATH) : await buildFallbackLargePdf(600);
 const expectedPages = useFreud ? 2076 : 600;
-console.log(`Torture PDF: ${useFreud ? 'Freud complete Works.pdf (2,076 pages)' : 'Synthetic 600-page PDF'}`);
+console.log(`Stress PDF: ${useFreud ? 'Freud complete Works.pdf (2,076 pages)' : 'Synthetic 600-page PDF'}`);
 
 const server = http.createServer((req, res) => {
   const u = new URL(req.url || '/', `http://127.0.0.1:${PORT}`);
@@ -108,7 +109,7 @@ async function openSampleAndRotatePage2(page) {
   await page.waitForTimeout(220);
 }
 
-async function runMobileWebKitTorture() {
+async function runMobileWebKitStress() {
   const browser = await webkit.launch();
   const ctx = await browser.newContext({
     viewport: { width: 390, height: 844 },
@@ -157,7 +158,7 @@ async function runMobileWebKitTorture() {
   await page.waitForFunction(() => document.querySelector('.pdf-page[data-page-index="199"] canvas:not(.is-pending)'));
 
   // T1 + T2 + T3: Rapid oscillating pinch + mid-bounce interruption + zero crop seam + zero scrollWidth/scrollLeft drift!
-  const zoomTorture = await page.evaluate(async () => {
+  const zoomStress = await page.evaluate(async () => {
     const sc = document.querySelector('.viewer-scroll');
     const st = document.querySelector('.viewer-stack');
     const r = sc.getBoundingClientRect();
@@ -273,11 +274,11 @@ async function runMobileWebKitTorture() {
     };
   });
 
-  assert.equal(zoomTorture.violations.length, 0, `[Mobile-WebKit] Zoom torture violations: ${zoomTorture.violations.join(' | ')}`);
-  assert.equal(zoomTorture.sawLiveOverlay, true, `[Mobile-WebKit] Expected live 1:1 pinch overlay during pinch-in`);
-  assert.ok(zoomTorture.centerDeltaPx <= 2.5, `[Mobile-WebKit] Page off-center after rapid pinch/bounce: ${zoomTorture.centerDeltaPx}px`);
-  assert.equal(zoomTorture.trackRestored, true, `[Mobile-WebKit] .is-gpu-zooming not cleaned up`);
-  assert.equal(zoomTorture.leftoverOverlays, 0, `[Mobile-WebKit] Leftover pinch overlay canvases after release`);
+  assert.equal(zoomStress.violations.length, 0, `[Mobile-WebKit] Zoom stress violations: ${zoomStress.violations.join(' | ')}`);
+  assert.equal(zoomStress.sawLiveOverlay, true, `[Mobile-WebKit] Expected live 1:1 pinch overlay during pinch-in`);
+  assert.ok(zoomStress.centerDeltaPx <= 2.5, `[Mobile-WebKit] Page off-center after rapid pinch/bounce: ${zoomStress.centerDeltaPx}px`);
+  assert.equal(zoomStress.trackRestored, true, `[Mobile-WebKit] .viewer-backdrop not restored after pinch`);
+  assert.equal(zoomStress.leftoverOverlays, 0, `[Mobile-WebKit] Leftover pinch overlay canvases after release`);
 
   // T3: Deep-page staggered-lift zoom-out (never jumps to last page!)
   const deepPage = Math.min(1500, expectedPages - 50);
@@ -325,7 +326,7 @@ async function runMobileWebKitTorture() {
     `[Mobile-WebKit] Deep zoom-out jumped off Page ${deepPage}: got ${JSON.stringify(deepOut)}`
   );
 
-  // T5: Sidebar preview speed (open, +6, +15, cold +55, AND disk-cached reopen!)
+  // T5: Sidebar preview speed + Retina anti-aliased quality (open, +6, +60 cold!)
   await page.waitForTimeout(450);
   const sbStats = await page.evaluate(async () => {
     const btn = document.querySelector('[data-sidebar-toggle]');
@@ -362,19 +363,62 @@ async function runMobileWebKitTorture() {
     const r6 = await waitAll('scroll_+6');
     list.scrollTop += 184 * 60;
     const rCold = await waitAll('scroll_+60_cold');
+    // Inspect rendered thumbnail pixel resolution & anti-aliasing (intermediate gray pixels prove smooth text, not 1-bit jagged!)
+    const sampleCanvas = Array.from(document.querySelectorAll('.thumb-card .thumb-canvas:not(.is-pending)')).find((c) => c.width > 4);
+    let thumbW = 0;
+    let thumbH = 0;
+    let grayRatio = 0;
+    if (sampleCanvas) {
+      thumbW = sampleCanvas.width;
+      thumbH = sampleCanvas.height;
+      const ctx = sampleCanvas.getContext('2d');
+      const data = ctx.getImageData(0, 0, thumbW, thumbH).data;
+      let dark = 0;
+      let gray = 0;
+      for (let i = 0; i < data.length; i += 4) {
+        const luma = (data[i] * 77 + data[i + 1] * 150 + data[i + 2] * 29) >> 8;
+        if (luma < 240) dark++;
+        if (luma > 30 && luma < 225) gray++;
+      }
+      grayRatio = dark > 0 ? Math.round((gray / dark) * 1000) / 1000 : 0;
+    }
+    const totalCanvases = document.querySelectorAll('canvas').length;
     btn.click();
-    return { rOpen, r6, rCold };
+    return { rOpen, r6, rCold, thumbW, thumbH, grayRatio, totalCanvases };
   });
-  assert.ok(sbStats.rOpen.ms <= 20, `[Mobile-WebKit] Sidebar open too slow: ${JSON.stringify(sbStats)}`);
-  assert.ok(sbStats.r6.ms <= 25, `[Mobile-WebKit] Sidebar scroll +6 too slow: ${JSON.stringify(sbStats)}`);
-  assert.ok(sbStats.rCold.ms <= 90, `[Mobile-WebKit] Sidebar cold batch scroll too slow: ${JSON.stringify(sbStats)}`);
+  assert.ok(sbStats.rOpen.ms <= 25, `[Mobile-WebKit] Sidebar open too slow: ${JSON.stringify(sbStats)}`);
+  assert.ok(sbStats.r6.ms <= 30, `[Mobile-WebKit] Sidebar scroll +6 too slow: ${JSON.stringify(sbStats)}`);
+  assert.ok(sbStats.rCold.ms <= 140, `[Mobile-WebKit] Sidebar cold batch scroll too slow: ${JSON.stringify(sbStats)}`);
+  assert.ok(sbStats.thumbW >= 180, `[Mobile-WebKit] Sidebar thumbnail resolution too low (${sbStats.thumbW}x${sbStats.thumbH})`);
+  assert.ok(sbStats.grayRatio >= 0.35, `[Mobile-WebKit] Sidebar thumbnail looks jagged / non-antialiased (grayRatio=${sbStats.grayRatio})`);
+
+  // T6: Landscape phone (874x402) topbar must NEVER overlap Actions / Zoom / Export!
+  await page.setViewportSize({ width: 874, height: 402 });
+  await page.waitForTimeout(180);
+  const landscapeTopbar = await page.evaluate(() => {
+    const bar = document.querySelector('.topbar').getBoundingClientRect();
+    const parts = ['.topbar-left', '.topbar-center', '.topbar-right'].map((sel) => {
+      const r = document.querySelector(sel).getBoundingClientRect();
+      return { sel, left: Math.round(r.left), right: Math.round(r.right), w: Math.round(r.width) };
+    });
+    const overlaps = [];
+    for (let i = 0; i < parts.length - 1; i++) {
+      if (parts[i].right > parts[i + 1].left + 1) {
+        overlaps.push(`${parts[i].sel}(${parts[i].right}) > ${parts[i + 1].sel}(${parts[i + 1].left})`);
+      }
+    }
+    const overflowsRight = parts[parts.length - 1].right > Math.ceil(bar.right) + 1;
+    return { barW: Math.round(bar.width), parts, overlaps, overflowsRight };
+  });
+  assert.equal(landscapeTopbar.overlaps.length, 0, `[Mobile-WebKit] Landscape topbar overlap: ${JSON.stringify(landscapeTopbar)}`);
+  assert.equal(landscapeTopbar.overflowsRight, false, `[Mobile-WebKit] Landscape topbar overflow: ${JSON.stringify(landscapeTopbar)}`);
   assert.equal(errors.length, 0, `[Mobile-WebKit] Page errors: ${errors.join('; ')}`);
 
   await browser.close();
-  console.log(`PASS [Mobile-WebKit-3x-Dark] zoom=${JSON.stringify(zoomTorture)} deepOut=${JSON.stringify(deepOut)} sb=${JSON.stringify(sbStats)}`);
+  console.log(`PASS [Mobile-WebKit-3x-Dark] zoom=${JSON.stringify(zoomStress)} deepOut=${JSON.stringify(deepOut)} sb=${JSON.stringify(sbStats)} landscapeTopbar=${JSON.stringify(landscapeTopbar)}`);
 }
 
-async function runMacDesktopTorture(name, browserType, launchOpts = {}) {
+async function runMacDesktopStress(name, browserType, launchOpts = {}) {
   const browser = await browserType.launch(launchOpts);
   const ctx = await browser.newContext({
     viewport: { width: 1440, height: 900 },
@@ -435,7 +479,7 @@ async function runMacDesktopTorture(name, browserType, launchOpts = {}) {
   assert.ok(desktopBackdropCheck.alignDeltaSidebarOpen <= 2, `[${name}] Backdrop misaligned when sidebar open: ${JSON.stringify(desktopBackdropCheck)}`);
   assert.ok(desktopBackdropCheck.bottomLeakPx <= 2, `[${name}] Backdrop leaked below last page: ${JSON.stringify(desktopBackdropCheck)}`);
 
-  // Jump to Page 200 and torture rapid ctrl+wheel in -> out -> in -> out
+  // Jump to Page 200 and stress-test rapid ctrl+wheel in -> out -> in -> out
   await page.evaluate(() => {
     document.querySelector('.scroll-page-btn')?.click();
     const inp = document.querySelector('.scroll-page-input');
@@ -495,7 +539,26 @@ async function runMacDesktopTorture(name, browserType, launchOpts = {}) {
     }
     return { coldBatchMs: Math.round(performance.now() - t0) };
   });
-  assert.ok(sbMac.coldBatchMs <= 80, `[${name}] Mac sidebar cold batch too slow: ${JSON.stringify(sbMac)}`);
+  assert.ok(sbMac.coldBatchMs <= 140, `[${name}] Mac sidebar cold batch too slow: ${JSON.stringify(sbMac)}`);
+  // Narrow desktop window (880x720) topbar must NEVER overlap Actions / Zoom / Export!
+  await page.setViewportSize({ width: 880, height: 720 });
+  await page.waitForTimeout(160);
+  const narrowTopbar = await page.evaluate(() => {
+    const bar = document.querySelector('.topbar').getBoundingClientRect();
+    const parts = ['.topbar-left', '.topbar-center', '.topbar-right'].map((sel) => {
+      const r = document.querySelector(sel).getBoundingClientRect();
+      return { sel, left: Math.round(r.left), right: Math.round(r.right) };
+    });
+    const overlaps = [];
+    for (let i = 0; i < parts.length - 1; i++) {
+      if (parts[i].right > parts[i + 1].left + 1) {
+        overlaps.push(`${parts[i].sel}(${parts[i].right}) > ${parts[i + 1].sel}(${parts[i + 1].left})`);
+      }
+    }
+    return { overlaps, overflowsRight: parts[parts.length - 1].right > Math.ceil(bar.right) + 1 };
+  });
+  assert.equal(narrowTopbar.overlaps.length, 0, `[${name}] Narrow topbar overlap: ${JSON.stringify(narrowTopbar)}`);
+  assert.equal(narrowTopbar.overflowsRight, false, `[${name}] Narrow topbar overflow: ${JSON.stringify(narrowTopbar)}`);
   assert.equal(errors.length, 0, `[${name}] Page errors: ${errors.join('; ')}`);
 
   await browser.close();
@@ -503,11 +566,11 @@ async function runMacDesktopTorture(name, browserType, launchOpts = {}) {
 }
 
 try {
-  await runMobileWebKitTorture();
+  await runMobileWebKitStress();
   const chromePath = findChrome();
-  await runMacDesktopTorture('Mac-Chrome-2x-Dark', chromium, chromePath ? { executablePath: chromePath } : {});
-  await runMacDesktopTorture('Mac-WebKit-2x-Dark', webkit);
-  console.log('\nALL DUAL-PLATFORM TORTURE TESTS PASSED!');
+  await runMacDesktopStress('Mac-Chrome-2x-Dark', chromium, chromePath ? { executablePath: chromePath } : {});
+  await runMacDesktopStress('Mac-WebKit-2x-Dark', webkit);
+  console.log('\nALL DUAL-PLATFORM STRESS TESTS PASSED!');
 } finally {
   server.close();
 }

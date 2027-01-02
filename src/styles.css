@@ -2456,6 +2456,72 @@ body:has(.find-bar:not([hidden])) .scroll-page-badge:not(.is-editing) {
   }
 }
 
+/* Narrow desktop & landscape phone top bar: switch from 3-column grid to flex so center and right NEVER overlap! */
+@media (max-width: 1080px) and (min-width: 769px) {
+  .topbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding-left: max(12px, env(safe-area-inset-left, 0px));
+    padding-right: max(12px, env(safe-area-inset-right, 0px));
+  }
+
+  .topbar-left {
+    flex: 1 1 auto;
+    min-width: 0;
+    gap: 4px;
+  }
+
+  .topbar-center,
+  .topbar-right {
+    flex: 0 0 auto;
+    gap: 4px;
+  }
+
+  .doc-title-input {
+    max-width: 170px;
+    min-width: 56px;
+  }
+
+  .save-badge {
+    display: none;
+  }
+
+  .palette-trigger {
+    min-width: 0;
+    padding: 0 9px;
+  }
+}
+
+/* Touch phone landscape (e.g. iPhone rotated sideways): compact touch topbar with zero keyboard-badge clutter & safe-area insets */
+@media (max-height: 500px) and (min-width: 769px) and (pointer: coarse),
+  (max-width: 960px) and (min-width: 769px) and (hover: none) {
+  .topbar {
+    height: 44px;
+  }
+
+  .brand-name,
+  .toolbar-toggle-btn,
+  .palette-trigger span,
+  .palette-trigger .kbd,
+  #app.has-doc [data-theme-toggle] {
+    display: none !important;
+  }
+
+  .palette-trigger {
+    width: 34px;
+    height: 32px;
+    padding: 0;
+    justify-content: center;
+  }
+
+  .doc-title-input {
+    max-width: 240px;
+    font-size: 13.5px;
+  }
+}
+
 @media (max-width: 768px) {
   .topbar {
     height: 50px;

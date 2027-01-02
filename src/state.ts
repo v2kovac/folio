@@ -675,8 +675,8 @@ class AppStore {
     if (!this.doc) return Promise.resolve();
     const targetDoc = this.doc;
     const isLargeDoc = targetDoc.pages.length > 15;
-    // For small docs keep live thumbnail always fresh; for big docs avoid heavy pdf-lib export on every keystroke
-    const shouldThumb = this.thumbDirty && (refreshThumb || !isLargeDoc || !targetDoc.thumbnailDataUrl);
+    // For small docs keep live thumbnail always fresh; for big docs avoid heavy pdf-lib export on every save/reload
+    const shouldThumb = this.thumbDirty && (!isLargeDoc || !targetDoc.thumbnailDataUrl || (refreshThumb && targetDoc.pages.length <= 80));
     if (shouldThumb) this.thumbDirty = false;
     const prev = this.inFlightSave ?? Promise.resolve();
     const run = prev

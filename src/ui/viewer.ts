@@ -507,11 +507,10 @@ export class DocumentViewer {
     this.previewCache.set(key, { canvas: thumb, scale, bytes });
     this.previewCacheBytes += bytes;
 
-    // Generous byte safety ceiling (48MB mobile / 120MB desktop) alongside count cap:
-    // normal letter/A4 pages never evict earlier, while giant 5000px-tall panoramas stay inside iOS GPU RAM limits.
-    const isMobile = window.innerWidth <= 768;
-    const maxEntries = isMobile ? 32 : 40;
-    const maxBytes = isMobile ? 48 * 1024 * 1024 : 120 * 1024 * 1024;
+    // Tight GPU canvas budget on mobile (18MB / 20 low-res previews) to stay far below iOS WebContent Jetsam limits
+    const isMobile = window.innerWidth <= 960;
+    const maxEntries = isMobile ? 20 : 28;
+    const maxBytes = isMobile ? 18 * 1024 * 1024 : 56 * 1024 * 1024;
     while (this.previewCache.size > 1 && (this.previewCache.size > maxEntries || this.previewCacheBytes > maxBytes)) {
       const oldestKey = this.previewCache.keys().next().value;
       if (oldestKey === undefined) break;
@@ -1074,7 +1073,7 @@ export class DocumentViewer {
     if (this.renderedHosts.size === 0) return;
     const approxPageH = Math.max(120, this.getPageHeight(centerIndex) || 500);
     const bufferPages = Math.ceil(this.getPreRenderMargin() / approxPageH);
-    const keepRadius = Math.max(window.innerWidth <= 768 ? 5 : 8, bufferPages + 2);
+    const keepRadius = Math.max(window.innerWidth <= 960 ? 4 : 7, bufferPages + 1);
 
     for (const host of Array.from(this.renderedHosts)) {
       if (Math.abs(host.index - centerIndex) <= keepRadius) continue;

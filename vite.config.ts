@@ -14,12 +14,25 @@ function pdfiumWasmAsset(): Plugin {
       }
       // Remove duplicate hashed pdfium-*.wasm emitted from Emscripten's unused locateFile fallback
       const assetsDir = path.resolve(__dirname, 'dist/assets');
+      const precacheAssets: string[] = [];
       if (fs.existsSync(assetsDir)) {
         for (const f of fs.readdirSync(assetsDir)) {
           if (/^pdfium-.*\.wasm$/.test(f)) {
             fs.rmSync(path.join(assetsDir, f), { force: true });
+          } else if (/^(index-|pdfiumWorker-).*\.(js|css)$/.test(f)) {
+            precacheAssets.push(`./assets/${f}`);
           }
         }
+      }
+      // Inject core hashed shell & worker assets into dist/sw.js so SW install precaches them BEFORE Refresh!
+      const swDest = path.resolve(__dirname, 'dist/sw.js');
+      if (fs.existsSync(swDest) && precacheAssets.length > 0) {
+        const swSrc = fs.readFileSync(swDest, 'utf8');
+        const nextSw = swSrc.replace(
+          'const PRECACHE_ASSETS = [];',
+          `const PRECACHE_ASSETS = ${JSON.stringify(precacheAssets.sort())};`
+        );
+        fs.writeFileSync(swDest, nextSw);
       }
     },
     configureServer(server) {

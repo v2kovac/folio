@@ -1,7 +1,8 @@
-// Persistent IndexedDB thumbnail cache (~2.5 KB JPEG per page, 600-entry LRU):
+// Persistent IndexedDB thumbnail cache (~5 KB Retina JPEG per page, 600-entry LRU):
 // Makes reopening any PDF or revisiting any page in the sidebar 0-2ms instant across sessions!
 
-const DB_NAME = 'folio-thumbs-v1';
+const DB_NAME = 'folio-thumbs-v2';
+const LEGACY_DB_NAME = 'folio-thumbs-v1';
 const STORE_NAME = 'thumbs';
 const MAX_ENTRIES = 600;
 
@@ -18,6 +19,12 @@ let writeCount = 0;
 function openThumbDb(): Promise<IDBDatabase | null> {
   if (typeof indexedDB === 'undefined') return Promise.resolve(null);
   if (!dbPromise) {
+    // Purge legacy non-antialiased v1 thumbnails once in the background
+    try {
+      indexedDB.deleteDatabase(LEGACY_DB_NAME);
+    } catch {
+      // ignore
+    }
     dbPromise = new Promise<IDBDatabase | null>((resolve) => {
       try {
         const req = indexedDB.open(DB_NAME, 1);
@@ -116,7 +123,7 @@ export function persistThumbCanvas(key: string, canvas: HTMLCanvasElement): void
         });
       },
       'image/jpeg',
-      0.72
+      0.86
     );
   } catch {
     // ignore

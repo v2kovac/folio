@@ -9,7 +9,7 @@ const CARD_HEIGHT = 172;
 const CARD_GAP = 12;
 const SLOT_HEIGHT = CARD_HEIGHT + CARD_GAP;
 const BUFFER_CARDS = 6;
-const THUMB_MAX_PIXELS = 24_000;
+const THUMB_MAX_PIXELS = 75_000;
 
 export class PageSidebar {
   el: HTMLElement;
@@ -172,9 +172,9 @@ export class PageSidebar {
   }
 
   private evictThumbCache(): void {
-    const isMobile = window.innerWidth <= 768;
-    const maxThumbs = isMobile ? 350 : 600;
-    const maxBytes = isMobile ? 36 * 1024 * 1024 : 72 * 1024 * 1024;
+    const isMobile = window.innerWidth <= 960;
+    const maxThumbs = isMobile ? 64 : 180;
+    const maxBytes = isMobile ? 12 * 1024 * 1024 : 32 * 1024 * 1024;
     while (this.thumbCache.size > 1 && (this.thumbCache.size > maxThumbs || this.thumbCacheBytes > maxBytes)) {
       const oldest = this.thumbCache.keys().next().value;
       if (oldest === undefined) break;
@@ -215,7 +215,7 @@ export class PageSidebar {
     if (srcCanvas.width < 10 || srcCanvas.height < 10) return;
     const key = this.getThumbCacheKey(docId, sourcePageIndex, rotation);
     if (this.thumbCache.has(key)) return;
-    const maxW = 184;
+    const maxW = 240;
     const scale = Math.min(1, maxW / srcCanvas.width);
     const w = Math.max(1, Math.round(srcCanvas.width * scale));
     const h = Math.max(1, Math.round(srcCanvas.height * scale));

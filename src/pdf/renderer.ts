@@ -115,10 +115,8 @@ let workerWarmed = false;
 export function prewarmPdfWorker(): void {
   if (workerWarmed || typeof window === 'undefined') return;
   workerWarmed = true;
-  // Boot & compile PDFium WASM immediately on the first frame so the first PDF opens with zero cold-start delay
-  requestAnimationFrame(() => {
-    void callWorker<boolean>('init', {}, { priority: true }).catch(() => {});
-  });
+  // Boot & compile PDFium WASM immediately in parallel with IndexedDB open (no extra rAF wait!)
+  void callWorker<boolean>('init', {}, { priority: true }).catch(() => {});
 }
 
 export function hasActiveViewerRenders(): boolean {

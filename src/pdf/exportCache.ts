@@ -24,7 +24,10 @@ interface InFlightExport {
   promise: Promise<Uint8Array>;
 }
 
-const MAX_BG_EXPORT_BYTES = 45 * 1024 * 1024;
+const MAX_BG_EXPORT_BYTES_MOBILE = 4 * 1024 * 1024;
+const MAX_BG_EXPORT_BYTES_DESKTOP = 15 * 1024 * 1024;
+const MAX_BG_EXPORT_PAGES_MOBILE = 40;
+const MAX_BG_EXPORT_PAGES_DESKTOP = 150;
 const BG_DEBOUNCE_MS = 1600;
 
 let revision = 0;
@@ -193,11 +196,23 @@ function startExportJob(doc: DocRecord, flatten: boolean, isBackground: boolean)
       }
     }
 
+    const isMobile = typeof window !== 'undefined' && window.innerWidth <= 960;
+    const maxBgBytes = isMobile ? MAX_BG_EXPORT_BYTES_MOBILE : MAX_BG_EXPORT_BYTES_DESKTOP;
+    const maxBgPages = isMobile ? MAX_BG_EXPORT_PAGES_MOBILE : MAX_BG_EXPORT_PAGES_DESKTOP;
+    if (isBackground && doc.pages.length > maxBgPages) {
+      if (inFlight === job) inFlight = null;
+      throw new Error('EXPORT_TOO_LARGE_FOR_BG');
+    }
+
     // Zero-copy fast path for untouched single-source PDFs (0ms pdf-lib overhead!)
     const untouchedId = isUntouchedSingleSourceDoc(jobDoc, flatten);
     if (untouchedId) {
       const wasInMemory = Boolean(doc.sourceDocs[untouchedId]);
       const raw = await resolveSourceBuffer(doc, untouchedId);
+      if (raw && isBackground && raw.byteLength > maxBgBytes) {
+        if (inFlight === job) inFlight = null;
+        throw new Error('EXPORT_TOO_LARGE_FOR_BG');
+      }
       if (raw && !job.cancelled && revision === rev) {
         // OPFS reads already allocate a fresh ArrayBuffer; avoid a second 25MB copy on untouched OPFS PDFs
         const bytes = new Uint8Array(wasInMemory ? raw.slice(0) : raw);
@@ -211,7 +226,7 @@ function startExportJob(doc: DocRecord, flatten: boolean, isBackground: boolean)
     if (job.cancelled || revision !== rev) {
       throw new Error('EXPORT_CANCELLED');
     }
-    if (isBackground && totalBytes > MAX_BG_EXPORT_BYTES) {
+    if (isBackground && totalBytes > maxBgBytes) {
       if (inFlight === job) inFlight = null;
       throw new Error('EXPORT_TOO_LARGE_FOR_BG');
     }

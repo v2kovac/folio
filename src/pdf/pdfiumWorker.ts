@@ -120,25 +120,6 @@ async function ensurePdfium(wasmUrl?: string): Promise<WrappedPdfiumModule> {
       scratchF32Rect = malloc(mod, 16);
       scratchF32Mat = malloc(mod, 24);
       scratchF64Rect = malloc(mod, 32);
-      // Warm up PDFium's rasterizer hot path once during idle boot so V8/WebKit tiers up WASM before the first PDF opens
-      try {
-        const wDoc = mod.FPDF_CreateNewDocument();
-        if (wDoc) {
-          const wPage = mod.FPDFPage_New(wDoc, 0, 64, 64);
-          if (wPage) {
-            const wBmp = mod.FPDFBitmap_CreateEx(64, 64, 4, 0, 0);
-            if (wBmp) {
-              mod.FPDFBitmap_FillRect(wBmp, 0, 0, 64, 64, 0xffffffff);
-              mod.FPDF_RenderPageBitmap(wBmp, wPage, 0, 0, 64, 64, 0, 0x10);
-              mod.FPDFBitmap_Destroy(wBmp);
-            }
-            mod.FPDF_ClosePage(wPage);
-          }
-          mod.FPDF_CloseDocument(wDoc);
-        }
-      } catch {
-        // Warmup is best-effort
-      }
       pdfiumMod = mod;
       return mod;
     })().catch((err) => {
@@ -719,9 +700,10 @@ async function handleRenderPage(
     if (!bitmap) throw new Error('FPDFBitmap_CreateEx failed');
     m.FPDFBitmap_FillRect(bitmap, 0, 0, targetW, targetH, 0xffffffff);
 
-    // 0x10 = FPDF_REVERSE_BYTE_ORDER (outputs RGBA instead of BGRA); 0x01 = FPDF_ANNOT
-    // Optional fastMode (thumbnails): 0x7000 = NO_SMOOTHTEXT | NO_SMOOTHIMAGE | NO_SMOOTHPATH (~2x faster!)
-    const flags = 0x10 | (renderAnnotations ? 0x01 : 0) | (fastThumb ? 0x7000 : 0);
+    // 0x10 = FPDF_REVERSE_BYTE_ORDER (outputs RGBA instead of BGRA); 0x01 = FPDF_ANNOT.
+    // Always keep full anti-aliasing enabled (never NO_SMOOTHTEXT, which turns small thumbnails into jagged 1-bit speckles!).
+    const flags = 0x10 | (renderAnnotations ? 0x01 : 0);
+    void fastThumb;
     m.FPDF_RenderPageBitmap(bitmap, page, startX, startY, sizeX, sizeY, fpdfRot, flags);
 
     const bufPtr = m.FPDFBitmap_GetBuffer(bitmap);
@@ -1800,7 +1782,7 @@ self.onmessage = async (event: MessageEvent) => {
       self.postMessage({ id, ok: true, result: res }, { transfer });
     } else if (type === 'renderThumbBatch') {
       const items = payload.items as Array<{ docId: string; pageIndex: number; extraRotation: Rotation }>;
-      const maxPixels = (payload.maxPixels as number) || 24_000;
+      const maxPixels = (payload.maxPixels as number) || 75_000;
       const results: Array<{
         bitmap?: ImageBitmap;
         rgbaBuffer?: ArrayBuffer;
@@ -1815,12 +1797,12 @@ self.onmessage = async (event: MessageEvent) => {
             item.docId,
             item.pageIndex,
             item.extraRotation,
-            0.28,
+            0.42,
             1,
             maxPixels,
             false,
             undefined,
-            true
+            false
           );
           if (r.bitmap) {
             transfer.push(r.bitmap);

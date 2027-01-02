@@ -1193,8 +1193,8 @@ void (async () => {
   const params = new URLSearchParams(window.location.search);
   const initialDocId = params.get('doc');
   const isSharedTarget = params.get('shared') === '1';
-  const initPromise = store.init();
   if (isSharedTarget && 'caches' in window) {
+    const initPromise = store.init();
     try {
       const cache = await caches.open('folio-share-target');
       const res = await cache.match('/__shared-pdf');
@@ -1215,11 +1215,18 @@ void (async () => {
     } catch {
       // fall through to normal boot
     }
+    await initPromise;
+    syncShell();
+    return;
   }
   if (initialDocId) {
+    // Open the requested document FIRST without contending on IndexedDB summary/signature sync!
     const ok = await store.openRecentById(initialDocId);
     if (!ok) syncUrlWithDoc(null, true);
+    syncShell();
+    void store.init().then(() => syncShell());
+    return;
   }
-  await initPromise;
+  await store.init();
   syncShell();
 })();
