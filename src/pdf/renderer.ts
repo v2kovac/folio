@@ -28,6 +28,7 @@ const docCache = new Map<string, Promise<LoadedDocInfo>>();
 const allPageSizesCache = new Map<string, Promise<{ widths: Float32Array; heights: Float32Array }>>();
 const renderTokens = new WeakMap<HTMLCanvasElement, number>();
 let activePriorityRenders = 0;
+let searchCacheDirty = false;
 
 function getWasmUrl(): string {
   if (typeof window === 'undefined') return './pdfium.wasm';
@@ -185,6 +186,7 @@ export function clearPdfProxyCache(docId?: string): void {
   } else {
     docCache.clear();
     allPageSizesCache.clear();
+    searchCacheDirty = false;
     if (sharedWorker) {
       // High priority so closeDoc({}) never jumps behind a newly queued loadDoc and wipes it!
       void callWorker('closeDoc', {}, { priority: true }).catch(() => {});
@@ -515,6 +517,7 @@ export async function workerSearchBatch(
       await loadPdfDocument(doc, p.docId);
     }
   }
+  searchCacheDirty = true;
   return callWorker<{ matches: SearchBatchMatch[]; annotPageIds: string[]; allCached: boolean }>(
     'searchBatch',
     { pages, query, maxMatches },
@@ -538,7 +541,8 @@ export async function workerResolveSearchRects(
 }
 
 export function workerClearSearchCache(): void {
-  if (!sharedWorker) return;
+  if (!sharedWorker || !searchCacheDirty) return;
+  searchCacheDirty = false;
   void callWorker('clearSearchCache', {}, { priority: false }).catch(() => {});
 }
 

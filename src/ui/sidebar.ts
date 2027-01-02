@@ -24,7 +24,6 @@ export class PageSidebar {
   private mountedEnd = -1;
   private lastDocId: string | null = null;
   private lastActiveIndex = -1;
-  private scrollRaf: number | null = null;
   private renderToken = 0;
   private thumbnailsEnabled = false;
   private templateCard: HTMLDivElement | null = null;
@@ -64,15 +63,23 @@ export class PageSidebar {
     });
     this.bindListEvents();
 
+    let sbScrollHandled = false;
+    let lastSbScrollTop = -1;
     this.listEl.addEventListener(
       'scroll',
       () => {
         if (!store.sidebarOpen || !store.doc) return;
-        if (this.scrollRaf === null) {
-          this.scrollRaf = requestAnimationFrame(() => {
-            this.scrollRaf = null;
-            this.syncWindow(false);
-            this.renderVisibleThumbnails();
+        if (!sbScrollHandled) {
+          sbScrollHandled = true;
+          lastSbScrollTop = this.listEl.scrollTop;
+          this.syncWindow(false);
+          this.renderVisibleThumbnails();
+          requestAnimationFrame(() => {
+            sbScrollHandled = false;
+            if (this.listEl.scrollTop !== lastSbScrollTop) {
+              this.syncWindow(false);
+              this.renderVisibleThumbnails();
+            }
           });
         }
       },
@@ -506,7 +513,7 @@ export class PageSidebar {
       return;
     }
 
-    if (wasCollapsed) {
+    if (wasCollapsed && this.lastDocId === doc.id) {
       this.thumbnailsEnabled = true;
       const targetTop = this.computeScrollTopForIndex(store.currentPageIndex, true, 0);
       this.syncWindow(true, targetTop);

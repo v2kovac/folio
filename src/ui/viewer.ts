@@ -77,7 +77,6 @@ export class DocumentViewer {
   private onNeedSignature: () => void;
   private rebuildToken = 0;
   private zoomSessionToken = 0;
-  private scrollRaf: number | null = null;
   private scrollRenderTimer: number | null = null;
   private viewSaveTimer: number | null = null;
   private zoomRenderTimer: number | null = null;
@@ -194,6 +193,31 @@ export class DocumentViewer {
     this.bindTouchZoom();
 
     let lastScrollY = 0;
+    let scrollHandledThisFrame = false;
+    const handleScrollFrame = () => {
+      const curY = this.el.scrollTop;
+      const deltaY = curY - lastScrollY;
+      const velocity = Math.abs(deltaY);
+      if (deltaY !== 0) this.scrollDir = deltaY > 0 ? 1 : -1;
+      lastScrollY = curY;
+      this.syncWindow();
+      this.cancelOffscreenPendingRenders();
+      const now = performance.now();
+      if (velocity >= 300) {
+        // Keep text/links/forms paused during fast flick/scrub so 100% of the worker renders crisp pages + lookahead
+        this.scrubPausedUntil = now + 220;
+      }
+      // Queue main-viewport renders BEFORE syncActivePageFromScroll() triggers sidebar thumbnails!
+      if (!hasActiveViewerRenders() || now - this.lastScrollRenderAt >= 24) {
+        this.lastScrollRenderAt = now;
+        this.renderVisiblePages(false);
+      }
+      this.syncActivePageFromScroll();
+      if (performance.now() >= this.suppressScrollBadgeUntil) {
+        this.showScrollPageBadge();
+      }
+    };
+
     this.el.addEventListener(
       'scroll',
       () => {
@@ -201,29 +225,15 @@ export class DocumentViewer {
         if (nowEvt >= this.suppressScrollBadgeUntil) {
           this.lastUserScrollAt = nowEvt;
         }
-        if (this.scrollRaf === null) {
-          this.scrollRaf = requestAnimationFrame(() => {
-            this.scrollRaf = null;
-            const curY = this.el.scrollTop;
-            const deltaY = curY - lastScrollY;
-            const velocity = Math.abs(deltaY);
-            if (deltaY !== 0) this.scrollDir = deltaY > 0 ? 1 : -1;
-            lastScrollY = curY;
-            this.syncWindow();
-            this.syncActivePageFromScroll();
-            if (performance.now() >= this.suppressScrollBadgeUntil) {
-              this.showScrollPageBadge();
-            }
-            this.cancelOffscreenPendingRenders();
-            const now = performance.now();
-            if (velocity >= 300) {
-              // Keep text/links/forms paused during fast flick/scrub so 100% of the worker renders crisp pages + lookahead
-              this.scrubPausedUntil = now + 220;
-            }
-            // Kick off crisp on-screen + directional lookahead renders immediately (0ms delay if worker is idle)
-            if (!hasActiveViewerRenders() || now - this.lastScrollRenderAt >= 24) {
-              this.lastScrollRenderAt = now;
-              this.renderVisiblePages(false);
+        // Run immediately on the first scroll event of the frame (0ms lag instead of waiting a whole extra rAF!),
+        // and coalesce any duplicate same-frame scroll events into the next animation frame.
+        if (!scrollHandledThisFrame) {
+          scrollHandledThisFrame = true;
+          handleScrollFrame();
+          requestAnimationFrame(() => {
+            scrollHandledThisFrame = false;
+            if (this.el.scrollTop !== lastScrollY) {
+              handleScrollFrame();
             }
           });
         }
@@ -1379,10 +1389,20 @@ export class DocumentViewer {
     };
 
     try {
-      // PRIORITY 0: Paint ALL on-screen pages in parallel with 100% exclusive worker + main-thread access.
-      // Never let Page 1's text layer, form detector, thumbnail JPEG encode, or IndexedDB save cut ahead of visible Page 2!
-      await Promise.all(visibleHosts.map((vh) => this.ensureCanvasRendered(vh, true)));
-      if (token !== this.rebuildToken) return;
+      // PRIORITY 0: Paint the primary visible page FIRST and reveal immediately (don't block Home->Doc
+      // transition waiting on a 2nd/3rd partially visible page!), then paint any remaining visible pages right behind it.
+      const primaryHost =
+        visibleHosts.find((h) => h.index === targetPageIndex) ?? visibleHosts[0];
+      if (primaryHost) {
+        await this.ensureCanvasRendered(primaryHost, true);
+        if (token !== this.rebuildToken) return;
+        revealOnce();
+      }
+      const restVisible = visibleHosts.filter((h) => h !== primaryHost);
+      if (restVisible.length > 0) {
+        await Promise.all(restVisible.map((vh) => this.ensureCanvasRendered(vh, true)));
+        if (token !== this.rebuildToken) return;
+      }
       revealOnce();
     } finally {
       revealOnce();
